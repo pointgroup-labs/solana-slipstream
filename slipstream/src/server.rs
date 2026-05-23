@@ -185,7 +185,6 @@ impl tonic::service::Interceptor for AuthInterceptor {
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub bind_addr: SocketAddr,
-    /// Reserved for future use.
     #[allow(dead_code)]
     pub broadcast_buffer_size: usize,
     pub auth_token: Option<String>,

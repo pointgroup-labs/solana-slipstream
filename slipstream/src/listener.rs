@@ -46,7 +46,6 @@ const RECVMMSG_BATCH_SIZE: usize = 16;
 pub struct ListenerConfig {
     pub bind_addr: SocketAddr,
     pub num_threads: usize,
-    /// Reserved for future use.
     #[allow(dead_code)]
     pub channel_size: usize,
     pub batch_size: usize,
