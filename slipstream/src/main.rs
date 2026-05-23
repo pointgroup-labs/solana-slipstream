@@ -58,7 +58,7 @@ use crossbeam_channel::{Receiver, bounded};
 use log::{error, info, warn};
 use tokio::sync::broadcast;
 
-use solana_slipstream_shreds::{
+use solana_slipstream_decoder::{
     PacketBatch, batch, decoder, decoder::ShredDecoder, parallel::ParallelDecoder,
 };
 

@@ -1,8 +1,8 @@
-//! solana-slipstream-shreds — turbine shred ingest, FEC, decode.
+//! solana-slipstream-decoder — shred reassembly, FEC, and transaction decoding.
 //!
 //! Invariant: this crate MUST NOT depend on solana-slipstream-proto, tonic,
-//! tonic-prost, prost, or reqwest. All DecodedTransaction -> proto::Transaction
-//! conversion lives bin-side (see `solana-slipstream`'s `emit_results`).
+//! tonic-prost, prost, reqwest, socket2, or libc. Network I/O and proto
+//! conversion live bin-side.
 
 use bytes::Bytes;
 

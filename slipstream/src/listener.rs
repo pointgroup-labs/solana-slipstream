@@ -22,7 +22,7 @@ use log::{debug, error, info, trace, warn};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::listener_metrics::ListenerMetrics;
-use solana_slipstream_shreds::PacketBatch;
+use solana_slipstream_decoder::PacketBatch;
 
 /// Receive buffer per datagram: 65536 bytes (max UDP payload + 1).
 /// Gateways send both raw shreds (~1KB) and transaction batch packets

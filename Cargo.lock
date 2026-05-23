@@ -3376,8 +3376,8 @@ dependencies = [
  "serde",
  "socket2",
  "solana-sdk",
+ "solana-slipstream-decoder",
  "solana-slipstream-proto",
- "solana-slipstream-shreds",
  "subtle",
  "tokio",
  "tokio-stream",
@@ -3386,18 +3386,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "solana-slipstream-proto"
-version = "0.1.0"
-dependencies = [
- "prost",
- "prost-types",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
-]
-
-[[package]]
-name = "solana-slipstream-shreds"
+name = "solana-slipstream-decoder"
 version = "0.1.0"
 dependencies = [
  "ahash 0.8.12",
@@ -3413,6 +3402,17 @@ dependencies = [
  "solana-sdk",
  "subtle",
  "tokio",
+]
+
+[[package]]
+name = "solana-slipstream-proto"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
 ]
 
 [[package]]

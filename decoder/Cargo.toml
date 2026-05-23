@@ -1,8 +1,8 @@
 [package]
-name = "solana-slipstream-shreds"
+name = "solana-slipstream-decoder"
 version = "0.1.0"
 edition = "2024"
-description = "Turbine shred ingest, FEC reconstruction, and decode for solana-slipstream"
+description = "Solana shred decoder, FEC reconstruction, and parallel decoding pipeline"
 
 [lib]
 path = "src/lib.rs"

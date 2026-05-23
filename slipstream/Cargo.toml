@@ -29,7 +29,7 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 socket2 = { workspace = true }
 solana-sdk = { workspace = true }
-solana-slipstream-shreds = { path = "../shreds" }
+solana-slipstream-decoder = { path = "../decoder" }
 solana-slipstream-proto = { path = "../proto" }
 subtle = { workspace = true }
 tokio = { workspace = true }
