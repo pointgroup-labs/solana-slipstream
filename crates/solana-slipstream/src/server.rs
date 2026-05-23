@@ -8,12 +8,11 @@ use tokio::sync::broadcast;
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status};
 
-use crate::{
-    metrics::ServerMetrics,
-    proto::{
-        StreamTransactionsRequest, Transaction,
-        tx_streamer_service_server::{TxStreamerService, TxStreamerServiceServer},
-    },
+use solana_slipstream_core::metrics::ServerMetrics;
+
+use crate::proto::{
+    StreamTransactionsRequest, Transaction,
+    tx_streamer_service_server::{TxStreamerService, TxStreamerServiceServer},
 };
 
 /// gRPC service for transaction streaming.

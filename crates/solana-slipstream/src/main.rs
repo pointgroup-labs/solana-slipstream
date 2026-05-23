@@ -19,15 +19,8 @@
 //! tx_streamer --replay shreds.pcap
 //! ```
 
-mod batch;
 mod config;
-mod decoder;
-mod fec;
 mod jito_heartbeat;
-mod listener;
-mod metrics;
-mod parallel;
-mod replay;
 mod server;
 
 mod proto {
@@ -61,13 +54,18 @@ use crossbeam_channel::{Receiver, bounded};
 use log::{error, info, warn};
 use tokio::sync::broadcast;
 
-use crate::{
-    config::Config,
+use solana_slipstream_core::{
+    batch, decoder,
     decoder::ShredDecoder,
-    jito_heartbeat::{JitoConfig, JitoHeartbeat},
     listener::{PacketBatch, ShredListener},
     metrics::{LatencyTracker, ListenerMetrics, ServerMetrics},
     parallel::ParallelDecoder,
+    replay,
+};
+
+use crate::{
+    config::Config,
+    jito_heartbeat::{JitoConfig, JitoHeartbeat},
     proto::Transaction,
     server::spawn_grpc_server,
 };

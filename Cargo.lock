@@ -3363,22 +3363,17 @@ dependencies = [
  "ahash 0.8.12",
  "anyhow",
  "arc-swap",
- "async-trait",
  "bs58",
  "bytes",
  "clap",
  "crossbeam-channel",
  "ctrlc",
  "env_logger",
- "libc",
  "log",
- "lru 0.18.0",
- "pcap",
- "reed-solomon-erasure",
  "reqwest",
  "serde",
- "socket2",
  "solana-sdk",
+ "solana-slipstream-core",
  "solana-slipstream-proto",
  "subtle",
  "tokio",
@@ -3390,6 +3385,24 @@ dependencies = [
 [[package]]
 name = "solana-slipstream-core"
 version = "0.1.0"
+dependencies = [
+ "ahash 0.8.12",
+ "anyhow",
+ "async-trait",
+ "bs58",
+ "bytes",
+ "crossbeam-channel",
+ "libc",
+ "log",
+ "lru 0.18.0",
+ "pcap",
+ "reed-solomon-erasure",
+ "serde",
+ "socket2",
+ "solana-sdk",
+ "subtle",
+ "tokio",
+]
 
 [[package]]
 name = "solana-slipstream-proto"

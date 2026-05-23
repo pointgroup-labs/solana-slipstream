@@ -21,15 +21,8 @@
 //! - [`StreamTransactionsRequest`] - Request to start streaming
 //! - [`TxStreamerServiceClient`] - gRPC client for connecting to the streamer
 
-pub mod batch;
 pub mod config;
-pub mod decoder;
-pub mod fec;
 pub mod jito_heartbeat;
-pub mod listener;
-pub mod metrics;
-pub mod parallel;
-pub mod replay;
 pub mod server;
 
 pub mod proto {
@@ -50,17 +43,23 @@ pub mod jito_proto {
 }
 
 pub use config::{Config, DecoderConfig, JitoSourceConfig, ShredSourceConfig};
-pub use decoder::{DecodeResult, DecodedTransaction, RawDecodeResult, ShredDecoder, extract_slot};
 pub use jito_heartbeat::{JitoConfig, JitoHeartbeat};
-pub use listener::{ListenerConfig, PacketBatch, ShredListener};
-pub use metrics::{DeshredMetrics, LatencyTracker, ListenerMetrics, ServerMetrics};
-pub use parallel::ParallelDecoder;
+pub use server::GrpcServerHandle;
+
+pub use solana_slipstream_core::decoder::{
+    DecodeResult, DecodedTransaction, RawDecodeResult, ShredDecoder, extract_slot,
+};
+pub use solana_slipstream_core::listener::{ListenerConfig, PacketBatch, ShredListener};
+pub use solana_slipstream_core::metrics::{
+    DeshredMetrics, LatencyTracker, ListenerMetrics, ServerMetrics,
+};
+pub use solana_slipstream_core::parallel::ParallelDecoder;
+
 pub use proto::{
     StreamTransactionsRequest, Transaction,
     tx_streamer_service_client::TxStreamerServiceClient,
     tx_streamer_service_server::{TxStreamerService, TxStreamerServiceServer},
 };
-pub use server::GrpcServerHandle;
 
 /// Extension helpers for the proto `Transaction` type whose binary fields
 /// (`signature`, `account_keys`) are raw `Bytes`. Trait-based because the
