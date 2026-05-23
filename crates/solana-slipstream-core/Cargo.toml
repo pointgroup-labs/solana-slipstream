@@ -17,10 +17,13 @@ crossbeam-channel = "0.5"
 libc = "0.2"
 log = "0.4"
 lru = "0.18"
-pcap = "2.4"
+pcap = { version = "2.4", optional = true }
 reed-solomon-erasure = "6.0"
 serde = { version = "1.0", features = ["derive"] }
 socket2 = { version = "0.6", features = ["all"] }
 solana-sdk = { version = "4.0", features = ["full"] }
 subtle = "2.6"
 tokio = { version = "1.52", features = ["full"] }
+
+[features]
+replay = ["dep:pcap"]
