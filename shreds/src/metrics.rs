@@ -1,4 +1,4 @@
-//! Metrics tracking for the transaction streamer.
+//! Metrics tracking for the shred decoder and UDP listener.
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -164,66 +164,6 @@ impl ListenerSnapshot {
         )
     }
 }
-
-/// Thread-safe metrics for the gRPC server.
-#[derive(Debug, Default)]
-pub struct ServerMetrics {
-    pub clients_connected: AtomicU64,
-    pub clients_disconnected: AtomicU64,
-    pub transactions_sent: AtomicU64,
-}
-
-impl ServerMetrics {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn client_connected(&self) {
-        self.clients_connected.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn client_disconnected(&self) {
-        self.clients_disconnected.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn tx_sent(&self) {
-        self.transactions_sent.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn active_clients(&self) -> u64 {
-        let connected = self.clients_connected.load(Ordering::Relaxed);
-        let disconnected = self.clients_disconnected.load(Ordering::Relaxed);
-        connected.saturating_sub(disconnected)
-    }
-
-    pub fn snapshot(&self) -> ServerSnapshot {
-        ServerSnapshot {
-            active_clients: self.active_clients(),
-            total_connected: self.clients_connected.load(Ordering::Relaxed),
-            transactions_sent: self.transactions_sent.load(Ordering::Relaxed),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ServerSnapshot {
-    pub active_clients: u64,
-    pub total_connected: u64,
-    pub transactions_sent: u64,
-}
-
-impl ServerSnapshot {
-    pub fn summary(&self) -> String {
-        format!(
-            "clients={} total={} txs_sent={}",
-            self.active_clients, self.total_connected, self.transactions_sent
-        )
-    }
-}
-
-// ============================================================================
-// Latency Tracker
-// ============================================================================
 
 /// Ring buffer size for latency samples (must be power of 2 for fast modulo).
 const LATENCY_RING_SIZE: usize = 1024;

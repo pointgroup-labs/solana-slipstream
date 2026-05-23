@@ -23,7 +23,10 @@
 
 pub mod config;
 pub mod jito_heartbeat;
+#[allow(dead_code)] // gRPC entry points are consumed from the binary crate
 pub mod server;
+#[allow(dead_code)] // snapshot/summary helpers used only from the binary crate
+mod server_metrics;
 
 pub mod proto {
     pub use solana_slipstream_proto::slipstream::*;
@@ -51,9 +54,7 @@ pub use solana_slipstream_shreds::decoder::{
     DecodeResult, DecodedTransaction, RawDecodeResult, ShredDecoder, extract_slot,
 };
 pub use solana_slipstream_shreds::listener::{ListenerConfig, PacketBatch, ShredListener};
-pub use solana_slipstream_shreds::metrics::{
-    DeshredMetrics, LatencyTracker, ListenerMetrics, ServerMetrics,
-};
+pub use solana_slipstream_shreds::metrics::{DeshredMetrics, LatencyTracker, ListenerMetrics};
 pub use solana_slipstream_shreds::parallel::ParallelDecoder;
 
 pub use proto::{

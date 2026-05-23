@@ -23,6 +23,7 @@ mod config;
 mod jito_heartbeat;
 mod replay;
 mod server;
+mod server_metrics;
 
 mod proto {
     pub use solana_slipstream_proto::slipstream::*;
@@ -59,7 +60,7 @@ use solana_slipstream_shreds::{
     batch, decoder,
     decoder::ShredDecoder,
     listener::{PacketBatch, ShredListener},
-    metrics::{LatencyTracker, ListenerMetrics, ServerMetrics},
+    metrics::{LatencyTracker, ListenerMetrics},
     parallel::ParallelDecoder,
 };
 
@@ -68,6 +69,7 @@ use crate::{
     jito_heartbeat::{JitoConfig, JitoHeartbeat},
     proto::Transaction,
     server::spawn_grpc_server,
+    server_metrics::ServerMetrics,
 };
 
 #[derive(Parser, Debug)]

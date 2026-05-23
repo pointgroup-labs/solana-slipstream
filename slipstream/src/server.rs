@@ -8,7 +8,7 @@ use tokio::sync::broadcast;
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status};
 
-use solana_slipstream_shreds::metrics::ServerMetrics;
+use crate::server_metrics::ServerMetrics;
 
 use crate::proto::{
     StreamTransactionsRequest, Transaction,
@@ -24,7 +24,7 @@ pub struct SlipstreamImpl {
 }
 
 impl SlipstreamImpl {
-    pub fn new(
+    pub(crate) fn new(
         tx_sender: broadcast::Sender<Arc<Transaction>>,
         metrics: Arc<ServerMetrics>,
     ) -> Self {
@@ -202,7 +202,7 @@ impl Default for ServerConfig {
 }
 
 /// Start the gRPC server with graceful shutdown support.
-pub async fn start_grpc_server(
+pub(crate) async fn start_grpc_server(
     config: ServerConfig,
     tx_sender: broadcast::Sender<Arc<Transaction>>,
     metrics: Arc<ServerMetrics>,
@@ -267,7 +267,7 @@ impl GrpcServerHandle {
 }
 
 /// Spawn gRPC server in a separate thread with graceful shutdown support.
-pub fn spawn_grpc_server(
+pub(crate) fn spawn_grpc_server(
     config: ServerConfig,
     tx_sender: broadcast::Sender<Arc<Transaction>>,
     metrics: Arc<ServerMetrics>,
