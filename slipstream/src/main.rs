@@ -533,8 +533,10 @@ async fn spawn_jito_heartbeats(
 ) -> anyhow::Result<()> {
     use crate::jito_heartbeat::fetch_public_ip;
 
-    // Collect all Jito sources
-    let jito_sources: Vec<_> = sources.iter().filter(|s| s.jito.is_some()).collect();
+    let jito_sources: Vec<_> = sources
+        .iter()
+        .filter_map(|source| source.jito.as_ref().map(|jito| (source, jito)))
+        .collect();
 
     if jito_sources.is_empty() {
         return Ok(());
@@ -545,21 +547,21 @@ async fn spawn_jito_heartbeats(
     // Auto-detect public IP once if any source needs it
     let auto_public_ip = if jito_sources
         .iter()
-        .any(|s| s.jito.as_ref().unwrap().public_ip.is_none())
+        .any(|(_, jito)| jito.public_ip.is_none())
     {
         Some(fetch_public_ip().await?)
     } else {
         None
     };
 
-    for source in jito_sources {
-        let jito_cfg = source.jito.as_ref().unwrap();
+    for (source, jito_cfg) in jito_sources {
         let name = source.name.as_deref().unwrap_or("jito");
         let port = source.bind_addr.port();
 
-        let public_ip = jito_cfg
-            .public_ip
-            .unwrap_or_else(|| auto_public_ip.expect("public_ip should have been auto-detected"));
+        let public_ip = match jito_cfg.public_ip.or(auto_public_ip) {
+            Some(public_ip) => public_ip,
+            None => anyhow::bail!("public_ip was not configured or auto-detected"),
+        };
 
         let config = JitoConfig {
             block_engine_url: jito_cfg.block_engine_url.clone(),
