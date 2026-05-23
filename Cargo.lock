@@ -3374,8 +3374,8 @@ dependencies = [
  "reqwest",
  "serde",
  "solana-sdk",
- "solana-slipstream-deshred",
  "solana-slipstream-proto",
+ "solana-slipstream-shreds",
  "subtle",
  "tokio",
  "tokio-stream",
@@ -3384,7 +3384,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "solana-slipstream-deshred"
+name = "solana-slipstream-proto"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
+name = "solana-slipstream-shreds"
 version = "0.1.0"
 dependencies = [
  "ahash 0.8.12",
@@ -3402,17 +3413,6 @@ dependencies = [
  "solana-sdk",
  "subtle",
  "tokio",
-]
-
-[[package]]
-name = "solana-slipstream-proto"
-version = "0.1.0"
-dependencies = [
- "prost",
- "prost-types",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
 ]
 
 [[package]]

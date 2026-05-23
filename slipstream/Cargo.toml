@@ -27,7 +27,7 @@ pcap = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 solana-sdk = { workspace = true }
-solana-slipstream-deshred = { path = "../deshred" }
+solana-slipstream-shreds = { path = "../shreds" }
 solana-slipstream-proto = { path = "../proto" }
 subtle = { workspace = true }
 tokio = { workspace = true }

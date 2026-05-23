@@ -8,8 +8,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use solana_slipstream_deshred::config::DecoderConfig;
-use solana_slipstream_deshred::listener::ListenerConfig;
+use solana_slipstream_shreds::config::DecoderConfig;
+use solana_slipstream_shreds::listener::ListenerConfig;
 
 use crate::server::ServerConfig;
 
