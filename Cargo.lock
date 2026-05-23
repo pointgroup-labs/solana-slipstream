@@ -3374,20 +3374,17 @@ dependencies = [
  "log",
  "lru 0.18.0",
  "pcap",
- "prost",
- "prost-types",
  "reed-solomon-erasure",
  "reqwest",
  "serde",
  "socket2",
  "solana-sdk",
+ "solana-slipstream-proto",
  "subtle",
  "tokio",
  "tokio-stream",
  "toml",
  "tonic",
- "tonic-prost",
- "tonic-prost-build",
 ]
 
 [[package]]
@@ -3397,6 +3394,13 @@ version = "0.1.0"
 [[package]]
 name = "solana-slipstream-proto"
 version = "0.1.0"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
 
 [[package]]
 name = "solana-slot-hashes"

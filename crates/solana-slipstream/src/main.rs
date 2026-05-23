@@ -31,19 +31,19 @@ mod replay;
 mod server;
 
 mod proto {
-    tonic::include_proto!("tx_streamer");
+    pub use solana_slipstream_proto::tx_streamer::*;
 }
 
 #[allow(dead_code)]
 mod jito_proto {
     pub mod auth {
-        tonic::include_proto!("auth");
+        pub use solana_slipstream_proto::jito::auth::*;
     }
     pub mod shredstream {
-        tonic::include_proto!("shredstream");
+        pub use solana_slipstream_proto::jito::shredstream::*;
     }
     pub mod shared {
-        tonic::include_proto!("shared");
+        pub use solana_slipstream_proto::jito::shared::*;
     }
 }
 

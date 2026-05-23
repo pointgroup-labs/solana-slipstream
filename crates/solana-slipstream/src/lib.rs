@@ -32,22 +32,22 @@ pub mod parallel;
 pub mod replay;
 pub mod server;
 
-/// Generated protobuf code for the transaction streamer service.
+/// Re-export of the generated tx_streamer protobuf code.
 pub mod proto {
-    tonic::include_proto!("tx_streamer");
+    pub use solana_slipstream_proto::tx_streamer::*;
 }
 
-/// Generated protobuf code for Jito authentication and shredstream.
+/// Re-export of the generated Jito protobuf code.
 #[allow(dead_code)]
 pub mod jito_proto {
     pub mod auth {
-        tonic::include_proto!("auth");
+        pub use solana_slipstream_proto::jito::auth::*;
     }
     pub mod shredstream {
-        tonic::include_proto!("shredstream");
+        pub use solana_slipstream_proto::jito::shredstream::*;
     }
     pub mod shared {
-        tonic::include_proto!("shared");
+        pub use solana_slipstream_proto::jito::shared::*;
     }
 }
 
@@ -66,17 +66,21 @@ pub use proto::{
 pub use server::GrpcServerHandle;
 
 /// Extension helpers for the proto `Transaction` type whose binary fields
-/// (`signature`, `account_keys`) are raw `Bytes`.
-impl Transaction {
-    /// Base58-encoded signature string (for logging / display).
+/// (`signature`, `account_keys`) are raw `Bytes`. Trait-based because the
+/// type is defined in `solana-slipstream-proto` (orphan rules).
+pub trait TransactionExt {
+    fn signature_string(&self) -> String;
+    fn account_keys_strings(&self) -> Vec<String>;
+}
+
+impl TransactionExt for Transaction {
     #[inline]
-    pub fn signature_string(&self) -> String {
+    fn signature_string(&self) -> String {
         bs58::encode(&self.signature).into_string()
     }
 
-    /// Account keys as base58 strings.
     #[inline]
-    pub fn account_keys_strings(&self) -> Vec<String> {
+    fn account_keys_strings(&self) -> Vec<String> {
         self.account_keys
             .iter()
             .map(|k| bs58::encode(k).into_string())
