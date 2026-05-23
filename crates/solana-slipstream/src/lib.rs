@@ -32,12 +32,10 @@ pub mod parallel;
 pub mod replay;
 pub mod server;
 
-/// Re-export of the generated tx_streamer protobuf code.
 pub mod proto {
     pub use solana_slipstream_proto::tx_streamer::*;
 }
 
-/// Re-export of the generated Jito protobuf code.
 #[allow(dead_code)]
 pub mod jito_proto {
     pub mod auth {
@@ -51,7 +49,6 @@ pub mod jito_proto {
     }
 }
 
-// Re-export proto types for convenience
 pub use config::{Config, DecoderConfig, JitoSourceConfig, ShredSourceConfig};
 pub use decoder::{DecodeResult, DecodedTransaction, RawDecodeResult, ShredDecoder, extract_slot};
 pub use jito_heartbeat::{JitoConfig, JitoHeartbeat};

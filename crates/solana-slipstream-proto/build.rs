@@ -1,6 +1,7 @@
-//! Build script for compiling protobuf definitions.
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // `.bytes(...)` makes prost generate `bytes::Bytes` instead of `Vec<u8>`
+    // for these fields so the streaming hot path stays zero-copy across the
+    // listener -> decoder -> gRPC encode boundary.
     tonic_prost_build::configure()
         .bytes("Transaction.signature")
         .bytes("Transaction.data")
