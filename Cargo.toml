@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
-    "solana-slipstream-proto",
-    "solana-slipstream-deshred",
-    "solana-slipstream",
+    "proto",
+    "deshred",
+    "slipstream",
 ]
 
 # Forbidden-dep contract (enforced by code review until cargo-deny lands):

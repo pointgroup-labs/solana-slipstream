@@ -8,24 +8,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .bytes("Transaction.account_keys")
         .build_server(true)
         .build_client(true)
-        .compile_protos(&["../proto/tx_streamer.proto"], &["../proto/"])?;
+        .compile_protos(&["protos/tx_streamer.proto"], &["protos/"])?;
 
     tonic_prost_build::configure()
         .build_server(false)
         .build_client(true)
         .compile_protos(
             &[
-                "../proto/jito/auth.proto",
-                "../proto/jito/shredstream.proto",
-                "../proto/jito/shared.proto",
+                "protos/jito/auth.proto",
+                "protos/jito/shredstream.proto",
+                "protos/jito/shared.proto",
             ],
-            &["../proto/jito/"],
+            &["protos/jito/"],
         )?;
 
-    println!("cargo:rerun-if-changed=../proto/tx_streamer.proto");
-    println!("cargo:rerun-if-changed=../proto/jito/auth.proto");
-    println!("cargo:rerun-if-changed=../proto/jito/shredstream.proto");
-    println!("cargo:rerun-if-changed=../proto/jito/shared.proto");
+    println!("cargo:rerun-if-changed=protos/tx_streamer.proto");
+    println!("cargo:rerun-if-changed=protos/jito/auth.proto");
+    println!("cargo:rerun-if-changed=protos/jito/shredstream.proto");
+    println!("cargo:rerun-if-changed=protos/jito/shared.proto");
 
     Ok(())
 }
