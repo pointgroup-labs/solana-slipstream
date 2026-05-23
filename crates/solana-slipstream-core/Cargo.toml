@@ -1,0 +1,8 @@
+[package]
+name = "solana-slipstream-core"
+version = "0.1.0"
+edition = "2024"
+description = "Shred decoding, FEC, and packet-listener engine for solana-slipstream"
+
+[lib]
+path = "src/lib.rs"

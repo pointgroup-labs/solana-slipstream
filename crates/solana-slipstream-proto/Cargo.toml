@@ -1,0 +1,8 @@
+[package]
+name = "solana-slipstream-proto"
+version = "0.1.0"
+edition = "2024"
+description = "Generated gRPC stubs and protobuf types for solana-slipstream"
+
+[lib]
+path = "src/lib.rs"

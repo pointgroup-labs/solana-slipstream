@@ -3391,6 +3391,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-slipstream-core"
+version = "0.1.0"
+
+[[package]]
+name = "solana-slipstream-proto"
+version = "0.1.0"
+
+[[package]]
 name = "solana-slot-hashes"
 version = "3.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
