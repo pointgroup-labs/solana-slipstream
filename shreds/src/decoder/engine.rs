@@ -24,7 +24,7 @@ use super::types::{DecodeResult, DecodedTransaction, RawDecodeResult};
 use crate::{
     batch::{self, BatchMetrics},
     fec::{FecMetrics, FecSet, FecSetId, ReedSolomonCache, parse_coding_shred},
-    metrics::DeshredMetrics,
+    metrics::ShredMetrics,
 };
 
 // Shred header constants (from Solana protocol)
@@ -245,7 +245,7 @@ pub struct ShredDecoder {
     /// Lowest slot currently tracked — used to skip cleanup when unnecessary.
     min_slot_tracked: Slot,
     decoded_slots: AHashSet<Slot>,
-    metrics: DeshredMetrics,
+    metrics: ShredMetrics,
     fec_metrics: FecMetrics,
     /// FEC sets for recovery, keyed by (slot, fec_set_index)
     fec_sets: AHashMap<FecSetId, FecSet>,
@@ -296,7 +296,7 @@ impl ShredDecoder {
             highest_slot_seen: 0,
             min_slot_tracked: Slot::MAX,
             decoded_slots: AHashSet::new(),
-            metrics: DeshredMetrics::default(),
+            metrics: ShredMetrics::default(),
             fec_metrics: FecMetrics::default(),
             fec_sets: AHashMap::new(),
             rs_cache: ReedSolomonCache::new(),
@@ -323,7 +323,7 @@ impl ShredDecoder {
         self.disable_fec_set_path = disabled;
     }
 
-    pub fn metrics(&self) -> &DeshredMetrics {
+    pub fn metrics(&self) -> &ShredMetrics {
         &self.metrics
     }
 

@@ -636,14 +636,14 @@ fn report_metrics(
     server: &ServerMetrics,
     latency: &LatencyTracker,
 ) {
-    let (deshred, fec, tracked_slots, tracked_fec_sets, highest_slot) = decoder.collect_metrics();
+    let (shred, fec, tracked_slots, tracked_fec_sets, highest_slot) = decoder.collect_metrics();
     info!(
         "METRICS | slots={} fec_sets={} highest={} | {} | {} | {} | {} | {}",
         tracked_slots,
         tracked_fec_sets,
         highest_slot,
         listener.snapshot().summary(),
-        deshred.summary(),
+        shred.summary(),
         fec.summary(),
         server.snapshot().summary(),
         latency.summary(),

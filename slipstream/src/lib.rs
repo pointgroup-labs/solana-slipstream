@@ -54,7 +54,7 @@ pub use solana_slipstream_shreds::decoder::{
     DecodeResult, DecodedTransaction, RawDecodeResult, ShredDecoder, extract_slot,
 };
 pub use solana_slipstream_shreds::listener::{ListenerConfig, PacketBatch, ShredListener};
-pub use solana_slipstream_shreds::metrics::{DeshredMetrics, LatencyTracker, ListenerMetrics};
+pub use solana_slipstream_shreds::metrics::{LatencyTracker, ListenerMetrics, ShredMetrics};
 pub use solana_slipstream_shreds::parallel::ParallelDecoder;
 
 pub use proto::{

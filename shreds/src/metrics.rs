@@ -7,7 +7,7 @@ use std::{
 
 /// Metrics for the shred decoder.
 #[derive(Debug, Default, Clone)]
-pub struct DeshredMetrics {
+pub struct ShredMetrics {
     pub packets_received: u64,
     pub parse_errors: u64,
     /// Coding shreds (FEC) - intentionally skipped, not errors
@@ -59,7 +59,7 @@ pub struct DeshredMetrics {
     pub cross_fec_joined_txs: u64,
 }
 
-impl std::ops::AddAssign for DeshredMetrics {
+impl std::ops::AddAssign for ShredMetrics {
     fn add_assign(&mut self, rhs: Self) {
         self.packets_received += rhs.packets_received;
         self.parse_errors += rhs.parse_errors;
@@ -88,7 +88,7 @@ impl std::ops::AddAssign for DeshredMetrics {
     }
 }
 
-impl DeshredMetrics {
+impl ShredMetrics {
     pub fn summary(&self) -> String {
         let decode_success_rate = if self.slot_decode_attempts > 0 {
             let successes = self

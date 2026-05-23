@@ -28,7 +28,7 @@ use crate::{
     decoder::{DecodeResult, ShredDecoder, extract_slot},
     fec::FecMetrics,
     listener::PacketBatch,
-    metrics::DeshredMetrics,
+    metrics::ShredMetrics,
 };
 
 /// A batch of packets routed to a specific worker thread.
@@ -46,7 +46,7 @@ enum WorkerMessage {
 
 /// Aggregated metrics snapshot from a single worker.
 struct WorkerMetricsSnapshot {
-    pub deshred: DeshredMetrics,
+    pub shred: ShredMetrics,
     pub fec: FecMetrics,
     pub tracked_slots: usize,
     pub tracked_fec_sets: usize,
@@ -196,15 +196,15 @@ impl ParallelDecoder {
     /// Collect aggregated metrics from all workers.
     ///
     /// Sends a metrics request to each worker and waits for responses.
-    /// Returns `(aggregated_deshred, aggregated_fec, total_tracked_slots,
+    /// Returns `(aggregated_shred, aggregated_fec, total_tracked_slots,
     /// total_tracked_fec_sets, max_highest_slot)`.
-    pub fn collect_metrics(&self) -> (DeshredMetrics, FecMetrics, usize, usize, u64) {
+    pub fn collect_metrics(&self) -> (ShredMetrics, FecMetrics, usize, usize, u64) {
         // Send metrics requests to all workers
         for sender in &self.worker_senders {
             let _ = sender.try_send(WorkerRequest::MetricsRequest);
         }
 
-        let mut agg_deshred = DeshredMetrics::default();
+        let mut agg_shred = ShredMetrics::default();
         let mut agg_fec = FecMetrics::default();
         let mut total_tracked_slots = 0usize;
         let mut total_tracked_fec_sets = 0usize;
@@ -222,7 +222,7 @@ impl ParallelDecoder {
 
             match self.result_receiver.recv_timeout(timeout) {
                 Ok(WorkerMessage::Metrics(snapshot)) => {
-                    agg_deshred += snapshot.deshred;
+                    agg_shred += snapshot.shred;
                     agg_fec += snapshot.fec;
                     total_tracked_slots += snapshot.tracked_slots;
                     total_tracked_fec_sets += snapshot.tracked_fec_sets;
@@ -239,7 +239,7 @@ impl ParallelDecoder {
         }
 
         (
-            agg_deshred,
+            agg_shred,
             agg_fec,
             total_tracked_slots,
             total_tracked_fec_sets,
@@ -305,7 +305,7 @@ fn worker_loop(
             }
             WorkerRequest::MetricsRequest => {
                 let snapshot = WorkerMetricsSnapshot {
-                    deshred: decoder.metrics().clone(),
+                    shred: decoder.metrics().clone(),
                     fec: decoder.fec_metrics().clone(),
                     tracked_slots: decoder.tracked_slots(),
                     tracked_fec_sets: decoder.tracked_fec_sets(),
@@ -376,25 +376,23 @@ mod tests {
         decoder.dispatch(&batch);
         std::thread::sleep(Duration::from_millis(50));
 
-        let (deshred, _fec, _slots, _fec_sets, _highest) = decoder.collect_metrics();
+        let (shred, _fec, _slots, _fec_sets, _highest) = decoder.collect_metrics();
         // At least worker 0 should have received the packet
         assert!(
-            deshred.packets_received > 0
-                || deshred.parse_errors > 0
-                || deshred.too_small_skipped > 0
+            shred.packets_received > 0 || shred.parse_errors > 0 || shred.too_small_skipped > 0
         );
 
         decoder.shutdown();
     }
 
     #[test]
-    fn test_deshred_metrics_add_assign() {
-        let mut a = DeshredMetrics {
+    fn test_shred_metrics_add_assign() {
+        let mut a = ShredMetrics {
             packets_received: 10,
             shreds_added: 5,
             ..Default::default()
         };
-        let b = DeshredMetrics {
+        let b = ShredMetrics {
             packets_received: 20,
             shreds_added: 15,
             ..Default::default()
