@@ -6,11 +6,6 @@ members = [
     "slipstream",
 ]
 
-# Forbidden-dep contract (enforced by code review until cargo-deny lands):
-#   - solana-slipstream-deshred MUST NOT depend on tonic, tonic-prost, prost, prost-types, reqwest.
-#   - solana-slipstream-deshred MUST NOT depend on solana-slipstream-proto.
-#   - solana-slipstream-proto MUST NOT depend on solana-sdk, libc, reqwest.
-
 [workspace.dependencies]
 ahash = "0.8"
 anyhow = "1.0"
