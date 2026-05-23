@@ -1,4 +1,4 @@
-# This file configures the tx_streamer service that receives
+# This file configures the slipstream service that receives
 # shreds from gateways and streams transactions via gRPC.
 #
 # Supports multiple shred sources:

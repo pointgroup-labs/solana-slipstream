@@ -12,18 +12,18 @@ use solana_slipstream_deshred::metrics::ServerMetrics;
 
 use crate::proto::{
     StreamTransactionsRequest, Transaction,
-    tx_streamer_service_server::{TxStreamerService, TxStreamerServiceServer},
+    slipstream_service_server::{SlipstreamService, SlipstreamServiceServer},
 };
 
 /// gRPC service for transaction streaming.
 /// Uses Arc<Transaction> in the broadcast channel, and all binary fields
 /// use bytes::Bytes (O(1) clone via Arc) — no deep copy per subscriber.
-pub struct TxStreamService {
+pub struct SlipstreamImpl {
     tx_sender: broadcast::Sender<Arc<Transaction>>,
     metrics: Arc<ServerMetrics>,
 }
 
-impl TxStreamService {
+impl SlipstreamImpl {
     pub fn new(
         tx_sender: broadcast::Sender<Arc<Transaction>>,
         metrics: Arc<ServerMetrics>,
@@ -49,7 +49,7 @@ fn transaction_matches_filter(tx: &Transaction, accounts_filter: &HashSet<[u8; 3
 }
 
 #[tonic::async_trait]
-impl TxStreamerService for TxStreamService {
+impl SlipstreamService for SlipstreamImpl {
     type StreamTransactionsStream =
         Pin<Box<dyn Stream<Item = Result<Transaction, Status>> + Send + 'static>>;
 
@@ -208,7 +208,7 @@ pub async fn start_grpc_server(
     metrics: Arc<ServerMetrics>,
     shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<(), tonic::transport::Error> {
-    let service = TxStreamService::new(tx_sender, metrics);
+    let service = SlipstreamImpl::new(tx_sender, metrics);
 
     info!("gRPC server starting on {}", config.bind_addr);
 
@@ -217,7 +217,7 @@ pub async fn start_grpc_server(
     if let Some(token) = &config.auth_token {
         info!("Authentication enabled");
         let interceptor = AuthInterceptor::new(token.clone());
-        let svc = TxStreamerServiceServer::with_interceptor(service, interceptor);
+        let svc = SlipstreamServiceServer::with_interceptor(service, interceptor);
 
         if let Some(shutdown_rx) = shutdown {
             server
@@ -232,7 +232,7 @@ pub async fn start_grpc_server(
         }
     } else {
         warn!("Authentication DISABLED - server is open to all clients");
-        let svc = TxStreamerServiceServer::new(service);
+        let svc = SlipstreamServiceServer::new(service);
 
         if let Some(shutdown_rx) = shutdown {
             server
@@ -351,7 +351,7 @@ mod tests {
     async fn test_service_creation() {
         let (tx, _) = broadcast::channel(100);
         let metrics = Arc::new(ServerMetrics::new());
-        let service = TxStreamService::new(tx, metrics);
+        let service = SlipstreamImpl::new(tx, metrics);
         assert!(Arc::strong_count(&service.metrics) >= 1);
     }
 }

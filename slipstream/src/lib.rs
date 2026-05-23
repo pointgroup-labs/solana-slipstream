@@ -19,14 +19,14 @@
 //! Re-exports gRPC proto types for client usage:
 //! - [`Transaction`] - Streamed transaction with signature, data, and slot
 //! - [`StreamTransactionsRequest`] - Request to start streaming
-//! - [`TxStreamerServiceClient`] - gRPC client for connecting to the streamer
+//! - [`SlipstreamServiceClient`] - gRPC client for connecting to the streamer
 
 pub mod config;
 pub mod jito_heartbeat;
 pub mod server;
 
 pub mod proto {
-    pub use solana_slipstream_proto::tx_streamer::*;
+    pub use solana_slipstream_proto::slipstream::*;
 }
 
 #[allow(dead_code)]
@@ -58,8 +58,8 @@ pub use solana_slipstream_deshred::parallel::ParallelDecoder;
 
 pub use proto::{
     StreamTransactionsRequest, Transaction,
-    tx_streamer_service_client::TxStreamerServiceClient,
-    tx_streamer_service_server::{TxStreamerService, TxStreamerServiceServer},
+    slipstream_service_client::SlipstreamServiceClient,
+    slipstream_service_server::{SlipstreamService, SlipstreamServiceServer},
 };
 
 /// Extension helpers for the proto `Transaction` type whose binary fields

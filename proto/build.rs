@@ -8,7 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .bytes("Transaction.account_keys")
         .build_server(true)
         .build_client(true)
-        .compile_protos(&["protos/tx_streamer.proto"], &["protos/"])?;
+        .compile_protos(&["protos/slipstream.proto"], &["protos/"])?;
 
     tonic_prost_build::configure()
         .build_server(false)
@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &["protos/jito/"],
         )?;
 
-    println!("cargo:rerun-if-changed=protos/tx_streamer.proto");
+    println!("cargo:rerun-if-changed=protos/slipstream.proto");
     println!("cargo:rerun-if-changed=protos/jito/auth.proto");
     println!("cargo:rerun-if-changed=protos/jito/shredstream.proto");
     println!("cargo:rerun-if-changed=protos/jito/shared.proto");

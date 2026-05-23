@@ -10,13 +10,13 @@
 //!
 //! ```bash
 //! # Standard mode (BDN/passive UDP)
-//! tx_streamer --listen-addr 0.0.0.0:20000 --grpc-addr 0.0.0.0:50051
+//! slipstream --listen-addr 0.0.0.0:20000 --grpc-addr 0.0.0.0:50051
 //!
 //! # With config file (supports multiple sources including Jito)
-//! tx_streamer -c config.toml
+//! slipstream -c config.toml
 //!
 //! # Replay from pcap file
-//! tx_streamer --replay shreds.pcap
+//! slipstream --replay shreds.pcap
 //! ```
 
 mod config;
@@ -25,7 +25,7 @@ mod replay;
 mod server;
 
 mod proto {
-    pub use solana_slipstream_proto::tx_streamer::*;
+    pub use solana_slipstream_proto::slipstream::*;
 }
 
 #[allow(dead_code)]
@@ -71,7 +71,7 @@ use crate::{
 };
 
 #[derive(Parser, Debug)]
-#[command(name = "tx_streamer")]
+#[command(name = "slipstream")]
 #[command(about = "Decode Solana shreds into transaction stream")]
 struct Args {
     /// UDP address for shreds from
@@ -169,7 +169,7 @@ fn main() -> anyhow::Result<()> {
     };
 
     print_banner();
-    info!("Starting tx_streamer...");
+    info!("Starting slipstream...");
     info!("  gRPC:     {}", config.server.bind_addr);
     info!(
         "  Auth:     {}",

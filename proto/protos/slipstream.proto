@@ -1,5 +1,5 @@
 syntax = "proto3";
-package tx_streamer;
+package slipstream;
 
 // Transaction message containing the raw transaction data and metadata.
 // Signature and account keys are raw bytes (not base58) for zero-copy performance.
@@ -18,7 +18,7 @@ message Transaction {
 }
 
 // Service for streaming transactions reconstructed from shreds.
-service TxStreamerService {
+service SlipstreamService {
   // Stream transactions as they are reconstructed from shreds
   rpc StreamTransactions(StreamTransactionsRequest) returns (stream Transaction) {}
 }

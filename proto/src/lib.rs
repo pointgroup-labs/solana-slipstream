@@ -4,8 +4,8 @@
 //! downstream consumers (e.g. a bot crate) can depend on the wire types
 //! without pulling in the decoder or listener.
 
-pub mod tx_streamer {
-    tonic::include_proto!("tx_streamer");
+pub mod slipstream {
+    tonic::include_proto!("slipstream");
 }
 
 #[allow(dead_code)]

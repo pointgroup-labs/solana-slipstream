@@ -1,4 +1,4 @@
-//! Pcap replay functionality for testing tx_streamer locally.
+//! Pcap replay functionality for testing slipstream locally.
 //!
 //! This module allows replaying captured shred packets from a pcap file,
 //! useful for testing without a live gateway connection.
