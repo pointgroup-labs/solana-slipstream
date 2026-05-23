@@ -22,10 +22,12 @@ clap = { workspace = true }
 crossbeam-channel = { workspace = true }
 ctrlc = { workspace = true }
 env_logger = { workspace = true }
+libc = { workspace = true }
 log = { workspace = true }
 pcap = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
+socket2 = { workspace = true }
 solana-sdk = { workspace = true }
 solana-slipstream-shreds = { path = "../shreds" }
 solana-slipstream-proto = { path = "../proto" }

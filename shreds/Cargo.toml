@@ -14,12 +14,10 @@ async-trait = { workspace = true }
 bs58 = { workspace = true }
 bytes = { workspace = true }
 crossbeam-channel = { workspace = true }
-libc = { workspace = true }
 log = { workspace = true }
 lru = { workspace = true }
 reed-solomon-erasure = { workspace = true }
 serde = { workspace = true }
-socket2 = { workspace = true }
 solana-sdk = { workspace = true }
 subtle = { workspace = true }
 tokio = { workspace = true }

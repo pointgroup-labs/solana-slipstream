@@ -21,7 +21,8 @@ use crossbeam_channel::{SendTimeoutError, Sender, TrySendError};
 use log::{debug, error, info, trace, warn};
 use socket2::{Domain, Protocol, Socket, Type};
 
-use crate::metrics::ListenerMetrics;
+use crate::listener_metrics::ListenerMetrics;
+use solana_slipstream_shreds::PacketBatch;
 
 /// Receive buffer per datagram: 65536 bytes (max UDP payload + 1).
 /// Gateways send both raw shreds (~1KB) and transaction batch packets
@@ -39,10 +40,6 @@ const RECV_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 /// so the total pre-allocated buffer is 16 × 64KB = 1MB per thread.
 #[cfg(target_os = "linux")]
 const RECVMMSG_BATCH_SIZE: usize = 16;
-
-/// Batch of packets to send to the decoder.
-/// Uses Bytes for efficient zero-copy slicing in the decoder.
-pub type PacketBatch = Vec<Bytes>;
 
 /// UDP listener configuration.
 #[derive(Debug, Clone)]

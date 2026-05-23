@@ -25,9 +25,9 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use log::{debug, info, warn};
 
 use crate::{
+    PacketBatch,
     decoder::{DecodeResult, ShredDecoder, extract_slot},
     fec::FecMetrics,
-    listener::PacketBatch,
     metrics::ShredMetrics,
 };
 

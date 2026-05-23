@@ -21,6 +21,8 @@
 
 mod config;
 mod jito_heartbeat;
+mod listener;
+mod listener_metrics;
 mod replay;
 mod server;
 mod server_metrics;
@@ -57,16 +59,14 @@ use log::{error, info, warn};
 use tokio::sync::broadcast;
 
 use solana_slipstream_shreds::{
-    batch, decoder,
-    decoder::ShredDecoder,
-    listener::{PacketBatch, ShredListener},
-    metrics::{LatencyTracker, ListenerMetrics},
-    parallel::ParallelDecoder,
+    PacketBatch, batch, decoder, decoder::ShredDecoder, parallel::ParallelDecoder,
 };
 
 use crate::{
     config::Config,
     jito_heartbeat::{JitoConfig, JitoHeartbeat},
+    listener::ShredListener,
+    listener_metrics::{LatencyTracker, ListenerMetrics},
     proto::Transaction,
     server::spawn_grpc_server,
     server_metrics::ServerMetrics,

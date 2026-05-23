@@ -9,8 +9,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use solana_slipstream_shreds::decoder::DecoderConfig;
-use solana_slipstream_shreds::listener::ListenerConfig;
 
+use crate::listener::ListenerConfig;
 use crate::server::ServerConfig;
 
 /// Jito shredstream configuration for a source.
