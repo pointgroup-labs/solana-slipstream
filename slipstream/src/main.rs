@@ -21,6 +21,7 @@
 
 mod config;
 mod jito_heartbeat;
+mod replay;
 mod server;
 
 mod proto {
@@ -60,7 +61,6 @@ use solana_slipstream_deshred::{
     listener::{PacketBatch, ShredListener},
     metrics::{LatencyTracker, ListenerMetrics, ServerMetrics},
     parallel::ParallelDecoder,
-    replay,
 };
 
 use crate::{

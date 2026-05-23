@@ -11,5 +11,3 @@ pub mod fec;
 pub mod listener;
 pub mod metrics;
 pub mod parallel;
-#[cfg(feature = "replay")]
-pub mod replay;
