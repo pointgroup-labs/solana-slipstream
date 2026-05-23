@@ -7,11 +7,21 @@
 use bytes::Bytes;
 
 pub mod batch;
-pub mod decoder;
+mod engine;
 pub mod fec;
 pub mod metrics;
 pub mod parallel;
+mod types;
+
+pub use engine::{ShredDecoder, extract_slot};
+pub use types::{DecodeResult, DecodedTransaction, RawDecodeResult};
 
 /// Batch of packets to send to the decoder.
 /// Uses Bytes for efficient zero-copy slicing in the decoder.
 pub type PacketBatch = Vec<Bytes>;
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // Public API for library consumers
+pub struct DecoderConfig {
+    pub num_threads: usize,
+}

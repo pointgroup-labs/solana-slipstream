@@ -59,7 +59,7 @@ use log::{error, info, warn};
 use tokio::sync::broadcast;
 
 use solana_slipstream_decoder::{
-    PacketBatch, batch, decoder, decoder::ShredDecoder, parallel::ParallelDecoder,
+    DecodeResult, PacketBatch, ShredDecoder, batch, parallel::ParallelDecoder,
 };
 
 use crate::{
@@ -607,7 +607,7 @@ async fn spawn_jito_heartbeats(
 /// move them into the proto struct. No allocation, no copying on the hot path.
 /// Bytes::clone() is O(1) (Arc increment), so broadcasting to N subscribers is cheap.
 fn emit_results(
-    results: Vec<decoder::DecodeResult>,
+    results: Vec<DecodeResult>,
     tx_sender: &broadcast::Sender<Arc<Transaction>>,
     latency_tracker: &mut LatencyTracker,
 ) {

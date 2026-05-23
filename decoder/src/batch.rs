@@ -31,7 +31,7 @@ use bytes::Bytes;
 use log::{debug, trace, warn};
 use solana_sdk::clock::Slot;
 
-use crate::decoder::{DecodeResult, DecodedTransaction};
+use crate::{DecodeResult, DecodedTransaction};
 
 /// Batch header size in bytes.
 const BATCH_HEADER_SIZE: usize = 24;

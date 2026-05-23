@@ -53,12 +53,12 @@ pub use config::{Config, JitoSourceConfig, ShredSourceConfig};
 pub use jito_heartbeat::{JitoConfig, JitoHeartbeat};
 pub use server::GrpcServerHandle;
 
-pub use solana_slipstream_decoder::decoder::DecoderConfig;
-pub use solana_slipstream_decoder::decoder::{
-    DecodeResult, DecodedTransaction, RawDecodeResult, ShredDecoder, extract_slot,
-};
+pub use solana_slipstream_decoder::DecoderConfig;
 pub use solana_slipstream_decoder::metrics::ShredMetrics;
 pub use solana_slipstream_decoder::parallel::ParallelDecoder;
+pub use solana_slipstream_decoder::{
+    DecodeResult, DecodedTransaction, RawDecodeResult, ShredDecoder, extract_slot,
+};
 
 pub use proto::{
     StreamTransactionsRequest, Transaction,

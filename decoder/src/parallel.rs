@@ -25,10 +25,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use log::{debug, info, warn};
 
 use crate::{
-    PacketBatch,
-    decoder::{DecodeResult, ShredDecoder, extract_slot},
-    fec::FecMetrics,
-    metrics::ShredMetrics,
+    DecodeResult, PacketBatch, ShredDecoder, extract_slot, fec::FecMetrics, metrics::ShredMetrics,
 };
 
 /// A batch of packets routed to a specific worker thread.
