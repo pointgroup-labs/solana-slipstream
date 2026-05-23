@@ -8,22 +8,22 @@ description = "Shred decoding, FEC, and packet-listener engine for solana-slipst
 path = "src/lib.rs"
 
 [dependencies]
-ahash = "0.8"
-anyhow = "1.0"
-async-trait = "0.1"
-bs58 = "0.5"
-bytes = "1.11"
-crossbeam-channel = "0.5"
-libc = "0.2"
-log = "0.4"
-lru = "0.18"
-pcap = { version = "2.4", optional = true }
-reed-solomon-erasure = "6.0"
-serde = { version = "1.0", features = ["derive"] }
-socket2 = { version = "0.6", features = ["all"] }
-solana-sdk = { version = "4.0", features = ["full"] }
-subtle = "2.6"
-tokio = { version = "1.52", features = ["full"] }
+ahash = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+bs58 = { workspace = true }
+bytes = { workspace = true }
+crossbeam-channel = { workspace = true }
+libc = { workspace = true }
+log = { workspace = true }
+lru = { workspace = true }
+pcap = { workspace = true, optional = true }
+reed-solomon-erasure = { workspace = true }
+serde = { workspace = true }
+socket2 = { workspace = true }
+solana-sdk = { workspace = true }
+subtle = { workspace = true }
+tokio = { workspace = true }
 
 [features]
 replay = ["dep:pcap"]
