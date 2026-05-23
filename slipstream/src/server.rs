@@ -40,11 +40,10 @@ fn transaction_matches_filter(tx: &Transaction, accounts_filter: &HashSet<[u8; 3
     }
 
     tx.account_keys.iter().any(|key| {
-        key.len() == 32 && {
-            // SAFETY: we just checked len == 32
-            let arr: &[u8; 32] = key[..32].try_into().unwrap();
-            accounts_filter.contains(arr)
-        }
+        let Ok(account_key) = <&[u8; 32]>::try_from(key.as_ref()) else {
+            return false;
+        };
+        accounts_filter.contains(account_key)
     })
 }
 
