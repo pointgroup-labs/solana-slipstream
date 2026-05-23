@@ -5,7 +5,6 @@
 //! conversion lives bin-side (see `solana-slipstream`'s `emit_results`).
 
 pub mod batch;
-pub mod config;
 pub mod decoder;
 pub mod fec;
 pub mod listener;
