@@ -42,10 +42,11 @@ pub mod jito_proto {
     }
 }
 
-pub use config::{Config, DecoderConfig, JitoSourceConfig, ShredSourceConfig};
+pub use config::{Config, JitoSourceConfig, ShredSourceConfig};
 pub use jito_heartbeat::{JitoConfig, JitoHeartbeat};
 pub use server::GrpcServerHandle;
 
+pub use solana_slipstream_core::config::DecoderConfig;
 pub use solana_slipstream_core::decoder::{
     DecodeResult, DecodedTransaction, RawDecodeResult, ShredDecoder, extract_slot,
 };

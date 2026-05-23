@@ -8,6 +8,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use solana_slipstream_core::config::DecoderConfig;
 use solana_slipstream_core::listener::ListenerConfig;
 
 use crate::server::ServerConfig;
@@ -251,13 +252,6 @@ impl Default for DecoderConfigFile {
             num_threads: default_decoder_threads(),
         }
     }
-}
-
-/// Runtime decoder configuration.
-#[derive(Debug, Clone)]
-#[allow(dead_code)] // Public API for library consumers
-pub struct DecoderConfig {
-    pub num_threads: usize,
 }
 
 /// Server configuration from file.
