@@ -1,4 +1,4 @@
-//! solana-slipstream-core — shred decoding, FEC, packet listener.
+//! solana-slipstream-deshred — shred decoding, FEC, packet listener.
 //!
 //! Invariant: this crate MUST NOT depend on solana-slipstream-proto, tonic,
 //! tonic-prost, prost, or reqwest. All DecodedTransaction -> proto::Transaction

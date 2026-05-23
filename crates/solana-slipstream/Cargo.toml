@@ -26,7 +26,7 @@ log = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 solana-sdk = { workspace = true }
-solana-slipstream-core = { path = "../solana-slipstream-core", features = ["replay"] }
+solana-slipstream-deshred = { path = "../solana-slipstream-deshred", features = ["replay"] }
 solana-slipstream-proto = { path = "../solana-slipstream-proto" }
 subtle = { workspace = true }
 tokio = { workspace = true }

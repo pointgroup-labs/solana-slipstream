@@ -3373,7 +3373,7 @@ dependencies = [
  "reqwest",
  "serde",
  "solana-sdk",
- "solana-slipstream-core",
+ "solana-slipstream-deshred",
  "solana-slipstream-proto",
  "subtle",
  "tokio",
@@ -3383,7 +3383,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "solana-slipstream-core"
+name = "solana-slipstream-deshred"
 version = "0.1.0"
 dependencies = [
  "ahash 0.8.12",
