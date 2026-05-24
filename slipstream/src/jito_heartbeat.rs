@@ -34,36 +34,28 @@ use crate::jito_proto::{
     shredstream::{Heartbeat, shredstream_client::ShredstreamClient},
 };
 
-/// Configuration for Jito shredstream connection.
 #[derive(Debug, Clone)]
 pub struct JitoConfig {
-    /// Jito Block Engine URL (e.g., "https://mainnet.block-engine.jito.wtf")
     pub block_engine_url: String,
-    /// Optional separate auth URL (defaults to block_engine_url)
+    /// Defaults to `block_engine_url` when `None`.
     pub auth_url: Option<String>,
-    /// Path to keypair file for authentication
     pub keypair_path: String,
-    /// Desired regions to receive shreds from (e.g., ["amsterdam", "frankfurt"])
     pub regions: Vec<String>,
-    /// Public IP address that Jito will send shreds to
     pub public_ip: IpAddr,
-    /// Port to receive shreds on (same as UDP listener port)
+    /// Must match the UDP listener port — Jito sends shreds here.
     pub port: u16,
 }
 
 impl JitoConfig {
-    /// Get the auth URL (falls back to block_engine_url if not set).
     pub fn auth_url(&self) -> &str {
         self.auth_url.as_deref().unwrap_or(&self.block_engine_url)
     }
 
-    /// Get the socket address for receiving shreds.
     pub fn socket_addr(&self) -> SocketAddr {
         SocketAddr::new(self.public_ip, self.port)
     }
 }
 
-/// Bearer token interceptor for gRPC requests.
 #[derive(Clone)]
 struct BearerInterceptor {
     token: Arc<ArcSwap<String>>,
@@ -85,25 +77,17 @@ impl Interceptor for BearerInterceptor {
     }
 }
 
-/// Jito Block Engine heartbeat client.
-///
-/// Manages authentication and periodic heartbeats to keep the shred stream alive.
 pub struct JitoHeartbeat {
     config: JitoConfig,
     keypair: Arc<Keypair>,
     exit: Arc<AtomicBool>,
-    /// Cached auth channel - created once and reused
     auth_channel: Channel,
-    /// Cached block engine channel - created once and reused
     block_engine_channel: Channel,
 }
 
 impl JitoHeartbeat {
-    /// Create a new Jito heartbeat client.
-    ///
-    /// Creates gRPC channels once during initialization to avoid
-    /// "Region connection limit exceeded" errors from creating new
-    /// connections on every session restart.
+    /// Channels are created once here, not per session restart, to avoid
+    /// "Region connection limit exceeded" errors from Jito.
     pub async fn new(config: JitoConfig, exit: Arc<AtomicBool>) -> anyhow::Result<Self> {
         let keypair = Arc::new(read_keypair_file(Path::new(&config.keypair_path)).map_err(
             |e| {
@@ -122,7 +106,6 @@ impl JitoHeartbeat {
             config.socket_addr()
         );
 
-        // Create channels ONCE here, not on every session restart
         let auth_channel = create_grpc_channel(config.auth_url()).await?;
         let block_engine_channel = create_grpc_channel(&config.block_engine_url).await?;
 
@@ -151,7 +134,6 @@ impl JitoHeartbeat {
         ready_rx
     }
 
-    /// Run the heartbeat loop.
     async fn run(self, ready_tx: mpsc::Sender<bool>) {
         let mut ready_sent = false;
         let mut consecutive_failures = 0u32;
@@ -159,7 +141,6 @@ impl JitoHeartbeat {
         while !self.exit.load(Ordering::Relaxed) {
             match self.heartbeat_session().await {
                 Ok(()) => {
-                    // Clean exit (shutdown requested)
                     break;
                 }
                 Err(e) => {
@@ -175,7 +156,6 @@ impl JitoHeartbeat {
                 }
             }
 
-            // Signal ready after first successful connection
             if !ready_sent {
                 let _ = ready_tx.send(true).await;
                 ready_sent = true;
@@ -185,15 +165,11 @@ impl JitoHeartbeat {
         info!("Jito heartbeat loop exiting");
     }
 
-    /// Run a single heartbeat session (authenticate + heartbeat loop).
-    ///
     /// Reuses cached gRPC channels instead of creating new ones.
     async fn heartbeat_session(&self) -> anyhow::Result<()> {
-        // Clone cached channels (cheap operation - just Arc clone internally)
         let auth_channel = self.auth_channel.clone();
         let block_engine_channel = self.block_engine_channel.clone();
 
-        // Authenticate using cached auth channel
         let mut auth_client = AuthServiceClient::new(auth_channel);
         let (access_token, refresh_token) = self.authenticate(&mut auth_client).await?;
 
@@ -202,10 +178,8 @@ impl JitoHeartbeat {
             self.config.socket_addr()
         );
 
-        // Create shared token storage
         let token_storage = Arc::new(ArcSwap::from_pointee(access_token.value.clone()));
 
-        // Spawn token refresh task
         let refresh_handle = self.spawn_token_refresh(
             auth_client,
             token_storage.clone(),
@@ -213,30 +187,25 @@ impl JitoHeartbeat {
             refresh_token,
         );
 
-        // Create shredstream client with bearer interceptor
         let interceptor = BearerInterceptor {
             token: token_storage,
         };
         let mut shredstream_client =
             ShredstreamClient::with_interceptor(block_engine_channel, interceptor);
 
-        // Heartbeat loop
         let result = self.heartbeat_loop(&mut shredstream_client).await;
 
-        // Clean up refresh task
         refresh_handle.abort();
 
         result
     }
 
-    /// Authenticate with Jito auth service.
     async fn authenticate(
         &self,
         auth_client: &mut AuthServiceClient<Channel>,
     ) -> anyhow::Result<(Token, Token)> {
         let pubkey_bytes = self.keypair.pubkey().to_bytes().to_vec();
 
-        // Step 1: Request challenge
         debug!("Requesting auth challenge from Jito...");
         let challenge_resp = auth_client
             .generate_auth_challenge(GenerateAuthChallengeRequest {
@@ -246,13 +215,11 @@ impl JitoHeartbeat {
             .await?
             .into_inner();
 
-        // Step 2: Sign challenge
         let challenge = format!("{}-{}", self.keypair.pubkey(), challenge_resp.challenge);
         let signature = self.keypair.sign_message(challenge.as_bytes());
 
         debug!("Signing challenge and requesting tokens...");
 
-        // Step 3: Get tokens
         let tokens_resp = auth_client
             .generate_auth_tokens(GenerateAuthTokensRequest {
                 challenge,
@@ -272,7 +239,6 @@ impl JitoHeartbeat {
         Ok((access_token, refresh_token))
     }
 
-    /// Spawn token refresh background task.
     fn spawn_token_refresh(
         &self,
         mut auth_client: AuthServiceClient<Channel>,
@@ -372,7 +338,6 @@ impl JitoHeartbeat {
         let mut failed_count = 0u64;
 
         while !self.exit.load(Ordering::Relaxed) {
-            // Send heartbeat
             let heartbeat = Heartbeat {
                 socket: Some(socket.clone()),
                 regions: self.config.regions.clone(),
@@ -396,7 +361,6 @@ impl JitoHeartbeat {
                     failed_count += 1;
                     warn!("Jito heartbeat failed: {}", e);
 
-                    // If we haven't had a successful heartbeat in 30 seconds, reconnect
                     if last_heartbeat.elapsed() > Duration::from_secs(30) {
                         return Err(anyhow::anyhow!("heartbeat timeout: {}", e));
                     }
@@ -411,7 +375,6 @@ impl JitoHeartbeat {
     }
 }
 
-/// Create a gRPC channel with TLS support.
 async fn create_grpc_channel(url: &str) -> anyhow::Result<Channel> {
     let endpoint = if url.starts_with("https") {
         Endpoint::from_shared(url.to_string())?
@@ -443,7 +406,6 @@ pub async fn fetch_public_ip() -> anyhow::Result<IpAddr> {
 
     let ip: IpAddr = response.trim().parse()?;
 
-    // Verify it's actually IPv4
     if !ip.is_ipv4() {
         anyhow::bail!("Expected IPv4 address, got: {}", ip);
     }

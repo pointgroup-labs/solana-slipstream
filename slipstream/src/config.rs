@@ -13,50 +13,40 @@ use solana_slipstream_decoder::DecoderConfig;
 use crate::listener::ListenerConfig;
 use crate::server::ServerConfig;
 
-/// Jito shredstream configuration for a source.
-///
-/// When present, the source will use Jito Block Engine authentication
-/// and send heartbeats to receive shreds.
+/// Jito Block Engine authentication and heartbeat parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JitoSourceConfig {
-    /// Jito Block Engine URL (e.g., "https://mainnet.block-engine.jito.wtf")
+    /// e.g., `"https://mainnet.block-engine.jito.wtf"`.
     pub block_engine_url: String,
 
-    /// Optional separate auth URL (defaults to block_engine_url)
+    /// Defaults to `block_engine_url` when unset.
     #[serde(default)]
     pub auth_url: Option<String>,
 
-    /// Path to keypair file for authentication
     pub auth_keypair: String,
 
-    /// Desired regions to receive shreds from (e.g., ["amsterdam", "frankfurt"])
+    /// e.g., `["amsterdam", "frankfurt"]`.
     #[serde(default)]
     pub regions: Vec<String>,
 
-    /// Public IP address that Jito will send shreds to.
-    /// If not set, will be auto-detected via ifconfig.me
+    /// Auto-detected via ifconfig.me if not set.
     #[serde(default)]
     pub public_ip: Option<std::net::IpAddr>,
 }
 
-/// Configuration for a single shred source (UDP endpoint).
-///
-/// Each source can have different settings optimized for its gateway.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShredSourceConfig {
     /// Human-readable name for this source (for logging/metrics).
     #[serde(default)]
     pub name: Option<String>,
 
-    /// UDP address to bind for receiving shreds.
     pub bind_addr: SocketAddr,
 
-    /// Number of receiver threads for this source.
     /// Defaults to the global `listener.num_threads` if not set.
     #[serde(default)]
     pub num_threads: Option<usize>,
 
-    /// Jito-specific configuration. When present, enables Jito heartbeat mode.
+    /// When present, enables Jito heartbeat mode.
     #[serde(default)]
     pub jito: Option<JitoSourceConfig>,
 
@@ -76,7 +66,6 @@ pub struct ShredSourceConfig {
     pub bind_device: Option<String>,
 }
 
-/// Main configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -122,15 +111,12 @@ impl Config {
         Ok(toml::from_str(&content)?)
     }
 
-    /// Get the shred sources to use.
-    ///
-    /// If `shred_sources` is non-empty, returns those.
-    /// Otherwise, falls back to `listener.bind_addr` for backwards compatibility.
+    /// Returns configured `shred_sources`, or a single legacy source from
+    /// `listener.bind_addr` if none are configured.
     pub fn get_shred_sources(&self) -> Vec<ShredSourceConfig> {
         if !self.shred_sources.is_empty() {
             self.shred_sources.clone()
         } else {
-            // Fallback to legacy single listener config
             vec![ShredSourceConfig {
                 name: Some("default".to_string()),
                 bind_addr: self.listener.bind_addr,
@@ -143,7 +129,6 @@ impl Config {
         }
     }
 
-    /// Create a ListenerConfig for a specific shred source.
     pub fn to_listener_config_for_source(&self, source: &ShredSourceConfig) -> ListenerConfig {
         ListenerConfig {
             bind_addr: source.bind_addr,
@@ -187,7 +172,6 @@ impl Config {
     }
 }
 
-/// Listener configuration from file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListenerConfigFile {
     #[serde(default = "default_listen_addr")]
@@ -234,10 +218,9 @@ impl Default for ListenerConfigFile {
     }
 }
 
-/// Decoder configuration from file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecoderConfigFile {
-    /// Number of parallel decoder threads (packets are partitioned by slot).
+    /// Packets are partitioned by slot across these threads.
     #[serde(default = "default_decoder_threads")]
     pub num_threads: usize,
 }
@@ -254,7 +237,6 @@ impl Default for DecoderConfigFile {
     }
 }
 
-/// Server configuration from file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfigFile {
     #[serde(default = "default_grpc_addr")]
@@ -263,7 +245,7 @@ pub struct ServerConfigFile {
     #[serde(default = "default_broadcast_buffer")]
     pub broadcast_buffer_size: usize,
 
-    /// API key for client authentication (optional - if not set, auth is disabled).
+    /// When unset, auth is disabled.
     #[serde(default)]
     pub auth_token: Option<String>,
 }
@@ -285,7 +267,6 @@ impl Default for ServerConfigFile {
     }
 }
 
-/// Logging configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoggingConfig {
     #[serde(default = "default_log_level")]
@@ -304,7 +285,6 @@ impl Default for LoggingConfig {
     }
 }
 
-/// Generate example config file.
 pub fn generate_example_config() -> String {
     let example = Config {
         shred_sources: vec![

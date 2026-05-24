@@ -229,7 +229,6 @@ fn main() -> anyhow::Result<()> {
         rt.block_on(async { spawn_jito_heartbeats(&shred_sources, &config, exit.clone()).await })?;
     }
 
-    // Spawn a listener for each shred source
     info!("Starting UDP listeners...");
     let mut listeners = Vec::with_capacity(shred_sources.len());
     for source in &shred_sources {
@@ -284,7 +283,6 @@ fn run_replay_mode(pcap_path: &str, delay_ms: u64, full_slot_only: bool) -> anyh
         info!("Mode: --full-slot-only (FEC-set fast path disabled)");
     }
 
-    // Try batch detection on the first valid packet
     let is_batch = packets.iter().any(|p| batch::detect_batch(p).is_some());
 
     if is_batch {
@@ -473,7 +471,6 @@ fn run_main_loop(
         let batch = match packet_receiver.recv_timeout(timeout) {
             Ok(batch) => batch,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                // Drain any results that workers have produced while we waited
                 let results = parallel_decoder.drain_results();
                 emit_results(results, &tx_sender, &mut latency_tracker);
 
@@ -494,10 +491,8 @@ fn run_main_loop(
             }
         };
 
-        // Dispatch packets to worker threads by slot partition
         parallel_decoder.dispatch(&batch);
 
-        // Drain decoded results from all workers
         let results = parallel_decoder.drain_results();
         emit_results(results, &tx_sender, &mut latency_tracker);
 
@@ -512,7 +507,6 @@ fn run_main_loop(
         }
     }
 
-    // Final drain and metrics
     let results = parallel_decoder.drain_results();
     emit_results(results, &tx_sender, &mut latency_tracker);
     report_metrics(
@@ -525,7 +519,6 @@ fn run_main_loop(
     parallel_decoder.shutdown();
 }
 
-/// Spawn Jito heartbeat tasks for sources that have Jito configuration.
 async fn spawn_jito_heartbeats(
     sources: &[config::ShredSourceConfig],
     _config: &Config,
@@ -581,7 +574,6 @@ async fn spawn_jito_heartbeats(
             Ok(heartbeat) => {
                 let mut ready_rx = heartbeat.spawn();
 
-                // Wait for initial authentication (with timeout)
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(30)) => {
                         warn!("Jito '{}' authentication timeout, continuing anyway", name);

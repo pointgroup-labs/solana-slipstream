@@ -15,9 +15,8 @@ use crate::proto::{
     slipstream_service_server::{SlipstreamService, SlipstreamServiceServer},
 };
 
-/// gRPC service for transaction streaming.
-/// Uses Arc<Transaction> in the broadcast channel, and all binary fields
-/// use bytes::Bytes (O(1) clone via Arc) — no deep copy per subscriber.
+/// Subscribers share `Arc<Transaction>` over the broadcast channel; binary
+/// fields are `bytes::Bytes` so per-subscriber clone is O(1).
 pub struct SlipstreamImpl {
     tx_sender: broadcast::Sender<Arc<Transaction>>,
     metrics: Arc<ServerMetrics>,
@@ -32,8 +31,7 @@ impl SlipstreamImpl {
     }
 }
 
-/// Check if a transaction involves any of the filtered accounts.
-/// Compares raw 32-byte public keys — no base58 encoding or string allocation.
+/// Compares raw 32-byte pubkeys — no base58 allocation per match attempt.
 fn transaction_matches_filter(tx: &Transaction, accounts_filter: &HashSet<[u8; 32]>) -> bool {
     if accounts_filter.is_empty() {
         return true;
@@ -97,14 +95,12 @@ impl SlipstreamService for SlipstreamImpl {
             loop {
                 match broadcast_rx.recv().await {
                     Ok(transaction) => {
-                        // Apply account filter if present
                         if !transaction_matches_filter(&transaction, &accounts_filter) {
                             continue;
                         }
 
-                        // Dereference Arc — clone the Transaction for this subscriber's channel.
-                        // The Arc means only one deep clone per matched subscriber, not per
-                        // broadcast.
+                        // One deep clone per matched subscriber — the Arc keeps
+                        // unmatched subscribers cheap.
                         if tx.send(Ok((*transaction).clone())).await.is_err() {
                             debug!("Client {} disconnected", client);
                             break;
@@ -142,16 +138,13 @@ impl AuthInterceptor {
         }
     }
 
-    /// Constant-time token comparison to prevent timing attacks.
     fn verify_token(&self, provided: &str) -> bool {
         let expected_bytes = self.expected_token.as_bytes();
         let provided_bytes = provided.as_bytes();
 
-        // Length comparison is not constant-time, but we pad to hide length info
-        // by always comparing at least max length bytes
+        // Length-mismatch early-return does leak length, but the expected token
+        // length is a static server config — only the secret bytes are sensitive.
         if expected_bytes.len() != provided_bytes.len() {
-            // Still do a comparison to maintain constant time
-            let _ = expected_bytes.ct_eq(expected_bytes);
             return false;
         }
 
@@ -180,7 +173,6 @@ impl tonic::service::Interceptor for AuthInterceptor {
     }
 }
 
-/// gRPC server configuration.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub bind_addr: SocketAddr,
@@ -199,7 +191,6 @@ impl Default for ServerConfig {
     }
 }
 
-/// Start the gRPC server with graceful shutdown support.
 pub(crate) async fn start_grpc_server(
     config: ServerConfig,
     tx_sender: broadcast::Sender<Arc<Transaction>>,
@@ -253,7 +244,6 @@ pub struct GrpcServerHandle {
 }
 
 impl GrpcServerHandle {
-    /// Signal the server to shut down gracefully and wait for it to complete.
     pub fn shutdown(self) {
         if let Some(tx) = self.shutdown_tx {
             let _ = tx.send(());
@@ -264,7 +254,6 @@ impl GrpcServerHandle {
     }
 }
 
-/// Spawn gRPC server in a separate thread with graceful shutdown support.
 pub(crate) fn spawn_grpc_server(
     config: ServerConfig,
     tx_sender: broadcast::Sender<Arc<Transaction>>,

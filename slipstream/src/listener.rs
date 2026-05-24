@@ -41,7 +41,6 @@ const RECV_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const RECVMMSG_BATCH_SIZE: usize = 16;
 
-/// UDP listener configuration.
 #[derive(Debug, Clone)]
 pub struct ListenerConfig {
     pub bind_addr: SocketAddr,
@@ -76,7 +75,6 @@ impl Default for ListenerConfig {
     }
 }
 
-/// UDP shred packet listener.
 pub struct ShredListener {
     handles: Vec<JoinHandle<()>>,
     exit: Arc<AtomicBool>,
@@ -101,7 +99,6 @@ impl ShredListener {
         let mut handles = Vec::with_capacity(config.num_threads);
 
         for thread_id in 0..config.num_threads {
-            // Create independent socket per thread with SO_REUSEPORT
             let socket = create_reuseport_socket(
                 config.bind_addr,
                 &config.multicast_groups,
@@ -241,7 +238,7 @@ fn receiver_loop(
     receiver_loop_single(socket, sender, exit, metrics, batch_size, batch_timeout);
 }
 
-/// Receiver loop using single `recv()` per packet (non-Linux fallback).
+/// Receiver loop for the non-Linux fallback (no `recvmmsg`).
 #[cfg(not(target_os = "linux"))]
 fn receiver_loop_single(
     socket: UdpSocket,
@@ -318,7 +315,6 @@ fn receiver_loop_mmsg(
     // Pre-allocate contiguous receive buffer: mmsg_batch × UDP_BUFFER_SIZE
     let mut recv_buf = vec![0u8; mmsg_batch * UDP_BUFFER_SIZE];
 
-    // Pre-allocate iovec and mmsghdr arrays
     let mut iovecs: Vec<libc::iovec> = (0..mmsg_batch)
         .map(|i| libc::iovec {
             iov_base: recv_buf[i * UDP_BUFFER_SIZE..].as_mut_ptr() as *mut libc::c_void,
@@ -326,7 +322,6 @@ fn receiver_loop_mmsg(
         })
         .collect();
 
-    // sockaddr storage for each message
     let mut addrs: Vec<libc::sockaddr_storage> = vec![unsafe { std::mem::zeroed() }; mmsg_batch];
 
     let mut msghdrs: Vec<libc::mmsghdr> = (0..mmsg_batch)

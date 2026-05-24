@@ -16,8 +16,7 @@ mod types;
 pub use engine::{ShredDecoder, extract_slot};
 pub use types::{DecodeResult, DecodedTransaction, RawDecodeResult};
 
-/// Batch of packets to send to the decoder.
-/// Uses Bytes for efficient zero-copy slicing in the decoder.
+/// `Bytes` so downstream slicing stays zero-copy.
 pub type PacketBatch = Vec<Bytes>;
 
 #[derive(Debug, Clone)]

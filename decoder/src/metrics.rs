@@ -1,13 +1,11 @@
 //! Metrics tracking for the shred decoder.
 
-/// Metrics for the shred decoder.
 #[derive(Debug, Default, Clone)]
 pub struct ShredMetrics {
     pub packets_received: u64,
     pub parse_errors: u64,
-    /// Coding shreds (FEC) - intentionally skipped, not errors
+    /// Coding shreds (FEC) — intentionally skipped, not errors.
     pub coding_shreds_skipped: u64,
-    /// Packets too small to be valid shreds
     pub too_small_skipped: u64,
     pub old_slots_skipped: u64,
     pub already_recovered_skipped: u64,
@@ -17,15 +15,10 @@ pub struct ShredMetrics {
     pub entries_produced: u64,
     pub transactions_extracted: u64,
     pub slots_cleaned: u64,
-    /// Number of slot decode attempts (when we have complete_index set)
     pub slot_decode_attempts: u64,
-    /// Number of failed decodes due to missing shreds
     pub slot_decode_missing_shreds: u64,
-    /// FEC-set-level decode attempts (low-latency path)
     pub fec_set_decode_attempts: u64,
-    /// FEC-set-level decode successes (emitted transactions early)
     pub fec_set_decode_successes: u64,
-    /// Transactions extracted via FEC-set-level decode
     pub fec_set_transactions_extracted: u64,
     /// `parse_shred` fell back to `data.len()` because `size_field` was invalid.
     /// On Merkle data shreds this risks appending merkle root/proof bytes to the

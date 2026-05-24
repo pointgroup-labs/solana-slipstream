@@ -33,7 +33,6 @@ use solana_sdk::clock::Slot;
 
 use crate::{DecodeResult, DecodedTransaction};
 
-/// Batch header size in bytes.
 const BATCH_HEADER_SIZE: usize = 24;
 
 /// Minimum batch packet size (header + at least one 40-byte entry).
@@ -45,28 +44,18 @@ const ENTRY_HEADER_SIZE: usize = 40;
 /// Separator between entries (8 bytes, after entry 0).
 const ENTRY_SEPARATOR_SIZE: usize = 8;
 
-/// Maximum reasonable transaction size (Solana limit is 1232 bytes but batches
-/// may include slightly larger serialized forms).
+/// Solana wire limit is 1232; batches may include slightly larger serialized forms.
 const MAX_TX_SIZE: usize = 2048;
 
-/// Metrics for batch decoding.
 #[derive(Debug, Default, Clone)]
 pub struct BatchMetrics {
-    /// Total batch packets received.
     pub batches_received: u64,
-    /// Total entries processed (hash-only + tx).
     pub entries_processed: u64,
-    /// Hash-only entries (entry_type=0).
     pub hash_only_entries: u64,
-    /// Transaction entries successfully parsed (entry_type=1).
     pub tx_entries_parsed: u64,
-    /// Transaction entries that failed to parse.
     pub tx_parse_errors: u64,
-    /// Packets that looked like a batch but failed header validation.
     pub header_errors: u64,
-    /// Total transactions extracted.
     pub transactions_extracted: u64,
-    /// Unique slots seen.
     pub slots_seen: u64,
 }
 
@@ -97,10 +86,8 @@ impl std::ops::AddAssign for BatchMetrics {
     }
 }
 
-/// Try to detect if a packet is in transaction batch format.
-///
-/// Returns `Some(slot)` if the packet looks like a batch, `None` otherwise.
-/// Detection heuristic:
+/// Returns `Some(slot)` if the packet looks like a batch.
+/// Heuristic:
 /// 1. First 8 bytes decode to a plausible slot number (200M..2B range)
 /// 2. Bytes 8..16 decode to a reasonable entry count (1..10000)
 /// 3. Packet is large enough for at least the header + one entry
@@ -112,18 +99,15 @@ pub fn detect_batch(data: &[u8]) -> Option<Slot> {
     let slot = u64::from_le_bytes(data[0..8].try_into().ok()?);
     let count = u64::from_le_bytes(data[8..16].try_into().ok()?);
 
-    // Plausible slot range: current Solana slots are ~400M+
-    // Allow 200M..2B to be generous
+    // Current Solana slots are ~400M+; 200M..2B is a generous envelope.
     if !(200_000_000..=2_000_000_000).contains(&slot) {
         return None;
     }
 
-    // Reasonable entry count
     if count == 0 || count > 10_000 {
         return None;
     }
 
-    // Verify first entry has a plausible entry_type (0 or 1)
     let body = &data[BATCH_HEADER_SIZE..];
     if body.len() < ENTRY_HEADER_SIZE {
         return None;
@@ -137,9 +121,6 @@ pub fn detect_batch(data: &[u8]) -> Option<Slot> {
     Some(slot)
 }
 
-/// Parse a batch packet into a `DecodeResult`.
-///
-/// Returns `None` if parsing fails or no transactions are found.
 pub fn parse_batch(data: &Bytes, metrics: &mut BatchMetrics, now_ns: u64) -> Option<DecodeResult> {
     let buf: &[u8] = data;
 
@@ -147,7 +128,6 @@ pub fn parse_batch(data: &Bytes, metrics: &mut BatchMetrics, now_ns: u64) -> Opt
         return None;
     }
 
-    // Parse header
     let slot = u64::from_le_bytes(buf[0..8].try_into().ok()?);
     let count = u64::from_le_bytes(buf[8..16].try_into().ok()?) as usize;
     let _field3 = u64::from_le_bytes(buf[16..24].try_into().ok()?);
@@ -188,11 +168,9 @@ pub fn parse_batch(data: &Bytes, metrics: &mut BatchMetrics, now_ns: u64) -> Opt
 
         match entry_type {
             0 => {
-                // Hash-only entry, no transaction data
                 metrics.hash_only_entries += 1;
             }
             1 => {
-                // Transaction data follows — parse the serialized Solana transaction
                 match parse_solana_tx_from_batch(body, body_buf, &mut pos) {
                     Some(tx) => {
                         metrics.tx_entries_parsed += 1;
@@ -200,7 +178,7 @@ pub fn parse_batch(data: &Bytes, metrics: &mut BatchMetrics, now_ns: u64) -> Opt
                     }
                     None => {
                         metrics.tx_parse_errors += 1;
-                        // Can't determine tx length — must stop parsing this batch
+                        // Can't determine tx length — must stop parsing this batch.
                         trace!(
                             "Batch slot {} entry {}: tx parse failed at offset {}",
                             slot, i, pos
@@ -210,7 +188,7 @@ pub fn parse_batch(data: &Bytes, metrics: &mut BatchMetrics, now_ns: u64) -> Opt
                 }
             }
             _ => {
-                // Unknown entry type — stop parsing (can't skip unknown-length data)
+                // Unknown entry type — can't skip unknown-length data.
                 debug!(
                     "Batch slot {} entry {}: unknown entry_type={}",
                     slot, i, entry_type
@@ -242,15 +220,12 @@ pub fn parse_batch(data: &Bytes, metrics: &mut BatchMetrics, now_ns: u64) -> Opt
 
 /// Parse a serialized Solana transaction (legacy or v0) from batch body data.
 ///
-/// The transaction is in standard Solana wire format:
+/// Wire format:
 /// ```text
 /// [num_sigs: compact-u16][signatures: 64*N][message...]
 /// ```
-///
-/// For legacy messages: message starts with num_required_signatures (u8, < 0x80).
-/// For v0 messages: message starts with 0x80 version byte, then message header.
-///
-/// Returns a `DecodedTransaction` with zero-copy `Bytes` slices, or `None` on failure.
+/// Legacy messages start with num_required_signatures (u8, < 0x80).
+/// V0 messages start with 0x80 version byte, then the message header.
 fn parse_solana_tx_from_batch(
     body: &Bytes,
     buf: &[u8],
@@ -258,26 +233,22 @@ fn parse_solana_tx_from_batch(
 ) -> Option<DecodedTransaction> {
     let tx_start = *pos;
 
-    // Read compact-u16 num_signatures
     let num_sigs = read_compact_u16(buf, pos)?;
     if num_sigs == 0 || num_sigs > 256 {
         return None;
     }
 
-    // First signature for DecodedTransaction.signature
     if *pos + 64 > buf.len() {
         return None;
     }
     let sig_start = *pos;
 
-    // Skip all signatures
     let sigs_size = (num_sigs as usize) * 64;
     if *pos + sigs_size > buf.len() {
         return None;
     }
     *pos += sigs_size;
 
-    // Detect versioned (v0) or legacy message
     if *pos >= buf.len() {
         return None;
     }
@@ -373,14 +344,12 @@ fn parse_solana_tx_from_batch(
 
     let tx_end = *pos;
 
-    // Sanity check tx size
     if tx_end - tx_start > MAX_TX_SIZE {
         warn!("Batch tx too large: {} bytes", tx_end - tx_start);
         return None;
     }
 
-    // Build zero-copy DecodedTransaction
-    // body is already a Bytes slice starting at BATCH_HEADER_SIZE
+    // `body` is already a Bytes slice starting at BATCH_HEADER_SIZE.
     let signature = body.slice(sig_start..sig_start + 64);
     let tx_data = body.slice(tx_start..tx_end);
 

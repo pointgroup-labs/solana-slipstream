@@ -1,17 +1,8 @@
-//! Shred decoder - reconstructs Solana entries from raw shreds.
+//! Shred decoder — reconstructs Solana entries from raw shreds.
 //!
 //! Collects incoming shreds, organizes by slot, and deserializes complete
-//! slots into entries containing transactions.
-//!
-//! Features FEC (Forward Error Correction) recovery using Reed-Solomon
-//! erasure coding to reconstruct missing data shreds from coding shreds.
-//!
-//! ## Performance Optimizations
-//!
-//! - Uses `bytes::Bytes` for zero-copy payload handling
-//! - Outputs raw transaction bytes to avoid double serialization
-//! - Uses `ahash` for fast hashing on hot paths
-//! - Pre-allocates vectors where sizes are known
+//! slots into entries containing transactions. Recovers missing data shreds
+//! via Reed-Solomon erasure coding against the coding shreds.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,24 +28,18 @@ const OFFSET_OF_SIZE: usize = 86;
 const DATA_COMPLETE_FLAG: u8 = 0x40; // 0b0100_0000
 const LAST_IN_SLOT_FLAG: u8 = 0xC0; // 0b1100_0000 (includes DATA_COMPLETE)
 
-// Shred variant type patterns (Solana protocol)
-// Legacy variants are specific byte values, Merkle variants use high nibble patterns
-//
-// Legacy (specific bytes):
-//   0x5A = LegacyCode
-//   0xA5 = LegacyData
-//
-// Merkle (high nibble patterns, low nibble = proof_size):
+// Shred variant byte patterns (Solana protocol):
+//   0x5A = LegacyCode, 0xA5 = LegacyData (specific bytes)
+//   Merkle variants use high-nibble patterns; low nibble = proof_size:
 //   0x4X = MerkleCode (chained=false, resigned=false)
-//   0x6X = MerkleCode (chained=true, resigned=false)
-//   0x7X = MerkleCode (chained=true, resigned=true)
+//   0x6X = MerkleCode (chained=true,  resigned=false)
+//   0x7X = MerkleCode (chained=true,  resigned=true)
 //   0x8X = MerkleData (chained=false, resigned=false)
-//   0x9X = MerkleData (chained=true, resigned=false)
-//   0xBX = MerkleData (chained=true, resigned=true)
+//   0x9X = MerkleData (chained=true,  resigned=false)
+//   0xBX = MerkleData (chained=true,  resigned=true)
 const VARIANT_LEGACY_CODE: u8 = 0x5A;
 const VARIANT_LEGACY_DATA: u8 = 0xA5;
 
-// Merkle high nibbles for pattern matching
 const VARIANT_MERKLE_CODE_BASE: u8 = 0x40;
 const VARIANT_MERKLE_CODE_CHAINED: u8 = 0x60;
 const VARIANT_MERKLE_CODE_CHAINED_RESIGNED: u8 = 0x70;
@@ -62,25 +47,19 @@ const VARIANT_MERKLE_DATA_BASE: u8 = 0x80;
 const VARIANT_MERKLE_DATA_CHAINED: u8 = 0x90;
 const VARIANT_MERKLE_DATA_CHAINED_RESIGNED: u8 = 0xB0;
 
-// FEC set index offset in shred header
 const OFFSET_OF_FEC_SET_INDEX: usize = 79;
 
-// Maximum shred payload size (full packet including headers)
 const MAX_SHRED_PAYLOAD_SIZE: usize = 1228;
 
-// Average payload size per shred for pre-allocation (~1KB typical)
 const AVG_PAYLOAD_SIZE: usize = 1024;
 
-// Cleanup frequency - only run cleanup every N batches
 const CLEANUP_BATCH_INTERVAL: u64 = 10;
 
-// Maximum slot jump allowed from highest_slot_seen.
-// Solana produces ~2.5 slots/sec, so 1000 slots ≈ 400s of gap.
-// This prevents a single malicious packet from disabling the decoder
-// by setting highest_slot_seen to a wildly high value.
+// Solana produces ~2.5 slots/sec, so 1000 slots ≈ 400s of gap. Prevents a single
+// malicious packet from disabling the decoder by setting highest_slot_seen to
+// a wildly high value.
 const MAX_SLOT_JUMP: Slot = 1000;
 
-/// Parsed shred header with zero-copy payload.
 #[derive(Debug, Clone)]
 struct ShredInfo {
     slot: Slot,
@@ -88,12 +67,11 @@ struct ShredInfo {
     fec_set_index: u32,
     is_data_complete: bool,
     is_last_in_slot: bool,
-    /// Zero-copy payload using Bytes (data portion only, after headers)
+    /// Data portion only (after headers).
     payload: Bytes,
-    /// Full raw shred data (needed for FEC recovery which operates on full shreds)
+    /// Full packet — needed for FEC recovery which operates on the whole shred.
     #[allow(dead_code)]
     raw_data: Bytes,
-    /// Whether this shred was recovered via FEC (for debugging)
     #[allow(dead_code)]
     fec_recovered: bool,
     /// True if `parse_shred` used the `size_field` fallback (invalid `size_field`).
@@ -101,23 +79,16 @@ struct ShredInfo {
     size_field_fallback: bool,
 }
 
-/// Result of parsing a shred packet.
 #[derive(Debug)]
 enum ParseResult {
-    /// Successfully parsed data shred
     Data(ShredInfo),
-    /// Packet is a coding shred (FEC) - returns the raw packet for FEC processing
+    /// Raw packet handed off to FEC processing.
     CodingShred(Bytes),
-    /// Packet too small to be a valid shred
     TooSmall,
-    /// Unknown or invalid shred variant
     InvalidVariant,
-    /// Slot number failed sanity check
     InvalidSlot,
 }
 
-/// Parse a raw shred packet into header info and payload.
-/// Uses Bytes for zero-copy payload extraction.
 fn parse_shred(data: Bytes) -> ParseResult {
     if data.len() < SIZE_OF_DATA_SHRED_HEADERS {
         return ParseResult::TooSmall;
@@ -126,14 +97,10 @@ fn parse_shred(data: Bytes) -> ParseResult {
     let variant = data[OFFSET_OF_SHRED_VARIANT];
     let high_nibble = variant & 0xF0;
 
-    // Check for legacy variants first (specific byte values)
     if variant == VARIANT_LEGACY_CODE {
         return ParseResult::CodingShred(data);
     }
-    if variant == VARIANT_LEGACY_DATA {
-        // Legacy data shred - process below
-    } else {
-        // Check Merkle variants by high nibble
+    if variant != VARIANT_LEGACY_DATA {
         let is_coding_shred = matches!(
             high_nibble,
             VARIANT_MERKLE_CODE_BASE
@@ -144,7 +111,6 @@ fn parse_shred(data: Bytes) -> ParseResult {
             return ParseResult::CodingShred(data);
         }
 
-        // Check if Merkle data shred
         let is_data_shred = matches!(
             high_nibble,
             VARIANT_MERKLE_DATA_BASE
@@ -179,10 +145,10 @@ fn parse_shred(data: Bytes) -> ParseResult {
 
     let flags = data[OFFSET_OF_FLAGS];
     let is_data_complete = (flags & DATA_COMPLETE_FLAG) != 0;
-    // LAST_IN_SLOT requires both bits (0xC0) to be set
+    // LAST_IN_SLOT requires both bits (0xC0) to be set.
     let is_last_in_slot = (flags & LAST_IN_SLOT_FLAG) == LAST_IN_SLOT_FLAG;
 
-    // Size field = total size including headers
+    // `size_field` is the total shred size including headers.
     let size_field = match data[OFFSET_OF_SIZE..OFFSET_OF_SIZE + 2].try_into() {
         Ok(bytes) => u16::from_le_bytes(bytes) as usize,
         Err(_) => return ParseResult::InvalidVariant,
@@ -199,15 +165,10 @@ fn parse_shred(data: Bytes) -> ParseResult {
         if size_field >= SIZE_OF_DATA_SHRED_HEADERS && size_field <= data.len() {
             (size_field - SIZE_OF_DATA_SHRED_HEADERS, false)
         } else {
-            // size_field is genuinely invalid (e.g. 0 or > packet length). Bump the
-            // metric so we can spot upstream corruption; use packet length as a
-            // last-resort upper bound for diagnostic visibility, but the entry
-            // stream may already be wrong.
             (data.len() - SIZE_OF_DATA_SHRED_HEADERS, true)
         };
 
     let payload_end = SIZE_OF_DATA_SHRED_HEADERS + actual_data_size;
-    // Zero-copy slice using Bytes
     let payload = data.slice(SIZE_OF_DATA_SHRED_HEADERS..payload_end.min(data.len()));
     let raw_data = data;
 
@@ -232,13 +193,9 @@ struct SlotData {
     complete_index: Option<u32>,
     /// Nanoseconds since Unix epoch when we first saw a shred for this slot.
     first_seen_ns: u64,
-    /// Total payload size for pre-allocation
     total_payload_size: usize,
 }
 
-/// Shred decoder - reconstructs entries from raw shred packets.
-/// Uses ahash for faster hashing on the hot path.
-/// Includes FEC recovery using Reed-Solomon erasure coding.
 pub struct ShredDecoder {
     slots: AHashMap<Slot, SlotData>,
     highest_slot_seen: Slot,
@@ -247,27 +204,24 @@ pub struct ShredDecoder {
     decoded_slots: AHashSet<Slot>,
     metrics: ShredMetrics,
     fec_metrics: FecMetrics,
-    /// FEC sets for recovery, keyed by (slot, fec_set_index)
     fec_sets: AHashMap<FecSetId, FecSet>,
-    /// Cached Reed-Solomon decoders for performance
     rs_cache: ReedSolomonCache,
     slot_lookback: Slot,
     batch_count: u64,
-    /// Enable FEC recovery (can be disabled for latency-critical scenarios)
+    /// Disable to trade FEC recovery for lower latency.
     fec_enabled: bool,
-    /// Reusable set for tracking updated slots across batches (avoids per-batch allocation)
+    /// Reused across batches to avoid per-batch allocation.
     updated_slots: AHashSet<Slot>,
-    /// Reusable set for tracking updated FEC sets across batches (avoids per-batch allocation)
+    /// Reused across batches to avoid per-batch allocation.
     updated_fec_sets: AHashSet<FecSetId>,
-    /// FEC sets already decoded (prevents re-emitting transactions)
+    /// FEC sets already decoded (prevents re-emitting transactions).
     decoded_fec_sets: AHashSet<FecSetId>,
-    /// FEC set IDs that became complete during this batch (ready for decode)
+    /// FEC set IDs that became complete during this batch (ready for decode).
     completed_fec_sets: Vec<FecSetId>,
-    /// Slots that have had FEC-set-level transactions emitted (skip full-slot decode)
+    /// Slots that have had FEC-set-level transactions emitted (skip full-slot decode).
     fec_decoded_slots: AHashSet<Slot>,
-    /// Metrics for batch decoding (separate from shred metrics)
     batch_metrics: BatchMetrics,
-    /// Buffer for batch decode results accumulated during `process_packets_common`
+    /// Buffer for batch decode results accumulated during `process_packets_common`.
     batch_results: Vec<DecodeResult>,
     /// Diagnostic: disable the FEC-set-level low-latency path entirely.
     /// When true, transactions are only emitted via full-slot decode. Useful for
@@ -336,22 +290,20 @@ impl ShredDecoder {
         &self.batch_metrics
     }
 
-    /// Process a batch of raw shred packets, return any complete transactions.
-    /// Uses Bytes for zero-copy handling.
+    /// Process a batch of raw shred packets, returning complete transactions.
     ///
     /// Two decode paths:
-    /// 1. **FEC-set-level** (low latency): decode each FEC set as soon as it's complete
-    /// 2. **Full-slot** (fallback): decode when all shreds 0..=complete_index are present
+    /// 1. **FEC-set-level** (low latency): decode each FEC set as soon as it's complete.
+    /// 2. **Full-slot** (fallback): decode when all shreds `0..=complete_index` are present.
     ///
     /// Once any FEC-set-level decode succeeds for a slot, full-slot decode is skipped
     /// for that slot (small boundary TX loss is acceptable for ~100-200ms latency gain).
     pub fn process_packets(&mut self, packets: &[Bytes]) -> Vec<DecodeResult> {
         self.process_packets_common(packets);
 
-        // Drain batch results first (already fully decoded in process_packets_common)
+        // batch_results are already fully decoded by process_packets_common.
         let mut results = std::mem::take(&mut self.batch_results);
 
-        // LOW-LATENCY PATH: Try FEC-set-level decode for completed FEC sets
         let completed_fec = std::mem::take(&mut self.completed_fec_sets);
         if !self.disable_fec_set_path {
             for fec_id in &completed_fec {
@@ -359,10 +311,9 @@ impl ShredDecoder {
             }
         }
 
-        // FALLBACK PATH: Try full-slot decode (skips slots already handled by FEC-set path)
         let updated = std::mem::take(&mut self.updated_slots);
         for slot in &updated {
-            // Skip full-slot decode if FEC-set-level already emitted for this slot
+            // Skip full-slot decode if FEC-set-level already emitted for this slot.
             if self.fec_decoded_slots.contains(slot) {
                 continue;
             }
@@ -371,7 +322,7 @@ impl ShredDecoder {
             }
         }
 
-        // Throttle cleanup - only run every N batches
+        // Throttle cleanup — only run every N batches.
         self.batch_count += 1;
         if self.batch_count.is_multiple_of(CLEANUP_BATCH_INTERVAL) {
             self.cleanup_old_slots();
@@ -382,20 +333,16 @@ impl ShredDecoder {
 
     /// Process a batch of raw shred packets, returning raw entry bytes.
     ///
-    /// This is the zero-copy path for the embedded shred decoder in the bot.
-    /// Instead of parsing entries and extracting transactions (which the bot would
-    /// then have to deserialize again), this returns the raw combined shred payloads
-    /// so the consumer can deserialize entries once directly.
-    ///
-    /// Saves ~30-50μs per transaction by eliminating:
-    /// - `bincode::serialize(&tx)` re-serialization
-    /// - `bs58::encode(signature)` base58 encoding
-    /// - `Pubkey::to_string()` per account key
+    /// Zero-copy path for the embedded shred decoder in the bot: instead of
+    /// parsing entries and extracting transactions (which the bot would then
+    /// have to deserialize again), this returns the raw combined shred payloads
+    /// so the consumer can deserialize entries once directly. Saves ~30-50μs
+    /// per transaction by eliminating `bincode::serialize(&tx)`,
+    /// `bs58::encode(signature)`, and `Pubkey::to_string()` per account key.
     #[allow(dead_code)] // Used by bot crate through lib.rs, not by the binary
     pub fn process_packets_raw(&mut self, packets: &[Bytes]) -> Vec<RawDecodeResult> {
         self.process_packets_common(packets);
 
-        // Try to assemble complete slots as raw bytes (no entry deserialization)
         let updated = std::mem::take(&mut self.updated_slots);
         let mut results = Vec::new();
         for slot in &updated {
@@ -404,7 +351,6 @@ impl ShredDecoder {
             }
         }
 
-        // Throttle cleanup - only run every N batches
         self.batch_count += 1;
         if self.batch_count.is_multiple_of(CLEANUP_BATCH_INTERVAL) {
             self.cleanup_old_slots();
@@ -413,15 +359,13 @@ impl ShredDecoder {
         results
     }
 
-    /// Common packet processing logic shared between `process_packets` and `process_packets_raw`.
+    /// Shared by `process_packets` and `process_packets_raw`.
     fn process_packets_common(&mut self, packets: &[Bytes]) {
-        // Clear sets (defensive — take() at end of previous call already leaves them empty,
-        // but clear() is cheap and guards against future code changes)
+        // Defensive: take() at end of previous call already leaves them empty.
         self.updated_slots.clear();
         self.updated_fec_sets.clear();
         self.completed_fec_sets.clear();
 
-        // Capture timestamp once per batch for efficiency
         let now_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -430,7 +374,7 @@ impl ShredDecoder {
         for packet_data in packets {
             self.metrics.packets_received += 1;
 
-            // Try batch format first (pre-extracted TXs from Jito/Helius/Bloxroute gateways)
+            // Pre-extracted TXs from Jito/Helius/Bloxroute gateways arrive in batch format.
             if batch::detect_batch(packet_data).is_some() {
                 if let Some(result) =
                     batch::parse_batch(packet_data, &mut self.batch_metrics, now_ns)
@@ -461,9 +405,9 @@ impl ShredDecoder {
             };
         }
 
-        // Attempt FEC recovery for updated FEC sets
         if self.fec_enabled {
-            // Take the set to avoid borrow issues (avoids Vec allocation vs drain().collect())
+            // Take the set to avoid borrow issues — also avoids the Vec allocation
+            // that drain().collect() would do.
             let fec_set_ids = std::mem::take(&mut self.updated_fec_sets);
             for fec_set_id in &fec_set_ids {
                 self.try_fec_recovery(*fec_set_id, now_ns);
@@ -471,20 +415,16 @@ impl ShredDecoder {
         }
     }
 
-    /// Process a data shred packet (uses struct-level tracking sets).
     fn process_data_shred_inner(&mut self, shred_info: ShredInfo, now_ns: u64) {
-        // Skip old slots
         if self.highest_slot_seen.saturating_sub(self.slot_lookback) > shred_info.slot {
             self.metrics.old_slots_skipped += 1;
             return;
         }
 
-        // Bump diagnostic counter if this shred used the size_field fallback path.
         if shred_info.size_field_fallback {
             self.metrics.size_field_fallbacks += 1;
         }
 
-        // Skip already decoded slots
         if self.decoded_slots.contains(&shred_info.slot) {
             self.metrics.already_recovered_skipped += 1;
             return;
@@ -495,22 +435,19 @@ impl ShredDecoder {
         let fec_set_index = shred_info.fec_set_index;
         let payload_size = shred_info.payload.len();
 
-        // Use entry API directly to avoid double lookup
+        // entry() avoids the double lookup of get()+insert().
         let slot_data = self.slots.entry(slot).or_insert_with(|| SlotData {
             first_seen_ns: now_ns,
             ..Default::default()
         });
 
-        // Skip duplicates
         if slot_data.shreds.contains_key(&index) {
             self.metrics.duplicates_skipped += 1;
             return;
         }
 
-        // Track first shred for slot
         let is_new_slot = slot_data.shreds.is_empty();
 
-        // Track min slot for optimized cleanup
         if is_new_slot {
             self.min_slot_tracked = self.min_slot_tracked.min(slot);
         }
@@ -519,7 +456,6 @@ impl ShredDecoder {
         slot_data.total_payload_size += payload_size;
 
         if shred_info.is_data_complete || shred_info.is_last_in_slot {
-            // Only update if this is a higher index than what we already have.
             // Multiple FEC sets within a slot may each have a shred with DATA_COMPLETE,
             // but the slot is only truly complete at the highest such index.
             // Without this guard, a late-arriving DATA_COMPLETE shred from an earlier
@@ -531,14 +467,13 @@ impl ShredDecoder {
             }
         }
 
-        // Update highest slot seen, with jump protection against malicious packets.
-        // A single packet with a wildly high slot number (e.g., 9.9B) would otherwise
-        // set highest_slot_seen so high that all real shreds are filtered by slot_lookback.
+        // Jump-protection: a single packet with a wildly high slot number (e.g. 9.9B)
+        // would otherwise set highest_slot_seen so high that all real shreds get
+        // filtered by slot_lookback.
         if slot > self.highest_slot_seen {
             if self.highest_slot_seen == 0 || slot <= self.highest_slot_seen + MAX_SLOT_JUMP {
                 self.highest_slot_seen = slot;
             } else {
-                // Suspicious jump — skip this shred to prevent DoS
                 debug!(
                     "Slot jump too large: {} -> {} (max_jump={}), ignoring",
                     self.highest_slot_seen, slot, MAX_SLOT_JUMP
@@ -548,27 +483,25 @@ impl ShredDecoder {
             }
         }
 
-        // Add to FEC set if FEC is enabled
         if self.fec_enabled {
             let fec_id = FecSetId {
                 slot,
                 fec_set_index,
             };
-            // Calculate position within FEC set (guard against underflow from corrupted data)
+            // Guard against underflow from corrupted data.
             if index >= fec_set_index {
                 let position = (index - fec_set_index) as u16;
 
                 if let Some(fec_set) = self.fec_sets.get_mut(&fec_id) {
-                    // FEC operates on full shred data (header + payload), not just payload
+                    // FEC operates on full shred data (header + payload), not just payload.
                     fec_set.add_data_shred(position, shred_info.raw_data.clone());
                     self.updated_fec_sets.insert(fec_id);
-                    // Check if FEC set is now complete (all data shreds present)
                     if fec_set.is_complete() {
                         self.completed_fec_sets.push(fec_id);
                     }
                 }
-                // Note: We don't create FEC sets from data shreds alone
-                // because we don't know num_data_shreds/num_coding_shreds yet
+                // We don't create FEC sets from data shreds alone — num_data_shreds
+                // and num_coding_shreds are only known once a coding shred arrives.
             }
         }
 
@@ -577,13 +510,11 @@ impl ShredDecoder {
 
         self.updated_slots.insert(slot);
 
-        // Log first shred for slot (useful for debugging latency)
         if is_new_slot {
             trace!("First shred for slot {} at {}", slot, now_ns);
         }
     }
 
-    /// Process a coding shred packet for FEC recovery (uses struct-level tracking sets).
     fn process_coding_shred_inner(&mut self, raw_data: Bytes) {
         let coding_info = match parse_coding_shred(raw_data) {
             Some(info) => info,
@@ -595,12 +526,10 @@ impl ShredDecoder {
 
         self.fec_metrics.coding_shreds_received += 1;
 
-        // Skip old slots
         if self.highest_slot_seen.saturating_sub(self.slot_lookback) > coding_info.slot {
             return;
         }
 
-        // Skip already decoded slots
         if self.decoded_slots.contains(&coding_info.slot) {
             return;
         }
@@ -610,7 +539,6 @@ impl ShredDecoder {
             fec_set_index: coding_info.fec_set_index,
         };
 
-        // Get or create FEC set
         let fec_set = self.fec_sets.entry(fec_id).or_insert_with(|| {
             self.fec_metrics.fec_sets_created += 1;
             FecSet::new(
@@ -622,12 +550,10 @@ impl ShredDecoder {
             )
         });
 
-        // Add the coding shred
         fec_set.add_coding_shred(&coding_info);
         self.updated_fec_sets.insert(fec_id);
 
-        // Also add any data shreds we already have for this FEC set
-        // (they might have arrived before the coding shreds)
+        // Data shreds may have arrived before the coding shreds; backfill them now.
         if let Some(slot_data) = self.slots.get(&coding_info.slot) {
             let fec_start = coding_info.fec_set_index;
             let fec_end = fec_start + coding_info.num_data_shreds as u32;
@@ -635,21 +561,18 @@ impl ShredDecoder {
             for (&shred_index, shred_info) in &slot_data.shreds {
                 if shred_index >= fec_start && shred_index < fec_end {
                     let position = (shred_index - fec_start) as u16;
-                    // FEC operates on full shred data (header + payload)
+                    // FEC operates on full shred data (header + payload).
                     fec_set.add_data_shred(position, shred_info.raw_data.clone());
                 }
             }
         }
 
-        // Check if FEC set is now complete after adding coding + backfilled data shreds
         if fec_set.is_complete() {
             self.completed_fec_sets.push(fec_id);
         }
     }
 
-    /// Attempt FEC recovery for a specific FEC set (uses struct-level updated_slots).
     fn try_fec_recovery(&mut self, fec_id: FecSetId, now_ns: u64) {
-        // Check if FEC set exists and can recover
         let (can_recover, is_complete) = {
             let Some(fec_set) = self.fec_sets.get(&fec_id) else {
                 return;
@@ -663,17 +586,15 @@ impl ShredDecoder {
 
         self.fec_metrics.recovery_attempts += 1;
 
-        // Now do the mutable work - take the FEC set temporarily
+        // Take temporarily so the recovery call can borrow `self.rs_cache` mutably.
         let mut fec_set = match self.fec_sets.remove(&fec_id) {
             Some(set) => set,
             None => return,
         };
 
-        // Use cached RS decoder for recovery
         let recovered_result =
             fec_set.try_recover_with_cache(&mut self.rs_cache, &mut self.fec_metrics);
 
-        // Put the FEC set back
         self.fec_sets.insert(fec_id, fec_set);
 
         match recovered_result {
@@ -685,10 +606,9 @@ impl ShredDecoder {
                 self.fec_metrics.recovery_successes += 1;
                 self.fec_metrics.shreds_recovered += recovered_shreds.len() as u64;
 
-                // FEC recovery succeeded — FEC set is now complete, ready for decode
                 self.completed_fec_sets.push(fec_id);
 
-                // Get erasure parameters from the FEC set (need to read before mutable borrow)
+                // Need to read these before the mutable borrow of slots below.
                 let fec_set = self.fec_sets.get(&fec_id).unwrap();
                 let erasure_offset = fec_set.data_shred_erasure_offset;
                 let is_merkle = erasure_offset > 0;
@@ -701,7 +621,6 @@ impl ShredDecoder {
                     is_merkle
                 );
 
-                // Add recovered shreds to slot data
                 let slot_data = self.slots.entry(fec_id.slot).or_insert_with(|| SlotData {
                     first_seen_ns: now_ns,
                     ..Default::default()
@@ -710,7 +629,6 @@ impl ShredDecoder {
                 for (position, recovered_erasure_shard) in recovered_shreds {
                     let shred_index = fec_id.fec_set_index + position as u32;
 
-                    // Skip if we somehow already have this shred
                     if slot_data.shreds.contains_key(&shred_index) {
                         continue;
                     }
@@ -866,13 +784,10 @@ impl ShredDecoder {
         let combined = self.try_assemble_slot_data(slot)?;
         let first_seen_ns = self.slots.get(&slot).map(|s| s.first_seen_ns).unwrap_or(0);
 
-        // Deserialize entries and extract raw transaction bytes
         let transactions = match self.extract_transactions(&combined) {
             Ok(txs) => txs,
             Err(e) => {
-                // Log more details for debugging
                 if self.metrics.deserialize_errors < 10 {
-                    // Show first 16 bytes and last 16 bytes for diagnostic
                     let first_bytes: Vec<u8> = combined.iter().take(16).copied().collect();
                     let last_bytes: Vec<u8> =
                         combined.iter().rev().take(16).rev().copied().collect();
@@ -927,19 +842,17 @@ impl ShredDecoder {
     }
 
     /// Assemble combined shred payload for a complete slot.
-    ///
     /// Returns `None` if the slot is incomplete (missing shreds).
-    /// This is the shared logic between `try_decode_slot` and `try_assemble_raw_slot`.
+    /// Shared by `try_decode_slot` and `try_assemble_raw_slot`.
     fn try_assemble_slot_data(&mut self, slot: Slot) -> Option<Bytes> {
         let slot_data = self.slots.get(&slot)?;
         let complete_index = slot_data.complete_index?;
         let total_size = slot_data.total_payload_size;
 
-        // Track that we're attempting a decode
         self.metrics.slot_decode_attempts += 1;
 
-        // Check we have all shreds 0..=complete_index
-        // Use a count instead of collecting missing indices (avoids Vec allocation on hot path)
+        // Count instead of collecting missing indices — avoids a Vec allocation
+        // on the hot path.
         let mut missing_count: u32 = 0;
         for i in 0..=complete_index {
             if !slot_data.shreds.contains_key(&i) {
@@ -952,7 +865,7 @@ impl ShredDecoder {
             let need_count = complete_index + 1;
             let coverage = (have_count as f64 / need_count as f64) * 100.0;
 
-            // Log detailed info periodically for debugging (only build Vec on this rare path)
+            // Build the Vec only on this rare logging path.
             if self.metrics.slot_decode_missing_shreds.is_multiple_of(100) {
                 let missing_preview: Vec<u32> = (0..=complete_index)
                     .filter(|i| !slot_data.shreds.contains_key(i))
@@ -974,11 +887,9 @@ impl ShredDecoder {
             return None;
         }
 
-        // Pre-allocate combined buffer based on tracked total size
         let mut combined = BytesMut::with_capacity(total_size.max(AVG_PAYLOAD_SIZE));
         for i in 0..=complete_index {
             if let Some(shred) = slot_data.shreds.get(&i) {
-                // Debug: log first shred payload for diagnosing issues
                 if i == 0 && self.metrics.deserialize_errors < 5 {
                     debug!(
                         "Slot {} shred 0: payload_len={}, fec_recovered={}, first_bytes={:02x?}",
@@ -995,18 +906,12 @@ impl ShredDecoder {
         Some(combined.freeze())
     }
 
-    /// Extract transactions from combined payload bytes.
-    /// Returns raw transaction bytes along with raw signature and account key bytes.
-    /// All fields are zero-copy Bytes slices of the source buffer — no allocation
-    /// beyond the Vec containers.
-    ///
-    /// Uses zero-copy manual wire-format parsing to extract transaction byte slices
-    /// directly from the buffer. This avoids all bincode/serde overhead and allocation.
-    /// ~3-5x faster than the bincode::deserialize_from approach.
+    /// Returns raw transaction bytes plus zero-copy `Bytes` slices for signature
+    /// and account keys. Manual wire-format parse avoids bincode/serde overhead —
+    /// ~3-5x faster than `bincode::deserialize_from`.
     fn extract_transactions(&self, data: &Bytes) -> Result<Vec<DecodedTransaction>, String> {
-        let buf: &[u8] = data; // For helper functions that take &[u8]
+        let buf: &[u8] = data;
 
-        // Debug: log first few bytes to help diagnose deserialization issues
         if buf.len() >= 8 {
             trace!(
                 "Deserializing {} bytes, first 8: {:02x?}",
@@ -1018,9 +923,7 @@ impl ShredDecoder {
         let mut pos = 0;
         let mut transactions = Vec::new();
 
-        // --- Entry-level parsing (bincode fixint_encoding: u64 LE) ---
-
-        // Read num_entries (u64 LE, bincode fixint)
+        // Entry-level parsing (bincode fixint_encoding: u64 LE).
         let num_entries = read_u64_le(buf, &mut pos)?;
         if num_entries > 1024 {
             return Err(format!("too many entries: {}", num_entries));
@@ -1028,11 +931,9 @@ impl ShredDecoder {
 
         for _ in 0..num_entries {
             // Entry layout: { num_hashes: u64, hash: [u8;32], transactions: Vec<Tx> }
-            // num_hashes (u64 LE) — skip it
             let _num_hashes = read_u64_le(buf, &mut pos)?;
-            // hash (32 bytes) — skip it
             skip_bytes(buf, &mut pos, 32)?;
-            // num_transactions (u64 LE, bincode fixint for Vec length)
+            // num_transactions: u64 LE (bincode fixint for Vec length).
             let num_txs = read_u64_le(buf, &mut pos)?;
             if num_txs > 4096 {
                 return Err(format!("too many transactions in entry: {}", num_txs));
@@ -1041,12 +942,10 @@ impl ShredDecoder {
             for _ in 0..num_txs {
                 let tx_start = pos;
 
-                // Parse signature + account keys + skip remaining message fields
                 let (signature, account_keys) = parse_transaction_fast(data, &mut pos)?;
 
                 let tx_end = pos;
 
-                // Zero-copy slice of the source buffer
                 let tx_bytes = data.slice(tx_start..tx_end);
 
                 transactions.push(DecodedTransaction {
@@ -1083,7 +982,7 @@ impl ShredDecoder {
         &self,
         data: &Bytes,
     ) -> (Vec<DecodedTransaction>, Vec<usize>, bool) {
-        let buf: &[u8] = data; // For helper functions that take &[u8]
+        let buf: &[u8] = data;
         let mut pos = 0;
         let mut transactions = Vec::new();
         let mut tx_ends = Vec::new();
@@ -1097,7 +996,6 @@ impl ShredDecoder {
         // payload — the loop is defensive hardening, not a fix for an
         // observed loss in that capture.)
         while pos < buf.len() {
-            // Read num_entries (u64 LE, bincode fixint)
             let num_entries = match read_u64_le(buf, &mut pos) {
                 Ok(n) if n <= 1024 => n,
                 _ => return (transactions, tx_ends, true),
@@ -1132,7 +1030,6 @@ impl ShredDecoder {
                     }
                 }
             }
-            // Chunk fully consumed; loop continues for any remaining chunks.
         }
 
         (transactions, tx_ends, false)
@@ -1153,16 +1050,13 @@ impl ShredDecoder {
     /// - ≥2: chain-of-N joins where this FEC set's arrival unblocks one or more
     ///   previously-cached unparseable successors (out-of-order / multi-hop case).
     fn try_decode_fec_set(&mut self, fec_id: FecSetId, out: &mut Vec<DecodeResult>) {
-        // Skip if already decoded
         if self.decoded_fec_sets.contains(&fec_id) {
             return;
         }
-        // Skip if slot already fully decoded
         if self.decoded_slots.contains(&fec_id.slot) {
             return;
         }
 
-        // Get FEC set metadata (need num_data_shreds)
         let fec_set = match self.fec_sets.get(&fec_id) {
             Some(s) if s.is_complete() => s,
             _ => return,
@@ -1171,7 +1065,6 @@ impl ShredDecoder {
 
         self.metrics.fec_set_decode_attempts += 1;
 
-        // Assemble payload from slot_data shreds in FEC set range
         let slot_data = match self.slots.get(&fec_id.slot) {
             Some(s) => s,
             None => return,
@@ -1183,13 +1076,12 @@ impl ShredDecoder {
             let shred_idx = fec_id.fec_set_index + i;
             match slot_data.shreds.get(&shred_idx) {
                 Some(shred) => payload.extend_from_slice(&shred.payload),
-                None => return, // Missing data shred — can't assemble
+                None => return,
             }
         }
 
         let payload = payload.freeze();
 
-        // Best-effort parse: extract complete transactions, ignore truncation
         let (transactions, truncated) = self.extract_transactions_best_effort(&payload);
 
         if transactions.is_empty() {
@@ -1239,7 +1131,7 @@ impl ShredDecoder {
             return;
         }
 
-        // Normal extraction path
+        // Normal extraction path.
         if truncated {
             self.metrics.fec_set_decode_truncations += 1;
             if self.metrics.fec_set_decode_truncations <= 10 {
@@ -1436,15 +1328,14 @@ impl ShredDecoder {
     fn cleanup_old_slots(&mut self) {
         let threshold = self.highest_slot_seen.saturating_sub(self.slot_lookback);
 
-        // Skip cleanup if min_slot_tracked is already above threshold.
-        // This avoids retain()'s full scan when no entries need removal.
+        // Skip the retain scan when no entries need removal.
         if self.min_slot_tracked >= threshold {
             return;
         }
 
         let before_len = self.slots.len();
 
-        // Collect keys to remove (avoids retain's full scan when few entries need removal)
+        // Collecting keys avoids retain()'s full scan when few entries qualify.
         let keys_to_remove: Vec<Slot> = self
             .slots
             .keys()
@@ -1457,20 +1348,16 @@ impl ShredDecoder {
         }
         self.decoded_slots.retain(|slot| *slot >= threshold);
 
-        // Also cleanup FEC sets for old slots
         self.fec_sets.retain(|fec_id, _| fec_id.slot >= threshold);
 
-        // Cleanup FEC-set-level tracking sets
         self.decoded_fec_sets
             .retain(|fec_id| fec_id.slot >= threshold);
         self.fec_decoded_slots.retain(|slot| *slot >= threshold);
-        // Cleanup any unconsumed cross-FEC join stashes for evicted slots.
         self.pending_join_payloads
             .retain(|fec_id, _| fec_id.slot >= threshold);
         self.unparseable_payloads
             .retain(|fec_id, _| fec_id.slot >= threshold);
 
-        // Update min_slot_tracked
         self.min_slot_tracked = self.slots.keys().copied().min().unwrap_or(Slot::MAX);
 
         let removed = before_len - self.slots.len();
@@ -1491,7 +1378,6 @@ impl ShredDecoder {
         self.highest_slot_seen
     }
 
-    /// Debug: print slot coverage info.
     pub fn debug_slot_coverage(&self) {
         let mut slot_info: Vec<_> = self.slots.iter().collect();
         slot_info.sort_by_key(|(slot, _)| *slot);
@@ -1642,7 +1528,7 @@ impl ShredDecoder {
     }
 }
 
-/// Read a little-endian u64 (bincode fixint encoding).
+/// Bincode fixint encoding: 8-byte little-endian u64.
 #[inline(always)]
 fn read_u64_le(data: &[u8], pos: &mut usize) -> Result<u64, String> {
     if *pos + 8 > data.len() {
@@ -1653,8 +1539,8 @@ fn read_u64_le(data: &[u8], pos: &mut usize) -> Result<u64, String> {
     Ok(val)
 }
 
-/// Read a Solana short_vec / compact-u16 length prefix.
-/// Encoding: 1-3 bytes, little-endian, 7 bits per byte with continuation bit.
+/// Solana short_vec / compact-u16: 1-3 bytes, little-endian, 7 bits per byte
+/// with continuation bit.
 #[inline(always)]
 fn read_short_vec_len(data: &[u8], pos: &mut usize) -> Result<usize, String> {
     let mut len: usize = 0;
@@ -1674,7 +1560,6 @@ fn read_short_vec_len(data: &[u8], pos: &mut usize) -> Result<usize, String> {
     Err("short_vec length overflow".to_string())
 }
 
-/// Skip `count` bytes, returning error if truncated.
 #[inline(always)]
 fn skip_bytes(data: &[u8], pos: &mut usize, count: usize) -> Result<(), String> {
     if *pos + count > data.len() {
@@ -1689,14 +1574,14 @@ fn skip_bytes(data: &[u8], pos: &mut usize, count: usize) -> Result<(), String> 
     Ok(())
 }
 
-/// Parse a complete VersionedTransaction from raw bytes, extracting only what we need:
+/// Extracts only what we need from a VersionedTransaction:
 /// - First signature as zero-copy Bytes slice
 /// - Static account keys as Vec<Bytes> (zero-copy slices)
 /// - Transaction byte range (start..end) in the source buffer
 ///
-/// This avoids constructing any Solana SDK types (no Vec<Signature>, no Pubkey allocs,
-/// no CompiledInstruction parsing into owned types). All returned Bytes are O(1) sub-slices
-/// of the source buffer — no allocation or copying.
+/// Avoids constructing any Solana SDK types (no `Vec<Signature>`, no `Pubkey`
+/// allocs, no `CompiledInstruction` parsing into owned types). All returned
+/// `Bytes` are O(1) sub-slices of the source buffer.
 fn parse_transaction_fast(
     data: &Bytes,
     pos: &mut usize,
@@ -1707,24 +1592,22 @@ fn parse_transaction_fast(
     ),
     String,
 > {
-    let buf: &[u8] = data; // For helper functions that take &[u8]
+    let buf: &[u8] = data;
 
-    // --- Signatures: short_vec of [u8; 64] ---
+    // Signatures: short_vec of [u8; 64]
     let num_sigs = read_short_vec_len(buf, pos)?;
     if num_sigs == 0 || num_sigs > 256 {
         return Err(format!("invalid signature count: {}", num_sigs));
     }
 
-    // Grab first signature — zero-copy slice
     if *pos + 64 > buf.len() {
         return Err("signature truncated".to_string());
     }
     let signature = data.slice(*pos..*pos + 64);
 
-    // Skip all signatures
     skip_bytes(buf, pos, num_sigs * 64)?;
 
-    // --- VersionedMessage ---
+    // VersionedMessage
     if *pos >= buf.len() {
         return Err("truncated message".to_string());
     }
@@ -1733,10 +1616,10 @@ fn parse_transaction_fast(
     let is_v0 = prefix_byte & 0x80 != 0;
 
     if is_v0 {
-        // V0: skip the version prefix byte (0x80)
+        // V0: skip the version prefix byte (0x80).
         *pos += 1;
     }
-    // Legacy: first byte is num_required_signatures (part of header)
+    // Legacy: first byte is num_required_signatures (part of the 3-byte header).
 
     // Message header: 3 bytes
     if *pos + 3 > buf.len() {
@@ -1755,7 +1638,6 @@ fn parse_transaction_fast(
         return Err("truncated account keys".to_string());
     }
 
-    // Zero-copy slices for each account key
     let mut account_keys = Vec::with_capacity(num_keys);
     for i in 0..num_keys {
         let start = *pos + i * 32;
@@ -1810,18 +1692,16 @@ impl Default for ShredDecoder {
 }
 
 /// Extract the slot number from a raw shred packet without full parsing.
-///
-/// This is used for slot-based partitioning in the parallel decoder pipeline.
-/// Reads just 8 bytes at the known slot offset — O(1), no allocation.
-/// Returns `None` if the packet is too small to contain a valid shred header.
+/// O(1), no allocation — reads 8 bytes at the known slot offset. Used for
+/// slot-based partitioning in the parallel decoder pipeline.
 #[inline]
 pub fn extract_slot(packet: &[u8]) -> Option<Slot> {
-    // Try batch format first (slot at offset 0)
+    // Batch format: slot at offset 0.
     if let Some(slot) = batch::detect_batch(packet) {
         return Some(slot);
     }
 
-    // Standard shred format (slot at offset 65)
+    // Standard shred: slot at offset 65.
     if packet.len() < SIZE_OF_DATA_SHRED_HEADERS {
         return None;
     }

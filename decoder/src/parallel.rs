@@ -28,20 +28,15 @@ use crate::{
     DecodeResult, PacketBatch, ShredDecoder, extract_slot, fec::FecMetrics, metrics::ShredMetrics,
 };
 
-/// A batch of packets routed to a specific worker thread.
 type WorkerBatch = Vec<Bytes>;
 
-/// Message sent from workers back to the collector.
 enum WorkerMessage {
-    /// Decoded results from a batch of packets.
     Results(Vec<DecodeResult>),
-    /// Metrics snapshot requested by the main thread. Boxed because
-    /// the snapshot dwarfs the `Results` variant (~280 B vs 24 B) and
-    /// is the rare branch — keeping it inline bloats every queue slot.
+    /// Boxed because the snapshot dwarfs the `Results` variant (~280 B vs 24 B)
+    /// and is the rare branch — inline would bloat every queue slot.
     Metrics(Box<WorkerMetricsSnapshot>),
 }
 
-/// Aggregated metrics snapshot from a single worker.
 struct WorkerMetricsSnapshot {
     pub shred: ShredMetrics,
     pub fec: FecMetrics,
@@ -50,31 +45,20 @@ struct WorkerMetricsSnapshot {
     pub highest_slot: u64,
 }
 
-/// Request sent to a worker thread.
 enum WorkerRequest {
-    /// Process a batch of packets.
     Packets(WorkerBatch),
-    /// Request a metrics snapshot.
     MetricsRequest,
 }
 
-/// Parallel decoder that distributes shred packets across N worker threads.
-///
-/// Each worker owns its own `ShredDecoder` instance, receiving packets that
-/// belong to its slot partition (`slot % num_workers`). This eliminates
-/// contention entirely — no mutexes, no atomics on the hot path.
+/// Distributes shred packets across N workers by `slot % num_workers`, so each
+/// worker owns its `ShredDecoder` and the hot path has no locks or atomics.
 pub struct ParallelDecoder {
-    /// Senders to each worker thread (one per worker).
     worker_senders: Vec<Sender<WorkerRequest>>,
-    /// Receiver for decoded results from all workers.
     result_receiver: Receiver<WorkerMessage>,
-    /// Worker thread handles for join on shutdown.
     worker_handles: Vec<JoinHandle<()>>,
-    /// Number of worker threads.
     num_workers: usize,
-    /// Shared exit flag.
     exit: Arc<AtomicBool>,
-    /// Reusable per-worker packet buffers to avoid allocation per dispatch.
+    /// Reused across dispatches to avoid per-call Vec allocation.
     dispatch_buffers: Vec<Vec<Bytes>>,
 }
 
@@ -130,12 +114,10 @@ impl ParallelDecoder {
             return;
         }
 
-        // Clear reusable buffers (capacity retained from previous call)
         for buf in &mut self.dispatch_buffers {
             buf.clear();
         }
 
-        // Partition packets by slot
         for packet in batch {
             let worker_idx = match extract_slot(packet) {
                 Some(slot) => (slot as usize) % self.num_workers,
@@ -144,7 +126,6 @@ impl ParallelDecoder {
             self.dispatch_buffers[worker_idx].push(packet.clone());
         }
 
-        // Send non-empty sub-batches to their workers
         for (i, buf) in self.dispatch_buffers.iter_mut().enumerate() {
             if buf.is_empty() {
                 continue;
@@ -190,13 +171,9 @@ impl ParallelDecoder {
         all_results
     }
 
-    /// Collect aggregated metrics from all workers.
-    ///
-    /// Sends a metrics request to each worker and waits for responses.
     /// Returns `(aggregated_shred, aggregated_fec, total_tracked_slots,
     /// total_tracked_fec_sets, max_highest_slot)`.
     pub fn collect_metrics(&self) -> (ShredMetrics, FecMetrics, usize, usize, u64) {
-        // Send metrics requests to all workers
         for sender in &self.worker_senders {
             let _ = sender.try_send(WorkerRequest::MetricsRequest);
         }
@@ -207,7 +184,6 @@ impl ParallelDecoder {
         let mut total_tracked_fec_sets = 0usize;
         let mut max_highest_slot = 0u64;
 
-        // Collect responses with a short timeout
         let deadline = std::time::Instant::now() + Duration::from_millis(100);
         let mut received = 0;
 
@@ -244,21 +220,17 @@ impl ParallelDecoder {
         )
     }
 
-    /// Number of worker threads.
     #[allow(dead_code)] // Public API + used in tests
     pub fn num_workers(&self) -> usize {
         self.num_workers
     }
 
-    /// Shut down all worker threads and wait for them to finish.
     pub fn shutdown(self) {
-        // Signal exit
         self.exit.store(true, Ordering::SeqCst);
 
         // Drop senders to unblock workers waiting on recv
         drop(self.worker_senders);
 
-        // Wait for all workers to finish
         for handle in self.worker_handles {
             let _ = handle.join();
         }
@@ -267,10 +239,6 @@ impl ParallelDecoder {
     }
 }
 
-/// Worker thread main loop.
-///
-/// Owns a `ShredDecoder` and processes packets received on its input channel.
-/// Sends `DecodeResult`s and metrics snapshots back through the result channel.
 fn worker_loop(
     worker_id: usize,
     work_rx: Receiver<WorkerRequest>,

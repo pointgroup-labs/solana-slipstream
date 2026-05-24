@@ -2,7 +2,6 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Thread-safe metrics for the gRPC server.
 #[derive(Debug, Default)]
 pub(crate) struct ServerMetrics {
     pub clients_connected: AtomicU64,

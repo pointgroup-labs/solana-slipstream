@@ -25,7 +25,6 @@ use lru::LruCache;
 use reed_solomon_erasure::galois_8::ReedSolomon;
 
 /// Coding shred header offsets (from Solana protocol).
-/// Coding shreds have a slightly different header than data shreds.
 const SIZE_OF_CODING_SHRED_HEADERS: usize = 89;
 const OFFSET_OF_SHRED_VARIANT: usize = 64;
 const OFFSET_OF_SHRED_SLOT: usize = 65;
@@ -37,7 +36,6 @@ const OFFSET_OF_NUM_DATA_SHREDS: usize = 83;
 const OFFSET_OF_NUM_CODING_SHREDS: usize = 85;
 const OFFSET_OF_CODING_POSITION: usize = 87;
 
-/// Maximum shred payload size for FEC (must match data shred payload size).
 #[allow(dead_code)]
 const MAX_SHRED_PAYLOAD_SIZE: usize = 1228;
 
@@ -46,34 +44,25 @@ const MAX_SHRED_PAYLOAD_SIZE: usize = 1228;
 /// For coding shreds: bytes after the 89-byte header (also 1139 bytes)
 const LEGACY_SIZE_OF_ERASURE_ENCODED_SLICE: usize = 1139;
 
-/// Merkle shred constants for computing erasure slice size
 const SIZE_OF_SIGNATURE: usize = 64;
 const SIZE_OF_MERKLE_ROOT: usize = 32;
 const SIZE_OF_MERKLE_PROOF_ENTRY: usize = 20;
-/// Merkle data shred payload size (slightly smaller than legacy)
 const MERKLE_DATA_SHRED_PAYLOAD_SIZE: usize = 1203;
 
-/// Size of coding shred headers (common + coding-specific).
 #[allow(dead_code)]
 const SIZE_OF_CODING_HEADERS: usize = 89;
 
-/// Cache size for ReedSolomon decoders (keyed by (data_shreds, coding_shreds)).
 const RS_CACHE_SIZE: usize = 32;
 
-/// Shred variant type (extracted from variant byte)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShredType {
-    /// Legacy data shred (0xA5) - fixed erasure size
     LegacyData,
-    /// Legacy coding shred (0x5A) - fixed erasure size
     LegacyCode,
-    /// Merkle data shred (0x8X/0x9X/0xBX) - variable erasure size
     MerkleData {
         proof_size: u8,
         chained: bool,
         resigned: bool,
     },
-    /// Merkle coding shred (0x4X/0x6X/0x7X) - variable erasure size
     MerkleCode {
         proof_size: u8,
         chained: bool,
@@ -94,7 +83,6 @@ impl ShredType {
     /// - 0x9X = MerkleData (chained=true, resigned=false), X = proof_size
     /// - 0xBX = MerkleData (chained=true, resigned=true), X = proof_size
     pub fn from_variant(variant: u8) -> Option<Self> {
-        // Check for legacy variants first (specific byte values)
         match variant {
             0x5A => return Some(ShredType::LegacyCode),
             0xA5 => return Some(ShredType::LegacyData),
@@ -106,7 +94,6 @@ impl ShredType {
         let proof_size = variant & 0x0F;
 
         match high_nibble {
-            // MerkleCode variants
             0x40 => Some(ShredType::MerkleCode {
                 proof_size,
                 chained: false,
@@ -122,7 +109,6 @@ impl ShredType {
                 chained: true,
                 resigned: true,
             }),
-            // MerkleData variants
             0x80 => Some(ShredType::MerkleData {
                 proof_size,
                 chained: false,
@@ -138,13 +124,11 @@ impl ShredType {
                 chained: true,
                 resigned: true,
             }),
-            // Invalid variant
             _ => None,
         }
     }
 
-    /// Calculate the erasure-encoded slice size for this shred type.
-    /// This is the size that Reed-Solomon operates on.
+    /// Size that Reed-Solomon operates on for this shred type.
     pub fn erasure_slice_size(&self) -> usize {
         match self {
             ShredType::LegacyData | ShredType::LegacyCode => LEGACY_SIZE_OF_ERASURE_ENCODED_SLICE,
@@ -182,12 +166,11 @@ impl ShredType {
         }
     }
 
-    /// Check if this is a coding shred variant
     pub fn is_coding(&self) -> bool {
         matches!(self, ShredType::LegacyCode | ShredType::MerkleCode { .. })
     }
 
-    /// Check if this is a Merkle variant (has variable-size erasure slice)
+    /// Variable-size erasure slice (vs legacy's fixed size).
     #[allow(dead_code)]
     pub fn is_merkle(&self) -> bool {
         matches!(
@@ -197,7 +180,6 @@ impl ShredType {
     }
 }
 
-/// Information extracted from a coding shred header.
 #[derive(Debug, Clone)]
 pub struct CodingShredInfo {
     pub slot: u64,
@@ -207,25 +189,20 @@ pub struct CodingShredInfo {
     pub num_data_shreds: u16,
     pub num_coding_shreds: u16,
     pub position: u16,
-    /// The coding payload (parity data).
     pub payload: Bytes,
-    /// Size of erasure-encoded slice (depends on shred variant)
     pub erasure_slice_size: usize,
-    /// Starting offset for erasure shard in data shreds (0 for legacy, 64 for Merkle)
+    /// 0 for legacy, 64 for Merkle.
     pub data_shred_erasure_offset: usize,
 }
 
-/// Parse a coding shred packet.
 pub fn parse_coding_shred(data: Bytes) -> Option<CodingShredInfo> {
     if data.len() < SIZE_OF_CODING_SHRED_HEADERS {
         return None;
     }
 
-    // Parse variant to determine erasure slice size
     let variant = data[OFFSET_OF_SHRED_VARIANT];
     let shred_type = ShredType::from_variant(variant)?;
 
-    // Must be a coding shred
     if !shred_type.is_coding() {
         return None;
     }
@@ -274,7 +251,6 @@ pub fn parse_coding_shred(data: Bytes) -> Option<CodingShredInfo> {
             .ok()?,
     );
 
-    // Sanity checks
     if num_data_shreds == 0 || num_data_shreds > 64 {
         return None;
     }
@@ -285,7 +261,6 @@ pub fn parse_coding_shred(data: Bytes) -> Option<CodingShredInfo> {
         return None;
     }
 
-    // Extract payload (everything after the header)
     let payload = data.slice(SIZE_OF_CODING_SHRED_HEADERS..);
 
     Some(CodingShredInfo {
@@ -301,29 +276,23 @@ pub fn parse_coding_shred(data: Bytes) -> Option<CodingShredInfo> {
     })
 }
 
-/// Identifies an FEC set within a slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FecSetId {
     pub slot: u64,
     pub fec_set_index: u32,
 }
 
-/// Tracks shreds for a single FEC set and performs recovery.
 #[derive(Debug)]
 pub struct FecSet {
     pub id: FecSetId,
     pub num_data_shreds: u16,
     pub num_coding_shreds: u16,
-    /// Size of erasure-encoded slice for this FEC set (depends on shred variant)
     pub erasure_slice_size: usize,
-    /// Starting offset for erasure shard in data shreds (0 for legacy, 64 for Merkle)
+    /// 0 for legacy, 64 for Merkle.
     pub data_shred_erasure_offset: usize,
-    /// Data shreds indexed by their position (0..num_data_shreds).
-    /// Key is (shred_index - fec_set_index).
+    /// Key is `(shred_index - fec_set_index)`, i.e. position within the FEC set.
     data_shreds: AHashMap<u16, Bytes>,
-    /// Coding shreds indexed by their position (0..num_coding_shreds).
     coding_shreds: AHashMap<u16, Bytes>,
-    /// Whether we've already attempted/completed recovery.
     recovered: bool,
 }
 
@@ -347,30 +316,24 @@ impl FecSet {
         }
     }
 
-    /// Add a data shred to this FEC set.
-    /// `position` is the shred's position within the FEC set (shred_index - fec_set_index).
-    /// `raw_shred` should be the full shred data (header + payload).
-    /// We extract the erasure shard from the correct offset for this shred type.
-    /// Rejects shreds that are too short to contain valid erasure data.
+    /// `position` is `shred_index - fec_set_index`. Extracts the erasure shard
+    /// from `data_shred_erasure_offset`; rejects shreds too short to contain it
+    /// (zero-padding before that offset would corrupt RS recovery).
     pub fn add_data_shred(&mut self, position: u16, raw_shred: Bytes) {
         if position < self.num_data_shreds && !self.data_shreds.contains_key(&position) {
             let offset = self.data_shred_erasure_offset;
             let shard_size = self.erasure_slice_size;
             let end = offset + shard_size;
 
-            // Extract erasure shard from correct offset
             let erasure_shard = if raw_shred.len() >= end {
                 raw_shred.slice(offset..end)
             } else if raw_shred.len() > offset {
-                // Partial data - pad to required shard size.
-                // This is acceptable: the shred has data starting at the right offset,
-                // just shorter than expected (e.g., last shred in a set).
+                // Partial data — pad to required shard size. Acceptable because
+                // data starts at the right offset (e.g., last shred in a set).
                 let mut padded = raw_shred.slice(offset..).to_vec();
                 padded.resize(shard_size, 0);
                 Bytes::from(padded)
             } else {
-                // Shred too short to contain any erasure data — reject.
-                // Zero-filling would produce invalid data and corrupt RS recovery.
                 trace!(
                     "Data shred {} too short for erasure extraction: len={} offset={}",
                     position,
@@ -383,15 +346,12 @@ impl FecSet {
         }
     }
 
-    /// Add a coding shred to this FEC set.
-    /// The coding shred payload (after 89-byte header) is the erasure shard.
+    /// `info.payload` (after 89-byte coding header) is the erasure shard.
     pub fn add_coding_shred(&mut self, info: &CodingShredInfo) {
         if info.position < self.num_coding_shreds
             && !self.coding_shreds.contains_key(&info.position)
         {
             let shard_size = self.erasure_slice_size;
-            // Coding shred payload is already the erasure shard
-            // But ensure it's the right size
             let erasure_shard = if info.payload.len() >= shard_size {
                 info.payload.slice(0..shard_size)
             } else {
@@ -403,54 +363,44 @@ impl FecSet {
         }
     }
 
-    /// Check if we have all data shreds (no recovery needed).
     pub fn is_complete(&self) -> bool {
         self.data_shreds.len() == self.num_data_shreds as usize
     }
 
-    /// Check if recovery is possible (enough total shreds).
     pub fn can_recover(&self) -> bool {
         !self.recovered
             && self.data_shreds.len() + self.coding_shreds.len() >= self.num_data_shreds as usize
     }
 
-    /// Get count of missing data shreds.
     #[allow(dead_code)]
     pub fn missing_data_count(&self) -> usize {
         self.num_data_shreds as usize - self.data_shreds.len()
     }
 
-    /// Attempt to recover missing data shreds using Reed-Solomon.
-    /// Returns the recovered erasure shards.
-    /// Uses the provided RS cache for decoder reuse.
+    /// Reuses an RS decoder from `rs_cache`. Returns recovered erasure shards
+    /// indexed by their data-shred position.
     pub fn try_recover_with_cache(
         &mut self,
         rs_cache: &mut ReedSolomonCache,
         metrics: &mut FecMetrics,
     ) -> Option<Vec<(u16, Bytes)>> {
         if self.is_complete() {
-            return Some(Vec::new()); // Nothing to recover
+            return Some(Vec::new());
         }
 
         if !self.can_recover() {
             return None;
         }
 
-        // Note: `recovered` flag is set only after successful reconstruction.
-        // This allows retrying if more shreds arrive after a failed attempt.
-
+        // `recovered` flips only on success, so a failed attempt can be retried
+        // when more shreds arrive.
         let data_count = self.num_data_shreds as usize;
         let coding_count = self.num_coding_shreds as usize;
         let total_shards = data_count + coding_count;
-
-        // All shards must be the same size (determined by shred variant)
         let shard_size = self.erasure_slice_size;
 
-        // Build the shards array: data shreds first, then coding shreds
-        // Use Option<Vec<u8>> where None means "missing"
         let mut shards: Vec<Option<Vec<u8>>> = vec![None; total_shards];
 
-        // Fill in data shreds (already extracted as erasure shards)
         for (&pos, erasure_shard) in &self.data_shreds {
             if (pos as usize) < data_count {
                 let mut shard = erasure_shard.to_vec();
@@ -459,7 +409,6 @@ impl FecSet {
             }
         }
 
-        // Fill in coding shreds (already extracted as erasure shards)
         for (&pos, erasure_shard) in &self.coding_shreds {
             let idx = data_count + pos as usize;
             if idx < total_shards {
@@ -469,15 +418,12 @@ impl FecSet {
             }
         }
 
-        // Get Reed-Solomon decoder from cache
         let rs = rs_cache.get_or_create(data_count, coding_count, metrics)?;
 
-        // Track which data shards were missing before recovery
         let missing_before: Vec<u16> = (0..self.num_data_shreds)
             .filter(|&i| !self.data_shreds.contains_key(&i))
             .collect();
 
-        // Perform reconstruction
         match rs.reconstruct(&mut shards) {
             Ok(()) => {
                 self.recovered = true;
@@ -488,9 +434,8 @@ impl FecSet {
                     missing_before.len()
                 );
 
-                // Extract the recovered data shreds.
-                // Convert Vec<u8> → Bytes first (moves the allocation, no copy),
-                // then clone the Bytes for the return vec (cheap Arc increment).
+                // Vec<u8> → Bytes moves the allocation; the subsequent clone is
+                // an Arc bump, not a copy.
                 let mut recovered = Vec::new();
                 for pos in missing_before {
                     if let Some(Some(shard)) = shards.get_mut(pos as usize).map(Option::take) {
@@ -517,7 +462,6 @@ impl FecSet {
         }
     }
 
-    /// Get all data shred payloads in order (after recovery).
     #[allow(dead_code)]
     pub fn get_data_payloads(&self) -> Option<Vec<Bytes>> {
         if !self.is_complete() {
@@ -532,7 +476,6 @@ impl FecSet {
     }
 }
 
-/// Metrics for FEC recovery.
 #[derive(Debug, Default, Clone)]
 pub struct FecMetrics {
     pub coding_shreds_received: u64,
@@ -572,8 +515,6 @@ impl FecMetrics {
     }
 }
 
-/// Cache for ReedSolomon decoders to avoid repeated initialization.
-/// Keyed by (num_data_shreds, num_coding_shreds).
 pub struct ReedSolomonCache {
     cache: LruCache<(usize, usize), ReedSolomon>,
 }
@@ -585,7 +526,6 @@ impl ReedSolomonCache {
         }
     }
 
-    /// Get or create a ReedSolomon decoder for the given parameters.
     pub fn get_or_create(
         &mut self,
         data_shards: usize,

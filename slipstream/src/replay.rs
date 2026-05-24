@@ -9,25 +9,16 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use log::{debug, info, warn};
 
-/// Linux cooked capture v2 (SLL2) header size
 const SLL2_HEADER_SIZE: usize = 20;
-
-/// Standard Ethernet header size
 const ETHERNET_HEADER_SIZE: usize = 14;
-
-/// IP header minimum size
 const IP_HEADER_MIN_SIZE: usize = 20;
-
-/// UDP header size
 const UDP_HEADER_SIZE: usize = 8;
 
-/// Extract UDP payload from a raw packet (handles SLL2, Ethernet, IP, UDP headers)
 fn extract_udp_payload(data: &[u8]) -> Option<Bytes> {
     if data.len() < 50 {
         return None;
     }
 
-    // Detect link layer type by looking at the packet structure
     let (ip_start, link_type) = detect_link_layer(data)?;
 
     debug!(
@@ -41,32 +32,28 @@ fn extract_udp_payload(data: &[u8]) -> Option<Bytes> {
 
     let ip_data = &data[ip_start..];
 
-    // Check IP version (should be 4 for IPv4)
     let ip_version = (ip_data[0] >> 4) & 0x0F;
     if ip_version != 4 {
         debug!("Not IPv4 (version={}), skipping", ip_version);
         return None;
     }
 
-    // Get IP header length (in 32-bit words)
     let ip_header_len = ((ip_data[0] & 0x0F) as usize) * 4;
     if ip_header_len < IP_HEADER_MIN_SIZE {
         return None;
     }
 
-    // Check protocol (17 = UDP)
     let protocol = ip_data[9];
     if protocol != 17 {
         debug!("Not UDP (protocol={}), skipping", protocol);
         return None;
     }
 
-    // Check IP fragmentation flags
     let flags_frag = u16::from_be_bytes([ip_data[6], ip_data[7]]);
     let more_fragments = (flags_frag >> 13) & 1 == 1;
     let frag_offset = (flags_frag & 0x1FFF) * 8;
 
-    // Skip continuation fragments (no UDP header)
+    // Continuation fragments have no UDP header.
     if frag_offset > 0 {
         return None;
     }
@@ -78,8 +65,6 @@ fn extract_udp_payload(data: &[u8]) -> Option<Bytes> {
 
     let udp_data = &ip_data[udp_start..];
 
-    // Extract UDP ports for debugging
-    let _src_port = u16::from_be_bytes([udp_data[0], udp_data[1]]);
     let dst_port = u16::from_be_bytes([udp_data[2], udp_data[3]]);
     let udp_len = u16::from_be_bytes([udp_data[4], udp_data[5]]) as usize;
 
@@ -88,7 +73,6 @@ fn extract_udp_payload(data: &[u8]) -> Option<Bytes> {
         dst_port, udp_len, more_fragments
     );
 
-    // Extract payload (after UDP header)
     let payload_start = UDP_HEADER_SIZE;
     let payload_len = udp_len.saturating_sub(UDP_HEADER_SIZE);
 
@@ -113,7 +97,7 @@ fn extract_udp_payload(data: &[u8]) -> Option<Bytes> {
     Some(payload)
 }
 
-/// Detect the link layer type and return the offset where IP header starts
+/// Returns `(ip_header_offset, link_type_label)`.
 fn detect_link_layer(data: &[u8]) -> Option<(usize, &'static str)> {
     if data.len() < 20 {
         return None;
@@ -182,14 +166,13 @@ fn detect_link_layer(data: &[u8]) -> Option<(usize, &'static str)> {
     None
 }
 
-/// Read packets from a pcap/pcapng file and extract UDP payloads
+/// Read packets from a pcap/pcapng file and extract UDP payloads.
 pub fn read_pcap_packets<P: AsRef<Path>>(path: P) -> Result<Vec<Bytes>> {
     let path = path.as_ref();
     info!("Reading pcap file: {}", path.display());
 
     let mut capture = pcap::Capture::from_file(path).context("Failed to open pcap file")?;
 
-    // Log the datalink type
     let datalink = capture.get_datalink();
     info!(
         "Pcap datalink type: {} ({})",
@@ -208,7 +191,6 @@ pub fn read_pcap_packets<P: AsRef<Path>>(path: P) -> Result<Vec<Bytes>> {
     while let Ok(packet) = capture.next_packet() {
         total_packets += 1;
 
-        // Log first packet's bytes for debugging
         if !debug_logged && packet.data.len() >= 40 {
             debug!(
                 "First packet (len={}): {:02x?}",

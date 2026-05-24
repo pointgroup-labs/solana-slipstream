@@ -21,12 +21,10 @@ impl ListenerMetrics {
         self.packets_received.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Increment forwarded count by a batch amount (more efficient than N individual increments)
     pub fn add_forwarded(&self, count: u64) {
         self.packets_forwarded.fetch_add(count, Ordering::Relaxed);
     }
 
-    /// Increment dropped count by a batch amount (more efficient than N individual increments)
     pub fn add_dropped(&self, count: u64) {
         self.channel_full_drops.fetch_add(count, Ordering::Relaxed);
     }
@@ -85,10 +83,7 @@ impl LatencyTracker {
         }
     }
 
-    /// Record a latency measurement.
-    ///
-    /// `first_seen_ns` is the nanosecond timestamp when the first shred was received.
-    /// The current time is captured internally for the delta calculation.
+    /// `first_seen_ns` is nanoseconds since Unix epoch.
     #[inline]
     pub fn record_from_ns(&mut self, first_seen_ns: u64) {
         let now_ns = SystemTime::now()
@@ -141,7 +136,6 @@ impl LatencyTracker {
         )
     }
 
-    /// Total number of recorded samples.
     #[allow(dead_code)] // Public API for external consumers
     pub fn total_samples(&self) -> u64 {
         self.total_samples
