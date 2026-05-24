@@ -1,49 +1,67 @@
 # Solana Slipstream
 
-Reconstructs Solana transactions directly from raw shreds and streams them over gRPC, ahead of RPC confirmation.
+**Pre-confirmation Solana transactions over gRPC.** Slipstream reconstructs transactions from raw shreds — the wire format validators gossip *before* a block is voted on — and broadcasts them to subscribers with sub-100ms latency from leader emit.
 
-Slipstream sits between a shred source (Jito Block Engine, Bloxroute BDN, Helius, DoubleZero multicast) and your trading or indexing code. UDP shreds in, decoded transactions out, with FEC recovery for partial sets.
+Built for trading bots, MEV searchers, and indexers that can't wait for RPC confirmation.
 
-## How it works
+## What it gives you
+
+- **Earlier than RPC.** You see transactions while they're still being assembled into a block, not after the block lands.
+- **Source-agnostic.** Jito Block Engine (authenticated ShredStream), Bloxroute / Helius BDN (passive UDP), DoubleZero multicast — or any mix in parallel. All sources share one decoder, so duplicate shreds from a faster path improve completion.
+- **Recovery built in.** Reed-Solomon erasure recovery fills missing data shreds from coding shreds; cross-FEC-set joining recovers transactions that span FEC boundaries.
+- **Two decode paths in parallel.** A low-latency path emits transactions as soon as a single FEC set completes; a full-slot fallback catches stragglers. You don't have to choose.
+- **Zero-copy hot path.** Signatures, payloads, and account keys are `Bytes` slices of the original UDP buffer all the way to the gRPC wire. Fan-out to N subscribers costs N `Arc::clone`s.
+
+## How it actually works
 
 ```
- ┌──────────────┐    ┌──────────────┐    ┌──────────────┐    ┌──────────────┐
- │  Jito / BDN  │───▶│ UDP listener │───▶│   Decoder    │───▶│  gRPC server │
- │  multicast   │    │  (per src)   │    │ (per-slot)   │    │  (broadcast) │
- └──────────────┘    └──────────────┘    └──────────────┘    └──────────────┘
+  shred sources               ingress              decode                egress
+ ─────────────────         ──────────────       ──────────────       ─────────────
+ Jito  (auth + HB)  ─┐
+ BDN   (passive)    ─┼─▶  UDP listeners  ──▶  per-slot workers  ──▶  gRPC stream
+ DoubleZero (mcast) ─┘    (one per src)      ├─ FEC recovery        (broadcast)
+                                             ├─ fast-path (FEC set)
+                                             └─ fallback (full slot)
 ```
 
-- **Listener** — one UDP socket per configured source. Sources share a single packet channel feeding the decoder, giving you redundancy across providers.
-- **Decoder** — partitions packets by slot across worker threads. Two decode paths run in parallel: a low-latency FEC-set path that emits transactions the moment a complete erasure set arrives, and a full-slot fallback that joins entry batches across FEC boundaries. Reed-Solomon recovery fills gaps from coding shreds.
-- **Server** — `tonic`-based gRPC. Transactions are broadcast to all subscribers with zero-copy `Bytes` slices; an `Arc::clone` is all a fan-out subscriber pays.
-
-The codec also handles the pre-extracted transaction batch format some gateways send instead of raw shreds — detected automatically.
+Listeners are independent (one socket each, one thread pool each) but funnel into a single bounded packet channel — that's where redundancy converts into faster completion. The decoder partitions packets by slot across workers, so two slots never contend.
 
 ## Crates
 
-| Crate                       | Folder      | Role                                   |
-|-----------------------------|-------------|----------------------------------------|
-| `solana-slipstream-proto`   | `proto/`    | gRPC service + Jito auth/shredstream definitions |
-| `solana-slipstream-decoder` | `decoder/`  | Pure shred → transaction pipeline (no I/O, no gRPC) |
-| `solana-slipstream`         | `server/`   | Binary: listeners, decoder runtime, gRPC server, replay |
+| Crate                       | Purpose                                                |
+|-----------------------------|--------------------------------------------------------|
+| `solana-slipstream-proto`   | gRPC contract + Jito auth/shredstream proto definitions |
+| `solana-slipstream-decoder` | Pure shred → transaction pipeline. No I/O, no network. |
+| `solana-slipstream`         | Binary: listeners, decoder runtime, gRPC server, pcap replay |
 
-The decoder crate has no dependency on `tonic`, `prost`, `reqwest`, or any network stack — it's a standalone library suitable for embedding in other tools or for unit testing pcap captures.
+The decoder is consumable as a standalone library. It has no dependency on `tonic`, `prost`, `reqwest`, or any socket type — feed it `&[u8]` slices, get back `DecodeResult`s. Useful for embedding in other tools or for unit-testing against pcap fixtures.
+
+## Requirements
+
+- Rust 1.85+ (edition 2024)
+- Linux for `bind_device` / DoubleZero multicast (needs `CAP_NET_RAW` or root); macOS works for plain UDP sources
+- For Jito ShredStream: a Solana keypair allowlisted by Jito. Generate one with `solana-keygen new -o jito_auth_keypair.json`, then request allowlisting via Jito's onboarding.
+- For DoubleZero: the GRE tunnel (`doublezero1`) configured and up.
 
 ## Quickstart
 
 ```bash
-# Build
 cargo build --release --locked
 
-# Generate a config skeleton
 ./target/release/solana_slipstream --generate-config > config.toml
 $EDITOR config.toml
 
-# Run
 ./target/release/solana_slipstream -c config.toml
 ```
 
-Run without a config file using CLI flags for the simple passive-UDP case:
+You'll know it's alive when log lines like this start scrolling:
+
+```
+[INFO] Ready - waiting for shreds...
+[INFO] METRICS | slots=12 fec_sets=843 highest=298451712 | rx=42180/s | shreds=39817 data=29612 coding=10205 | recovered=147 | subs=2 | tx_lat_p50=43ms p99=128ms
+```
+
+For the simple passive-UDP case, skip the config file:
 
 ```bash
 ./target/release/solana_slipstream \
@@ -54,22 +72,10 @@ Run without a config file using CLI flags for the simple passive-UDP case:
 
 ## Configuration
 
-A single TOML file describes one or more shred sources plus the gRPC server. Each source becomes its own UDP listener; all listeners feed the same decoder.
-
-### Passive UDP (Bloxroute, Helius)
+One TOML file, one or more sources. Each source becomes its own UDP listener; all listeners feed the same decoder.
 
 ```toml
-[[shred_sources]]
-name      = "bloxroute"
-bind_addr = "0.0.0.0:20001"
-num_threads = 2
-```
-
-### Jito Block Engine
-
-Requires a Solana keypair authorized for ShredStream and a public IPv4 address (auto-detected if omitted). The heartbeat client signs an auth challenge and keeps the access token refreshed.
-
-```toml
+# Jito Block Engine — authenticated ShredStream
 [[shred_sources]]
 name      = "jito"
 bind_addr = "0.0.0.0:20000"
@@ -79,31 +85,32 @@ num_threads = 4
 block_engine_url = "https://mainnet.block-engine.jito.wtf"
 auth_keypair     = "/path/to/jito_auth_keypair.json"
 regions          = ["amsterdam", "frankfurt"]
-# public_ip      = "1.2.3.4"   # auto-detected via ipv4.icanhazip.com if absent
-```
+# public_ip      = "1.2.3.4"          # auto-detected via ipv4.icanhazip.com if omitted
 
-### DoubleZero multicast
+# Bloxroute / Helius BDN — passive UDP, no auth
+[[shred_sources]]
+name      = "bloxroute"
+bind_addr = "0.0.0.0:20001"
+num_threads = 2
 
-```toml
+# DoubleZero edge multicast
 [[shred_sources]]
 name             = "doublezero-leader"
 bind_addr        = "0.0.0.0:7733"
 multicast_groups = ["233.84.178.1"]
-bind_device      = "doublezero1"   # SO_BINDTODEVICE (Linux, requires CAP_NET_RAW)
-```
+bind_device      = "doublezero1"      # SO_BINDTODEVICE — pins the socket to the DZ tunnel
 
-### Server
-
-```toml
 [server]
 bind_addr             = "0.0.0.0:50051"
 broadcast_buffer_size = 10000
-# auth_token = "..."   # also via TX_STREAMER_AUTH_TOKEN; clients send it as the `authorization` header
+# auth_token = "..."                  # also via TX_STREAMER_AUTH_TOKEN env var
 ```
 
-See `config.example.toml` for the full surface.
+See [`config.example.toml`](config.example.toml) for the full surface.
 
-## gRPC API
+## Consuming the stream
+
+The gRPC service:
 
 ```proto
 service SlipstreamService {
@@ -112,57 +119,73 @@ service SlipstreamService {
 
 message Transaction {
   bytes  signature        = 1;   // 64-byte raw signature
-  bytes  data             = 2;   // full serialized transaction (legacy or v0)
+  bytes  data             = 2;   // serialized tx (legacy or v0)
   uint64 slot             = 3;
   bool   unverified_match = 4;
   uint64 received_at_ns   = 5;   // when the first shred for this tx arrived
-  repeated bytes account_keys = 6;  // raw 32-byte pubkeys, pre-extracted for filtering
+  repeated bytes account_keys = 6;  // raw 32-byte pubkeys, pre-extracted
 }
 
 message StreamTransactionsRequest {
-  repeated string accounts = 1;  // empty = no filter
+  repeated string accounts = 1;  // empty = no filter; base58 pubkey strings
 }
 ```
 
-Signatures and pubkeys are delivered as raw bytes — base58-encode client-side for display. The `account_keys` field lets you filter without deserializing the transaction.
+A minimal Rust client:
 
-## Replay
+```rust
+use slipstream_proto::slipstream_service_client::SlipstreamServiceClient;
+use slipstream_proto::StreamTransactionsRequest;
 
-Decode a pcap capture offline. Useful for diagnosing capture coverage, latency, and the FEC-set vs full-slot path trade-off.
+let mut client = SlipstreamServiceClient::connect("http://127.0.0.1:50051").await?;
+let mut stream = client
+    .stream_transactions(StreamTransactionsRequest { accounts: vec![] })
+    .await?
+    .into_inner();
+
+while let Some(tx) = stream.message().await? {
+    println!("slot={} sig={} keys={}",
+        tx.slot,
+        bs58::encode(&tx.signature).into_string(),
+        tx.account_keys.len());
+}
+```
+
+Bytes are raw on the wire — base58-encode client-side for display. `account_keys` is pre-extracted so you can filter without deserializing the transaction body.
+
+When `auth_token` is set on the server, clients must send it in the `authorization` request header. Connections without it are rejected at the gRPC layer.
+
+## Replay & diagnostics
+
+Decode a pcap offline. This is the primary tool for understanding capture coverage, latency budget, and whether the FEC-set fast path is helping or hurting in your environment.
 
 ```bash
-# Capture
 sudo timeout 30 tcpdump -i eth0 udp port 20000 -w shreds.pcap
 
-# Replay
 ./target/release/solana_slipstream --replay shreds.pcap
-
-# Force the full-slot path (disable the FEC-set fast path) for A/B comparison
-./target/release/solana_slipstream --replay shreds.pcap --full-slot-only
+./target/release/solana_slipstream --replay shreds.pcap --full-slot-only   # A/B
 ```
 
-Batch-format captures are detected automatically and routed through the batch decoder.
+Replay prints a slot-by-slot transaction count, FEC-set census, and the full metrics summary at the end. The batch transaction format some gateways send (instead of raw shreds) is detected automatically.
 
-## Development
+### Common failure modes
 
-The CI matrix is exactly four commands — match these locally before pushing:
-
-```bash
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-cargo audit
-```
-
-Allowed `cargo audit` exceptions live in `.cargo/audit.toml` with a documented blocker for each entry.
+| Symptom                               | Likely cause                                                                 |
+|---------------------------------------|------------------------------------------------------------------------------|
+| 0 transactions from a batch pcap      | IP-fragmented datagrams; continuation fragments dropped by `tcpdump`. Production OS reassembles before delivery, so live capture is fine. |
+| Partial slot coverage, low tx count   | Capture window too short or one-sided (data-only / coding-only). Capture ≥30s and confirm both data and coding shreds arrived. |
+| Jito heartbeat 401s                   | Keypair not allowlisted, or `public_ip` doesn't match the socket the source can actually reach (NAT, asymmetric routes). |
+| DoubleZero socket binds but no shreds | `bind_device` requires `CAP_NET_RAW`; missing multicast group join; tunnel `doublezero1` down. |
 
 ## Layout
 
 ```
-.
-├── proto/      protobuf definitions for slipstream + Jito services
-├── decoder/    shred parsing, FEC recovery, transaction extraction
-├── server/     binary: listeners, gRPC server, Jito heartbeat, pcap replay
-├── docs/       design notes and specs
-└── config.example.toml
+proto/      protobuf definitions (slipstream + Jito services)
+decoder/    shred parsing, FEC recovery, transaction extraction
+server/     binary: listeners, gRPC server, Jito heartbeat, pcap replay
+docs/       design notes and specs
 ```
+
+## Contributing
+
+See [`CLAUDE.md`](CLAUDE.md) for code style, comment policy, commit conventions, and the CI matrix.
