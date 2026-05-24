@@ -3,7 +3,7 @@ resolver = "3"
 members = [
     "proto",
     "decoder",
-    "slipstream",
+    "server",
 ]
 
 [workspace.dependencies]
