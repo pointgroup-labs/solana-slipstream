@@ -106,7 +106,7 @@ broadcast_buffer_size = 10000
 # auth_token = "..."                  # also via TX_STREAMER_AUTH_TOKEN env var
 ```
 
-Run `solana_slipstream --generate-config` to print a fully-populated template (all source types, all knobs) you can pipe to a file and edit.
+See [`config.example.toml`](config.example.toml) for the annotated full surface, or run `solana_slipstream --generate-config` to print a minimal scaffold.
 
 ## Consuming the stream
 

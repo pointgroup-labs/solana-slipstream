@@ -1,0 +1,62 @@
+# Slipstream example config. Each [[shred_sources]] entry is an independent
+# UDP listener; all feed the same decoder, so adding sources buys redundancy.
+# Remove any block you don't need.
+
+metrics_interval_secs = 10
+
+
+# Jito Block Engine — authenticated ShredStream.
+[[shred_sources]]
+name = "jito"
+bind_addr = "0.0.0.0:20000"
+num_threads = 4
+
+  # Keypair must be allowlisted by Jito.
+  # Generate with: solana-keygen new -o jito_auth_keypair.json
+  [shred_sources.jito]
+  block_engine_url = "https://mainnet.block-engine.jito.wtf"
+  auth_keypair = "/path/to/jito_auth_keypair.json"
+  regions = ["amsterdam", "frankfurt"]
+  # Auto-detected via ipv4.icanhazip.com when omitted. Set explicitly behind NAT.
+  # public_ip = "1.2.3.4"
+
+
+# Bloxroute / Helius BDN — passive UDP, no auth.
+[[shred_sources]]
+name = "bloxroute"
+bind_addr = "0.0.0.0:20001"
+num_threads = 2
+
+
+# DoubleZero edge multicast. Needs the doublezero1 tunnel up and CAP_NET_RAW
+# (or root) for bind_device.
+[[shred_sources]]
+name = "doublezero-leader"
+bind_addr = "0.0.0.0:7733"
+num_threads = 2
+multicast_groups = ["233.84.178.1", "233.84.178.12", "233.84.178.13", "233.84.178.14"]
+bind_device = "doublezero1"
+# multicast_iface = "10.0.0.1"
+
+
+# Pipeline. Listener fields are defaults for sources that don't override, plus
+# they configure the shared packet channel between listeners and the decoder.
+[listener]
+channel_size = 10000
+batch_size = 64
+batch_timeout_ms = 1
+
+[decoder]
+num_threads = 4
+
+
+[server]
+bind_addr = "0.0.0.0:50051"
+broadcast_buffer_size = 10000
+# Clients send this in the `authorization` header. Also TX_STREAMER_AUTH_TOKEN.
+# Unset = auth disabled.
+# auth_token = "your-secret-token-here"
+
+
+[logging]
+level = "info"   # trace | debug | info | warn | error

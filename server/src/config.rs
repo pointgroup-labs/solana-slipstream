@@ -489,4 +489,16 @@ mod tests {
         assert_eq!(sources[0].bind_addr.port(), 20000); // Default listener port
         assert_eq!(sources[0].name, Some("default".to_string()));
     }
+
+    // Asserts the repo's annotated example deserializes against the current
+    // schema. Field renames or removals that orphan the example break here.
+    #[test]
+    fn test_example_file_parses() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("config.example.toml");
+        let config = Config::from_file(&path)
+            .unwrap_or_else(|e| panic!("config.example.toml failed to parse: {e}"));
+        assert!(!config.shred_sources.is_empty());
+    }
 }
