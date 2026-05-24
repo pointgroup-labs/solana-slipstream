@@ -1,0 +1,241 @@
+//! Deterministic microbenchmarks for the decoder hot paths.
+//!
+//! Limitations: these measure CPU cost of parsing and dispatch on synthesized
+//! inputs. They do NOT measure end-to-end UDP→gRPC latency, or the realistic
+//! workload where a stream of shreds drives FEC recovery, slot assembly, and
+//! transaction extraction. For that, run the optional pcap bench by setting
+//! SLIPSTREAM_BENCH_PCAP to a captured file. See BENCHMARKS.md for context.
+//!
+//! Run:
+//!   cargo bench -p solana-slipstream-decoder
+//!   SLIPSTREAM_BENCH_PCAP=tmp/shreds.pcap cargo bench -p solana-slipstream-decoder
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+
+use solana_slipstream_decoder::{ShredDecoder, batch, extract_slot};
+
+const SYNTH_SLOT: u64 = 412_000_000;
+
+fn synth_batch_packet(num_entries: usize) -> Bytes {
+    let mut buf = Vec::with_capacity(24 + 40 + (num_entries - 1) * 48);
+    buf.extend_from_slice(&SYNTH_SLOT.to_le_bytes());
+    buf.extend_from_slice(&(num_entries as u64).to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes()); // field3
+
+    for i in 0..num_entries {
+        if i > 0 {
+            buf.extend_from_slice(&0u64.to_le_bytes()); // separator
+        }
+        buf.extend_from_slice(&[(i & 0xff) as u8; 32]); // tx_hash
+        buf.extend_from_slice(&0u64.to_le_bytes()); // entry_type = 0 (hash-only)
+    }
+    Bytes::from(buf)
+}
+
+// Builds a minimal byte buffer that satisfies the legacy-data-shred header
+// length check. The contents past byte 65 (the slot field) are zero-filled —
+// enough to test the offset arithmetic, not enough to assemble anything.
+fn synth_shred_header(slot: u64) -> Bytes {
+    let mut buf = vec![0u8; 1228]; // MAX_SHRED_PAYLOAD_SIZE
+    buf[0] = 0xA5; // VARIANT_LEGACY_DATA
+    buf[65..73].copy_from_slice(&slot.to_le_bytes());
+    Bytes::from(buf)
+}
+
+fn bench_batch_detect(c: &mut Criterion) {
+    let packet = synth_batch_packet(50);
+
+    let mut group = c.benchmark_group("batch_detect");
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("hash_only_50_entries", |b| {
+        b.iter(|| {
+            std::hint::black_box(batch::detect_batch(std::hint::black_box(&packet)));
+        });
+    });
+    group.finish();
+}
+
+fn bench_batch_parse(c: &mut Criterion) {
+    let mut group = c.benchmark_group("batch_parse");
+
+    for &n in &[10usize, 50, 200] {
+        let packet = synth_batch_packet(n);
+        group.throughput(Throughput::Elements(n as u64));
+        group.bench_function(format!("hash_only_{}_entries", n), |b| {
+            b.iter(|| {
+                let mut metrics = batch::BatchMetrics::default();
+                std::hint::black_box(batch::parse_batch(
+                    std::hint::black_box(&packet),
+                    &mut metrics,
+                    0,
+                ));
+            });
+        });
+    }
+    group.finish();
+}
+
+fn bench_extract_slot(c: &mut Criterion) {
+    let shred = synth_shred_header(SYNTH_SLOT);
+    let batch_pkt = synth_batch_packet(10);
+
+    let mut group = c.benchmark_group("extract_slot");
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("legacy_shred", |b| {
+        b.iter(|| std::hint::black_box(extract_slot(std::hint::black_box(&shred))));
+    });
+    group.bench_function("batch_packet", |b| {
+        b.iter(|| std::hint::black_box(extract_slot(std::hint::black_box(&batch_pkt))));
+    });
+    group.finish();
+}
+
+// Measures the rejection-path cost: how fast can the decoder reject malformed
+// or undersized packets? Relevant under DoS-style traffic; not a measure of
+// real decoding throughput.
+fn bench_reject_garbage(c: &mut Criterion) {
+    let garbage: Vec<Bytes> = (0..1024)
+        .map(|i| Bytes::from(vec![(i & 0xff) as u8; 200]))
+        .collect();
+
+    let mut group = c.benchmark_group("reject_garbage");
+    group.throughput(Throughput::Elements(garbage.len() as u64));
+    group.bench_function("1024_undersized", |b| {
+        b.iter(|| {
+            let mut decoder = ShredDecoder::new();
+            std::hint::black_box(decoder.process_packets(std::hint::black_box(&garbage)));
+        });
+    });
+    group.finish();
+}
+
+// Optional realistic bench. Reads a pcap into memory and replays it through
+// the decoder. Activated by setting SLIPSTREAM_BENCH_PCAP=path. Throughput
+// is reported in shreds/sec.
+fn bench_pcap_replay(c: &mut Criterion) {
+    let Ok(path) = std::env::var("SLIPSTREAM_BENCH_PCAP") else {
+        return;
+    };
+
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("SLIPSTREAM_BENCH_PCAP={path}: read failed: {e} — skipping");
+            return;
+        }
+    };
+
+    let packets = match extract_udp_payloads(&bytes) {
+        Ok(p) if !p.is_empty() => p,
+        Ok(_) => {
+            eprintln!("SLIPSTREAM_BENCH_PCAP={path}: no UDP payloads found — skipping");
+            return;
+        }
+        Err(e) => {
+            eprintln!("SLIPSTREAM_BENCH_PCAP={path}: parse failed: {e} — skipping");
+            return;
+        }
+    };
+
+    let mut group = c.benchmark_group("pcap_replay");
+    group.sample_size(20);
+    group.measurement_time(Duration::from_secs(15));
+    group.throughput(Throughput::Elements(packets.len() as u64));
+    group.bench_function("process_packets", |b| {
+        b.iter(|| {
+            let mut decoder = ShredDecoder::new();
+            for chunk in packets.chunks(64) {
+                std::hint::black_box(decoder.process_packets(std::hint::black_box(chunk)));
+            }
+        });
+    });
+    group.finish();
+}
+
+// Minimal pcap reader. Supports libpcap classic format with Ethernet (1),
+// LINUX_SLL (113), and LINUX_SLL2 (276) link types — the ones tcpdump
+// produces on a specific iface or on `any`. Skips non-UDP/non-IPv4 packets
+// and IPv4 fragment continuations.
+fn extract_udp_payloads(pcap: &[u8]) -> Result<Vec<Bytes>, &'static str> {
+    if pcap.len() < 24 {
+        return Err("file too small for pcap header");
+    }
+    let magic = u32::from_le_bytes(pcap[0..4].try_into().unwrap());
+    let swap = match magic {
+        0xa1b2c3d4 => false,
+        0xd4c3b2a1 => true,
+        _ => return Err("not a pcap file (bad magic)"),
+    };
+    let read_u32 = |b: &[u8]| {
+        let v = u32::from_le_bytes(b.try_into().unwrap());
+        if swap { v.swap_bytes() } else { v }
+    };
+    let linktype = read_u32(&pcap[20..24]);
+
+    // (l3_offset, ethertype_extractor) per link type
+    let l3_offset: usize = match linktype {
+        1 => 14,   // Ethernet
+        113 => 16, // LINUX_SLL
+        276 => 20, // LINUX_SLL2
+        _ => return Err("unsupported link type"),
+    };
+
+    let mut out = Vec::new();
+    let mut pos = 24;
+    while pos + 16 <= pcap.len() {
+        let incl_len = read_u32(&pcap[pos + 8..pos + 12]) as usize;
+        pos += 16;
+        if pos + incl_len > pcap.len() {
+            break;
+        }
+        let frame = &pcap[pos..pos + incl_len];
+        pos += incl_len;
+
+        if frame.len() < l3_offset + 20 + 8 {
+            continue;
+        }
+        // L2 ethertype lives at a different offset per link type.
+        let eth_type = match linktype {
+            1 => u16::from_be_bytes([frame[12], frame[13]]),
+            113 => u16::from_be_bytes([frame[14], frame[15]]),
+            276 => u16::from_be_bytes([frame[0], frame[1]]),
+            _ => unreachable!(),
+        };
+        if eth_type != 0x0800 {
+            continue;
+        }
+        let ip = &frame[l3_offset..];
+        let ip_ihl = (ip[0] & 0x0f) as usize * 4;
+        if ip_ihl < 20 || ip.len() < ip_ihl + 8 {
+            continue;
+        }
+        let proto = ip[9];
+        if proto != 17 {
+            continue;
+        }
+        let frag = u16::from_be_bytes([ip[6], ip[7]]);
+        if frag & 0x1fff != 0 {
+            continue;
+        }
+        let udp = &ip[ip_ihl..];
+        let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+        if udp_len < 8 || udp.len() < udp_len {
+            continue;
+        }
+        out.push(Bytes::copy_from_slice(&udp[8..udp_len]));
+    }
+    Ok(out)
+}
+
+criterion_group!(
+    benches,
+    bench_batch_detect,
+    bench_batch_parse,
+    bench_extract_slot,
+    bench_reject_garbage,
+    bench_pcap_replay,
+);
+criterion_main!(benches);

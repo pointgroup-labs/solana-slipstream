@@ -1,6 +1,6 @@
 # Solana Slipstream
 
-**Pre-confirmation Solana transactions over gRPC.** Slipstream reconstructs transactions from raw shreds — the wire format validators gossip *before* a block is voted on — and broadcasts them to subscribers with sub-100ms latency from leader emit.
+**Pre-confirmation Solana transactions over gRPC.** Slipstream reconstructs transactions from raw shreds — the wire format validators gossip *before* a block is voted on — and broadcasts them to subscribers as soon as a single FEC set completes.
 
 Built for trading bots, MEV searchers, and indexers that can't wait for RPC confirmation.
 
@@ -176,6 +176,10 @@ Replay prints a slot-by-slot transaction count, FEC-set census, and the full met
 | Partial slot coverage, low tx count   | Capture window too short or one-sided (data-only / coding-only). Capture ≥30s and confirm both data and coding shreds arrived. |
 | Jito heartbeat 401s                   | Keypair not allowlisted, or `public_ip` doesn't match the socket the source can actually reach (NAT, asymmetric routes). |
 | DoubleZero socket binds but no shreds | `bind_device` requires `CAP_NET_RAW`; missing multicast group join; tunnel `doublezero1` down. |
+
+## Benchmarks
+
+Microbenchmarks for the decoder hot paths live under `decoder/benches/decode.rs`. Run with `cargo bench -p solana-slipstream-decoder`. See [`BENCHMARKS.md`](BENCHMARKS.md) for what's measured, what isn't, and reference numbers.
 
 ## Layout
 

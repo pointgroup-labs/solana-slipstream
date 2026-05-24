@@ -21,3 +21,10 @@ serde = { workspace = true }
 solana-sdk = { workspace = true }
 subtle = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "decode"
+harness = false
