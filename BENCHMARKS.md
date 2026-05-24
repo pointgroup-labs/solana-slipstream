@@ -25,6 +25,7 @@ SLIPSTREAM_BENCH_PCAP=path/to/shreds.pcap cargo bench -p solana-slipstream-decod
 - **FEC recovery throughput.** The recovery path is exercised by the optional pcap bench, but not as an isolated microbench — synthesizing a valid coding shred wire format from outside the crate would require duplicating the validator's emit code.
 - **Full transaction extraction.** The batch microbenches use `entry_type=0` (hash-only) so no transaction body is parsed. Synthesizing valid bincode-encoded transactions in v0/legacy form is the same wall as above.
 - **Multi-core scaling.** All benches are single-threaded. The `parallel::ParallelDecoder` worker pool sits above `ShredDecoder` and is measured separately by the binary's `METRICS` log.
+- **Head-to-head vs `solana-ledger`.** Attempted by adding `solana-ledger = "4.0"` as a dev-dep to call `solana_ledger::shred::layout::get_slot` from inside the criterion harness. Cargo's feature resolver panics on the agave feature graph when activated alongside the workspace's pinned `solana-sdk` — a known limitation, not a slipstream bug. A fair comparison requires a separate binary that links solana-ledger independently and replays the same pcap; that's Tier 2 work.
 
 ## Reference numbers
 
