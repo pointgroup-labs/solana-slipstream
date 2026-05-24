@@ -38,7 +38,7 @@ The decoder is consumable as a standalone library. It has no dependency on `toni
 
 ## Requirements
 
-- Rust 1.85+ (edition 2024)
+- Rust 1.95+ (edition 2024)
 - Linux for `bind_device` / DoubleZero multicast (needs `CAP_NET_RAW` or root); macOS works for plain UDP sources
 - For Jito ShredStream: a Solana keypair allowlisted by Jito. Generate one with `solana-keygen new -o jito_auth_keypair.json`, then request allowlisting via Jito's onboarding.
 - For DoubleZero: the GRE tunnel (`doublezero1`) configured and up.
@@ -106,7 +106,7 @@ broadcast_buffer_size = 10000
 # auth_token = "..."                  # also via TX_STREAMER_AUTH_TOKEN env var
 ```
 
-See [`config.example.toml`](config.example.toml) for the full surface.
+Run `solana_slipstream --generate-config` to print a fully-populated template (all source types, all knobs) you can pipe to a file and edit.
 
 ## Consuming the stream
 
@@ -185,7 +185,3 @@ decoder/    shred parsing, FEC recovery, transaction extraction
 server/     binary: listeners, gRPC server, Jito heartbeat, pcap replay
 docs/       design notes and specs
 ```
-
-## Contributing
-
-See [`CLAUDE.md`](CLAUDE.md) for code style, comment policy, commit conventions, and the CI matrix.
