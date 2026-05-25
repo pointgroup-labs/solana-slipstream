@@ -47,7 +47,7 @@ Numbers below were captured on:
 - **Toolchain:** `rustc 1.95.0 (59807616e 2026-04-14)`, criterion 0.8.2
 - **Profile:** workspace `[profile.bench]` (`lto = "off"`, `codegen-units = 16`)
 - **Mode:** `cargo bench -p slipstream-bench -- --quick` (criterion's fast-iteration mode, fewer samples than the default 100)
-- **Commit:** `d785d35`
+- **Commit:** `3b3a9a6`
 
 Read them as orders of magnitude on a laptop, not as production-hardware claims. The `--quick` flag trades sample count for wall time; numbers move by 1–3% between runs, occasionally more under thermal pressure.
 
@@ -123,12 +123,25 @@ walk) adds ~2 ns per lookup.
 That ~5.6 ns per key is dominated by the atomic refcount bump inside
 `Bytes::slice`. On a Jupiter-class tx (32 keys) the slice loop is ~90% of
 `parse_transaction_fast`'s wall time. On tx-heavy slots (hundreds of txs ×
-tens of keys each) this is a real multiplier, but capturing it requires
-changing `DecodedTransaction.account_keys: Vec<Bytes>` to a single contiguous
-`Bytes` + accessor — that's a public-API change the gRPC server's
-`tx.account_keys.iter()` filter and the prost `bytes("Transaction.account_keys")`
-zero-copy contract both depend on. Tracked as "Future work" below rather than
-shipped; the bench number is the receipt that it's worth doing.
+tens of keys each) this is a real multiplier.
+
+The cost cannot be eliminated in the parser without breaking the prost
+zero-copy contract (`bytes("Transaction.account_keys")` codegen
+materializes a `Vec<bytes::Bytes>` on the wire) AND changing the Arc-shared
+broadcast architecture, which already amortizes the N atomic ops across all
+subscribers via `broadcast::Sender<Arc<Transaction>>`. Lazy materialization
+either preserves the broadcast model (N+1 ops per tx, strictly worse) or
+moves materialization per-subscriber (K×N ops with K subscribers,
+quadratically worse).
+
+The capturable win is **skipping proto construction entirely for txs no
+subscriber wants**. `FilterRegistry` (server crate) maintains an
+`ArcSwap<UnionFilter>` snapshot of the union of every subscriber's
+`accounts_filter`. The producer reads the snapshot once per tx; rejection
+skips proto construction, `Arc::new`, the broadcast send, AND K
+per-subscriber filter checks. Shipped in `3b3a9a6`. Savings scale with the
+fraction of decoded txs no subscriber wants — close to 100% on
+narrow-filter workloads, 0% when any subscriber requests "all".
 
 ### parse_shred and batch_throughput — full pipeline floor (asymmetric)
 
