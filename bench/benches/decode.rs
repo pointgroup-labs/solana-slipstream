@@ -7,7 +7,8 @@ use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
 use solana_slipstream_decoder::{
-    ParsedShredHeader, ShredDecoder, batch, extract_slot, parse_shred_header,
+    ParsedShredHeader, ShredDecoder, batch, extract_slot, extract_slot_shred_only,
+    parse_shred_header,
 };
 
 use solana_ledger::shred::Shred as RefShred;
@@ -142,6 +143,13 @@ fn bench_extract_slot_real(c: &mut Criterion) {
         b.iter(|| {
             for s in &shreds {
                 std::hint::black_box(extract_slot(std::hint::black_box(s)));
+            }
+        });
+    });
+    group.bench_function("slipstream_shred_only", |b| {
+        b.iter(|| {
+            for s in &shreds {
+                std::hint::black_box(extract_slot_shred_only(std::hint::black_box(s)));
             }
         });
     });

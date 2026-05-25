@@ -19,7 +19,7 @@ The `bench/` crate exists so that `solana-ledger = "4.0"` (which gates its publi
 | `batch_parse/hash_only_{N}_entries` | Frame walk through a batch packet with N hash-only entries. Tx-bearing entries (entry_type=1) cost more — not exercised here because synthesizing a valid serialized tx is non-trivial. |
 | `extract_slot/{legacy_shred, batch_packet}` | The O(1) slot extractor used by the parallel decoder to partition packets by slot. Touches one of two known offsets. |
 | `extract_slot_compare/{slipstream, solana_ledger}` | Head-to-head: slipstream's `extract_slot` vs `solana_ledger::shred::layout::get_slot` on the same synthesized shred. |
-| `extract_slot_real/{slipstream, solana_ledger}` | Same comparison on a batch of 100 real mainnet shreds (vendored from jito-labs/shredstream-proxy). Catches input-dependent variance. |
+| `extract_slot_real/{slipstream, slipstream_shred_only, solana_ledger}` | Same comparison on a batch of 100 real mainnet shreds (vendored from jito-labs/shredstream-proxy). `slipstream_shred_only` skips `batch::detect_batch` for homogeneous shred-only sources and reaches parity with solana-ledger. Catches input-dependent variance. |
 | `parse_header_real/{slipstream, solana_ledger}` | **Fair head-to-head**: both sides extract `slot + index + fec_set_index` from the shred header on the same 100 real shreds. Slipstream uses `parse_shred_header`; solana-ledger uses `Shred::new_from_serialized_shred` + lazy accessors. Apples to apples. |
 | `parse_shred_real/{slipstream_process_packets, solana_ledger_new_from_serialized}` | Single-shred call through both libraries. **Asymmetric** — slipstream's side runs the full pipeline (parse + FEC + dedup + slot bookkeeping); solana-ledger's side is a constructor only. Recorded as a floor, not a decode-speed comparison. Use `parse_header_real` for that. |
 | `batch_throughput_real/{slipstream_batch, solana_ledger_loop}` | Throughput across 100 real shreds in one call (slipstream's intended workload). Same asymmetry as `parse_shred_real`. |
@@ -29,7 +29,7 @@ The `bench/` crate exists so that `solana-ledger = "4.0"` (which gates its publi
 ## What's *not* measured
 
 - **End-to-end UDP → gRPC latency.** Requires live infrastructure; see "Tier 2" below.
-- **FEC recovery throughput.** The recovery path is exercised by the optional pcap bench, but not as an isolated microbench — synthesizing a valid coding shred wire format from outside the crate would require duplicating the validator's emit code. solana-ledger's `shred::merkle::recover` is also not directly comparable: it's a free function over pre-parsed shreds, while slipstream's `FecSet::try_recover_with_cache` owns the cache and the parse.
+- **FEC recovery throughput.** The recovery path is exercised by the optional pcap bench, but not as an isolated microbench — synthesizing a valid coding shred wire format from outside the crate would require duplicating the validator's emit code. solana-ledger's `shred::merkle::recover` is also not directly comparable: it's a free function over pre-parsed shreds, while slipstream's `FecSet::try_recover_with_cache` owns the cache and the parse. `reed-solomon-erasure` is built with the `simd-accel` feature, so x86_64 production builds use AVX-accelerated GF(2^8); aarch64 falls back to the scalar implementation.
 - **Single-shred parse.** Slipstream has no public single-shred parse entry point that maps to `Shred::new_from_serialized_shred`; its closest equivalent (`ShredDecoder::process_packets`) does dispatch + FEC + dedup, not raw parse.
 - **Full transaction extraction.** The batch microbenches use `entry_type=0` (hash-only) so no transaction body is parsed. Synthesizing valid bincode-encoded transactions in v0/legacy form is the same wall as the coding-shred one.
 - **Multi-core scaling.** All benches are single-threaded. The `parallel::ParallelDecoder` worker pool sits above `ShredDecoder` and is measured separately by the binary's `METRICS` log.
@@ -61,10 +61,11 @@ extract_slot/legacy_shred                1.34 ns        (~745 Melem/s)
 extract_slot/batch_packet                1.30 ns        (~770 Melem/s)
 extract_slot_compare/slipstream          1.34 ns        (~749 Melem/s)
 extract_slot_compare/solana_ledger       726 ps         (~1.38 Gelem/s)
-extract_slot_real/slipstream            137.55 ns/100   (~1.38 ns/shred, ~727 Melem/s)
-extract_slot_real/solana_ledger          65.80 ns/100   (~0.66 ns/shred, ~1.52 Gelem/s)
-parse_header_real/slipstream            285.48 ns/100   (~2.85 ns/shred, ~350 Melem/s)
-parse_header_real/solana_ledger         524.54 ns/100   (~5.25 ns/shred, ~191 Melem/s)
+extract_slot_real/slipstream            138.02 ns/100   (~1.38 ns/shred, ~725 Melem/s)
+extract_slot_real/slipstream_shred_only  68.12 ns/100   (~0.68 ns/shred, ~1.47 Gelem/s)
+extract_slot_real/solana_ledger          65.50 ns/100   (~0.66 ns/shred, ~1.53 Gelem/s)
+parse_header_real/slipstream            273.71 ns/100   (~2.74 ns/shred, ~365 Melem/s)
+parse_header_real/solana_ledger         519.52 ns/100   (~5.20 ns/shred, ~192 Melem/s)
 parse_shred_real/slipstream              958.82 µs/100  (~9.59 µs/shred, ~104 Kelem/s)
 parse_shred_real/solana_ledger             0.92 µs/100  (~9.24 ns/shred, ~108 Melem/s)
 batch_throughput_real/slipstream         689.60 µs/100  (~6.90 µs/shred, ~145 Kelem/s)
@@ -86,10 +87,10 @@ Both sides take the same 100 real shreds and extract `slot + index + fec_set_ind
 
 | | per shred | throughput | ratio |
 |---|---|---|---|
-| slipstream `parse_shred_header` | **2.85 ns** | ~350 Melem/s | **1.84× faster** |
-| solana-ledger ctor + 3 accessors | 5.25 ns | ~191 Melem/s | — |
+| slipstream `parse_shred_header` | **2.74 ns** | ~365 Melem/s | **1.90× faster** |
+| solana-ledger ctor + 3 accessors | 5.20 ns | ~192 Melem/s | — |
 
-Slipstream wins because the parse is monomorphic over `&[u8]`, classifies + reads all five header fields in one branch-light pass, and never wraps the payload in an enum that downstream accessors then re-validate. solana-ledger's `Shred` enum carries `(Legacy | Merkle) × (Data | Code)` variants and most accessors re-dispatch on the variant tag.
+Slipstream wins because the parse is monomorphic over `&[u8]`, classifies the variant byte via a 256-entry lookup table, reads all five header fields in one branch-light pass, and never wraps the payload in an enum that downstream accessors then re-validate. solana-ledger's `Shred` enum carries `(Legacy | Merkle) × (Data | Code)` variants and most accessors re-dispatch on the variant tag.
 
 This is the answer to "is slipstream faster at decoding shreds." At the operation that maps to a fair definition of "decoding" — turning raw bytes into the header fields a downstream pipeline needs — slipstream is consistently faster.
 
@@ -104,7 +105,7 @@ Result: **solana-ledger is ~1.85–2.09× faster per call** (726 ps vs 1.34 ns o
 
 That dispatch is mandatory for slipstream's source-agnostic design — without it, batch-packet sources wouldn't decode. The cost only matters relative to the rest of the pipeline: a UDP `recv()` is hundreds of nanoseconds, FEC recovery is microseconds. A ~600 ps routing surcharge per packet is invisible end-to-end. But it's honest to report it.
 
-If you have a homogeneous shred-only source and the dispatch cost matters for some reason, a `extract_slot_shred_only` variant that skips `batch::detect_batch` would land at ~726 ps too. That's a one-line optimization gated on use case — currently unjustified.
+For homogeneous shred-only sources, `extract_slot_shred_only` skips the batch-detect branch and lands at **0.68 ns/shred — parity with `solana_ledger::shred::layout::get_slot` (0.66 ns)**, within run-to-run noise. Use it when the source is guaranteed to deliver raw shreds (e.g. direct turbine/repair); use `extract_slot` when you need source-agnostic routing.
 
 ### parse_shred and batch_throughput — full pipeline floor (asymmetric)
 

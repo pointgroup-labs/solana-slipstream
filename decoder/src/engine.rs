@@ -1744,23 +1744,10 @@ pub fn parse_shred_header(packet: &[u8]) -> Option<ParsedShredHeader> {
         return None;
     }
     let variant = packet[OFFSET_OF_SHRED_VARIANT];
-    let high_nibble = variant & 0xF0;
-
-    let is_coding = variant == VARIANT_LEGACY_CODE
-        || matches!(
-            high_nibble,
-            VARIANT_MERKLE_CODE_BASE
-                | VARIANT_MERKLE_CODE_CHAINED
-                | VARIANT_MERKLE_CODE_CHAINED_RESIGNED
-        );
-    let is_data = variant == VARIANT_LEGACY_DATA
-        || matches!(
-            high_nibble,
-            VARIANT_MERKLE_DATA_BASE
-                | VARIANT_MERKLE_DATA_CHAINED
-                | VARIANT_MERKLE_DATA_CHAINED_RESIGNED
-        );
-    if !is_coding && !is_data {
+    // Branchless classification: 0 = invalid, 1 = data, 2 = coding.
+    // One cache-line-friendly table lookup replaces a chain of compares.
+    let kind = VARIANT_KIND_LUT[variant as usize];
+    if kind == 0 {
         return None;
     }
 
@@ -1783,7 +1770,7 @@ pub fn parse_shred_header(packet: &[u8]) -> Option<ParsedShredHeader> {
             .ok()?,
     );
 
-    if is_data {
+    if kind == 1 {
         let flags = packet[OFFSET_OF_FLAGS];
         return Some(ParsedShredHeader::Data {
             slot,
@@ -1833,6 +1820,44 @@ pub fn parse_shred_header(packet: &[u8]) -> Option<ParsedShredHeader> {
         num_coding_shreds,
         position,
     })
+}
+
+/// Variant byte → kind. 0 = invalid, 1 = data, 2 = coding.
+/// LegacyData=0xA5, LegacyCode=0x5A; Merkle variants use the high nibble
+/// with the low nibble carrying proof_size, so every value in the merkle
+/// rows (0x4_/0x6_/0x7_ = code, 0x8_/0x9_/0xB_ = data) classifies the same.
+static VARIANT_KIND_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 16 {
+        t[(VARIANT_MERKLE_CODE_BASE as usize) + i] = 2;
+        t[(VARIANT_MERKLE_CODE_CHAINED as usize) + i] = 2;
+        t[(VARIANT_MERKLE_CODE_CHAINED_RESIGNED as usize) + i] = 2;
+        t[(VARIANT_MERKLE_DATA_BASE as usize) + i] = 1;
+        t[(VARIANT_MERKLE_DATA_CHAINED as usize) + i] = 1;
+        t[(VARIANT_MERKLE_DATA_CHAINED_RESIGNED as usize) + i] = 1;
+        i += 1;
+    }
+    // Legacy variants are specific bytes inside merkle rows; force the
+    // correct classification after the row-fill loop.
+    t[VARIANT_LEGACY_DATA as usize] = 1;
+    t[VARIANT_LEGACY_CODE as usize] = 2;
+    t
+};
+
+/// Shred-only fast path: skips `batch::detect_batch`. Use when the source
+/// is known to deliver only raw shreds (Jito ShredStream, DoubleZero), so
+/// the batch-format dispatch surcharge can be avoided. Otherwise call
+/// [`extract_slot`].
+#[inline]
+pub fn extract_slot_shred_only(packet: &[u8]) -> Option<Slot> {
+    if packet.len() < SIZE_OF_DATA_SHRED_HEADERS {
+        return None;
+    }
+    let bytes: [u8; 8] = packet[OFFSET_OF_SHRED_SLOT..OFFSET_OF_SHRED_SLOT + 8]
+        .try_into()
+        .ok()?;
+    Some(u64::from_le_bytes(bytes))
 }
 
 #[cfg(test)]
