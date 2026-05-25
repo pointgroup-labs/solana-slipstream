@@ -1,14 +1,5 @@
-//! Deterministic microbenchmarks for the decoder hot paths.
-//!
-//! Limitations: these measure CPU cost of parsing and dispatch on synthesized
-//! inputs. They do NOT measure end-to-end UDP→gRPC latency, or the realistic
-//! workload where a stream of shreds drives FEC recovery, slot assembly, and
-//! transaction extraction. For that, run the optional pcap bench by setting
-//! SLIPSTREAM_BENCH_PCAP to a captured file. See BENCHMARKS.md for context.
-//!
-//! Run:
-//!   cargo bench -p slipstream-bench
-//!   SLIPSTREAM_BENCH_PCAP=tmp/shreds.pcap cargo bench -p slipstream-bench
+//! Microbenchmarks: synth + real-shred head-to-head vs solana-ledger.
+//! Caveats and what isn't measured live in BENCHMARKS.md.
 
 use std::time::Duration;
 
@@ -26,24 +17,23 @@ fn synth_batch_packet(num_entries: usize) -> Bytes {
     let mut buf = Vec::with_capacity(24 + 40 + (num_entries - 1) * 48);
     buf.extend_from_slice(&SYNTH_SLOT.to_le_bytes());
     buf.extend_from_slice(&(num_entries as u64).to_le_bytes());
-    buf.extend_from_slice(&0u64.to_le_bytes()); // field3
+    buf.extend_from_slice(&0u64.to_le_bytes());
 
     for i in 0..num_entries {
         if i > 0 {
-            buf.extend_from_slice(&0u64.to_le_bytes()); // separator
+            buf.extend_from_slice(&0u64.to_le_bytes());
         }
-        buf.extend_from_slice(&[(i & 0xff) as u8; 32]); // tx_hash
+        buf.extend_from_slice(&[(i & 0xff) as u8; 32]);
         buf.extend_from_slice(&0u64.to_le_bytes()); // entry_type = 0 (hash-only)
     }
     Bytes::from(buf)
 }
 
-// Builds a minimal byte buffer that satisfies the legacy-data-shred header
-// length check. The contents past byte 65 (the slot field) are zero-filled —
-// enough to test the offset arithmetic, not enough to assemble anything.
+// Byte 0 = 0xA5 (legacy data variant); slot at offset 65. Everything else is
+// zero-filled — enough to exercise the offset arithmetic, nothing assembles.
 fn synth_shred_header(slot: u64) -> Bytes {
-    let mut buf = vec![0u8; 1228]; // MAX_SHRED_PAYLOAD_SIZE
-    buf[0] = 0xA5; // VARIANT_LEGACY_DATA
+    let mut buf = vec![0u8; 1228];
+    buf[0] = 0xA5;
     buf[65..73].copy_from_slice(&slot.to_le_bytes());
     Bytes::from(buf)
 }
@@ -187,8 +177,7 @@ fn bench_parse_shred_real(c: &mut Criterion) {
     group.bench_function("solana_ledger_new_from_serialized", |b| {
         b.iter(|| {
             for s in &shreds {
-                let payload = s.to_vec();
-                let _ = std::hint::black_box(RefShred::new_from_serialized_shred(payload));
+                let _ = std::hint::black_box(RefShred::new_from_serialized_shred(s.clone()));
             }
         });
     });
@@ -215,8 +204,7 @@ fn bench_batch_throughput_real(c: &mut Criterion) {
     group.bench_function("solana_ledger_loop", |b| {
         b.iter(|| {
             for s in &shreds {
-                let payload = s.to_vec();
-                let _ = std::hint::black_box(RefShred::new_from_serialized_shred(payload));
+                let _ = std::hint::black_box(RefShred::new_from_serialized_shred(s.clone()));
             }
         });
     });

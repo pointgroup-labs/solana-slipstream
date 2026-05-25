@@ -5,8 +5,6 @@ edition = "2024"
 publish = false
 description = "Microbenchmarks for solana-slipstream-decoder, including head-to-head against solana-ledger."
 
-[dependencies]
-
 [dev-dependencies]
 bytes = { workspace = true }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
