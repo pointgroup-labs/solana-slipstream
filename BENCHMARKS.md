@@ -21,6 +21,7 @@ The `bench/` crate exists so that `solana-ledger = "4.0"` (which gates its publi
 | `extract_slot_compare/{slipstream, solana_ledger}` | Head-to-head: slipstream's `extract_slot` vs `solana_ledger::shred::layout::get_slot` on the same synthesized shred. |
 | `extract_slot_real/{slipstream, slipstream_shred_only, solana_ledger}` | Same comparison on a batch of 100 real mainnet shreds (vendored from jito-labs/shredstream-proxy). `slipstream_shred_only` skips `batch::detect_batch` for homogeneous shred-only sources and reaches parity with solana-ledger. Catches input-dependent variance. |
 | `parse_header_real/{slipstream, solana_ledger}` | **Fair head-to-head**: both sides extract `slot + index + fec_set_index` from the shred header on the same 100 real shreds. Slipstream uses `parse_shred_header`; solana-ledger uses `Shred::new_from_serialized_shred` + lazy accessors. Apples to apples. |
+| `parse_tx_real/{legacy_3_keys, legacy_32_keys, v0_32_keys_4_lookups}` | Times `parse_transaction_fast` on synthesized minimum-valid txs at three widths: system-program-class (3 keys), Jupiter-class (32 keys), MEV-class (32 keys + 4 ATL lookups). Isolates per-account-key `Bytes::slice` cost. No solana-ledger counterpart — solana-ledger materializes `Pubkey` arrays, not zero-copy slices. |
 | `parse_shred_real/{slipstream_process_packets, solana_ledger_new_from_serialized}` | Single-shred call through both libraries. **Asymmetric** — slipstream's side runs the full pipeline (parse + FEC + dedup + slot bookkeeping); solana-ledger's side is a constructor only. Recorded as a floor, not a decode-speed comparison. Use `parse_header_real` for that. |
 | `batch_throughput_real/{slipstream_batch, solana_ledger_loop}` | Throughput across 100 real shreds in one call (slipstream's intended workload). Same asymmetry as `parse_shred_real`. |
 | `reject_garbage/1024_undersized`   | DoS-resistance proxy: how fast can the decoder reject 1024 malformed packets in a batch. Not real decoding throughput. |
@@ -66,6 +67,9 @@ extract_slot_real/slipstream_shred_only  66.89 ns/100   (~0.67 ns/shred, ~1.49 G
 extract_slot_real/solana_ledger          66.75 ns/100   (~0.67 ns/shred, ~1.50 Gelem/s)
 parse_header_real/slipstream            283.02 ns/100   (~2.83 ns/shred, ~353 Melem/s)
 parse_header_real/solana_ledger         514.39 ns/100   (~5.14 ns/shred, ~194 Melem/s)
+parse_tx_real/legacy_3_keys              36.60 ns       (~27.3 Melem/s)
+parse_tx_real/legacy_32_keys            198.92 ns       (~5.03 Melem/s, ~5.6 ns/key)
+parse_tx_real/v0_32_keys_4_lookups      206.48 ns       (~4.84 Melem/s)
 parse_shred_real/slipstream              805.15 µs/100  (~8.05 µs/shred, ~124 Kelem/s)
 parse_shred_real/solana_ledger             0.63 µs/100  (~6.33 ns/shred, ~158 Melem/s)
 batch_throughput_real/slipstream         660.58 µs/100  (~6.61 µs/shred, ~151 Kelem/s)
@@ -107,6 +111,25 @@ That dispatch is mandatory for slipstream's source-agnostic design — without i
 
 For homogeneous shred-only sources, `extract_slot_shred_only` skips the batch-detect branch and lands at **0.68 ns/shred — parity with `solana_ledger::shred::layout::get_slot` (0.66 ns)**, within run-to-run noise. Use it when the source is guaranteed to deliver raw shreds (e.g. direct turbine/repair); use `extract_slot` when you need source-agnostic routing.
 
+### parse_tx_real — per-account-key cost is dominant
+
+`parse_transaction_fast` reads a wire-format VersionedTransaction without
+constructing any solana-sdk types. The three widths above isolate the cost of
+the static-account-keys slice loop: the 3-key case is ~37 ns, the 32-key case
+is ~199 ns — a delta of ~162 ns over 29 extra keys, or **~5.6 ns per
+additional account key**. The ATL-lookup parse (no allocation, just byte
+walk) adds ~2 ns per lookup.
+
+That ~5.6 ns per key is dominated by the atomic refcount bump inside
+`Bytes::slice`. On a Jupiter-class tx (32 keys) the slice loop is ~90% of
+`parse_transaction_fast`'s wall time. On tx-heavy slots (hundreds of txs ×
+tens of keys each) this is a real multiplier, but capturing it requires
+changing `DecodedTransaction.account_keys: Vec<Bytes>` to a single contiguous
+`Bytes` + accessor — that's a public-API change the gRPC server's
+`tx.account_keys.iter()` filter and the prost `bytes("Transaction.account_keys")`
+zero-copy contract both depend on. Tracked as "Future work" below rather than
+shipped; the bench number is the receipt that it's worth doing.
+
 ### parse_shred and batch_throughput — full pipeline floor (asymmetric)
 
 These two bench groups compare slipstream's `ShredDecoder::process_packets` against `solana_ledger::shred::Shred::new_from_serialized_shred`. They are deliberately retained as a floor, not as a decode-speed comparison. For that, use `parse_header_real` above.
@@ -130,7 +153,7 @@ A previous revision of these benches passed `s.to_vec()` into `new_from_serializ
 ### Run it
 
 ```bash
-cargo bench -p slipstream-bench -- --quick "(extract_slot_compare|extract_slot_real|parse_header_real|parse_shred_real|batch_throughput_real)"
+cargo bench -p slipstream-bench -- --quick "(extract_slot_compare|extract_slot_real|parse_header_real|parse_tx_real|parse_shred_real|batch_throughput_real)"
 ```
 
 ## Interpreting the optional pcap bench

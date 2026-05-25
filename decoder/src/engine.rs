@@ -1573,7 +1573,8 @@ fn skip_bytes(data: &[u8], pos: &mut usize, count: usize) -> Result<(), String> 
 /// Avoids constructing any Solana SDK types (no `Vec<Signature>`, no `Pubkey`
 /// allocs, no `CompiledInstruction` parsing into owned types). All returned
 /// `Bytes` are O(1) sub-slices of the source buffer.
-fn parse_transaction_fast(
+#[doc(hidden)]
+pub fn parse_transaction_fast(
     data: &Bytes,
     pos: &mut usize,
 ) -> Result<

@@ -8,7 +8,7 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
 use solana_slipstream_decoder::{
     ParsedShredHeader, ShredDecoder, batch, extract_slot, extract_slot_shred_only,
-    parse_shred_header,
+    parse_shred_header, parse_transaction_fast,
 };
 
 use solana_ledger::shred::Shred as RefShred;
@@ -272,6 +272,71 @@ fn bench_parse_header_real(c: &mut Criterion) {
     group.finish();
 }
 
+// Synthesizes the minimum wire-format VersionedTransaction `parse_transaction_fast`
+// needs: 1 signature, `num_keys` static account keys, 0 instructions. Variant
+// flag (legacy vs v0) and ATL lookup count are parameters so the bench can
+// time the per-key slice cost at realistic widths without depending on
+// solana-sdk types — `parse_transaction_fast`'s whole point is to avoid them.
+fn synth_versioned_tx(is_v0: bool, num_keys: usize, num_lookups: usize) -> Bytes {
+    let mut buf = Vec::with_capacity(96 + num_keys * 32 + num_lookups * 34);
+    // short_vec(1) sig count
+    buf.push(0x01);
+    buf.extend_from_slice(&[0u8; 64]);
+    if is_v0 {
+        buf.push(0x80);
+    }
+    // message header: num_req_sigs, num_ro_signed, num_ro_unsigned
+    buf.extend_from_slice(&[1, 0, 0]);
+    assert!(num_keys < 128, "short_vec single-byte encoding only");
+    buf.push(num_keys as u8);
+    for i in 0..num_keys {
+        buf.extend_from_slice(&[(i & 0xff) as u8; 32]);
+    }
+    buf.extend_from_slice(&[0u8; 32]);
+    // 0 instructions
+    buf.push(0x00);
+    if is_v0 {
+        assert!(num_lookups < 128);
+        buf.push(num_lookups as u8);
+        for _ in 0..num_lookups {
+            buf.extend_from_slice(&[0u8; 32]);
+            buf.push(0); // 0 writable
+            buf.push(0); // 0 readonly
+        }
+    }
+    Bytes::from(buf)
+}
+
+// Fair tx-parse timing: head-to-head we already have via parse_header_real,
+// but that doesn't exercise account_keys allocation. This bench isolates the
+// per-key `Bytes::slice` cost (one atomic refcount bump per key) across the
+// widths a real workload sees: small system-program txs (3 keys), Jupiter-class
+// swaps (32 keys), and MEV bundles with address-table lookups (32 keys + 4 ATLs).
+// Numbers here tell us whether lazy account-key materialization is worth the
+// public-API churn it would require (see BENCHMARKS.md "Future work").
+fn bench_parse_tx_real(c: &mut Criterion) {
+    let cases: &[(&str, Bytes)] = &[
+        ("legacy_3_keys", synth_versioned_tx(false, 3, 0)),
+        ("legacy_32_keys", synth_versioned_tx(false, 32, 0)),
+        ("v0_32_keys_4_lookups", synth_versioned_tx(true, 32, 4)),
+    ];
+
+    let mut group = c.benchmark_group("parse_tx_real");
+    group.throughput(Throughput::Elements(1));
+    for (name, tx) in cases {
+        group.bench_function(*name, |b| {
+            b.iter(|| {
+                let mut pos = 0;
+                let _ = std::hint::black_box(parse_transaction_fast(
+                    std::hint::black_box(tx),
+                    &mut pos,
+                ));
+            });
+        });
+    }
+    group.finish();
+}
+
 // Measures the rejection-path cost: how fast can the decoder reject malformed
 // or undersized packets? Relevant under DoS-style traffic; not a measure of
 // real decoding throughput.
@@ -419,6 +484,7 @@ criterion_group!(
     bench_parse_shred_real,
     bench_batch_throughput_real,
     bench_parse_header_real,
+    bench_parse_tx_real,
     bench_reject_garbage,
     bench_pcap_replay,
 );
