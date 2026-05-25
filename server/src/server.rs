@@ -8,6 +8,7 @@ use tokio::sync::broadcast;
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status};
 
+use crate::filter_registry::FilterRegistry;
 use crate::server_metrics::ServerMetrics;
 
 use crate::proto::{
@@ -20,14 +21,20 @@ use crate::proto::{
 pub struct SlipstreamImpl {
     tx_sender: broadcast::Sender<Arc<Transaction>>,
     metrics: Arc<ServerMetrics>,
+    filter_registry: Arc<FilterRegistry>,
 }
 
 impl SlipstreamImpl {
     pub(crate) fn new(
         tx_sender: broadcast::Sender<Arc<Transaction>>,
         metrics: Arc<ServerMetrics>,
+        filter_registry: Arc<FilterRegistry>,
     ) -> Self {
-        Self { tx_sender, metrics }
+        Self {
+            tx_sender,
+            metrics,
+            filter_registry,
+        }
     }
 }
 
@@ -79,6 +86,15 @@ impl SlipstreamService for SlipstreamImpl {
             })
             .collect();
 
+        // Register with the union-filter pre-gate BEFORE subscribing — see
+        // filter_registry module docs for the ordering reasoning.
+        let registry_filter = if accounts_filter_strings.is_empty() {
+            None
+        } else {
+            Some(accounts_filter.clone())
+        };
+        let registration = self.filter_registry.register(registry_filter);
+
         info!(
             "Client connected: {} (filter: {})",
             client_addr, filter_desc
@@ -92,6 +108,9 @@ impl SlipstreamService for SlipstreamImpl {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Transaction, Status>>(1000);
 
         tokio::spawn(async move {
+            // Hold the registration guard for the lifetime of the subscriber
+            // task; dropping it removes our filter from the union snapshot.
+            let _registration = registration;
             loop {
                 match broadcast_rx.recv().await {
                     Ok(transaction) => {
@@ -195,9 +214,10 @@ pub(crate) async fn start_grpc_server(
     config: ServerConfig,
     tx_sender: broadcast::Sender<Arc<Transaction>>,
     metrics: Arc<ServerMetrics>,
+    filter_registry: Arc<FilterRegistry>,
     shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<(), tonic::transport::Error> {
-    let service = SlipstreamImpl::new(tx_sender, metrics);
+    let service = SlipstreamImpl::new(tx_sender, metrics, filter_registry);
 
     info!("gRPC server starting on {}", config.bind_addr);
 
@@ -258,6 +278,7 @@ pub(crate) fn spawn_grpc_server(
     config: ServerConfig,
     tx_sender: broadcast::Sender<Arc<Transaction>>,
     metrics: Arc<ServerMetrics>,
+    filter_registry: Arc<FilterRegistry>,
 ) -> GrpcServerHandle {
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
@@ -274,6 +295,7 @@ pub(crate) fn spawn_grpc_server(
                 config,
                 tx_sender,
                 metrics,
+                filter_registry,
                 Some(shutdown_rx),
             )) {
                 log::error!("gRPC server error: {}", e);
@@ -338,7 +360,8 @@ mod tests {
     async fn test_service_creation() {
         let (tx, _) = broadcast::channel(100);
         let metrics = Arc::new(ServerMetrics::new());
-        let service = SlipstreamImpl::new(tx, metrics);
+        let registry = FilterRegistry::new();
+        let service = SlipstreamImpl::new(tx, metrics, registry);
         assert!(Arc::strong_count(&service.metrics) >= 1);
     }
 }

@@ -22,6 +22,8 @@
 //! - [`SlipstreamServiceClient`] - gRPC client for connecting to the streamer
 
 pub mod config;
+#[allow(dead_code)] // FilterRegistry plumbed via server.rs and main.rs only
+pub mod filter_registry;
 pub mod jito_heartbeat;
 #[allow(dead_code)] // listener is only reachable from the binary entry point
 mod listener;

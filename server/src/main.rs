@@ -20,6 +20,7 @@
 //! ```
 
 mod config;
+mod filter_registry;
 mod jito_heartbeat;
 mod listener;
 mod listener_metrics;
@@ -64,6 +65,7 @@ use solana_slipstream_decoder::{
 
 use crate::{
     config::Config,
+    filter_registry::FilterRegistry,
     jito_heartbeat::{JitoConfig, JitoHeartbeat},
     listener::ShredListener,
     listener_metrics::{LatencyTracker, ListenerMetrics},
@@ -211,6 +213,7 @@ fn main() -> anyhow::Result<()> {
 
     let listener_metrics = Arc::new(ListenerMetrics::new());
     let server_metrics = Arc::new(ServerMetrics::new());
+    let filter_registry = FilterRegistry::new();
     let (tx_sender, _) =
         broadcast::channel::<Arc<Transaction>>(config.server.broadcast_buffer_size);
 
@@ -219,6 +222,7 @@ fn main() -> anyhow::Result<()> {
         config.to_server_config(),
         tx_sender.clone(),
         server_metrics.clone(),
+        filter_registry.clone(),
     );
 
     // Shared channel for all listeners — packets from all sources go to the same decoder
@@ -254,6 +258,7 @@ fn main() -> anyhow::Result<()> {
         exit.clone(),
         listener_metrics.clone(),
         server_metrics.clone(),
+        filter_registry,
         Duration::from_secs(config.metrics_interval_secs),
         config.decoder.num_threads,
     );
@@ -452,12 +457,14 @@ fn run_replay_shreds(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_main_loop(
     packet_receiver: Receiver<PacketBatch>,
     tx_sender: broadcast::Sender<Arc<Transaction>>,
     exit: Arc<AtomicBool>,
     listener_metrics: Arc<ListenerMetrics>,
     server_metrics: Arc<ServerMetrics>,
+    filter_registry: Arc<FilterRegistry>,
     metrics_interval: Duration,
     num_decoder_threads: usize,
 ) {
@@ -472,7 +479,7 @@ fn run_main_loop(
             Ok(batch) => batch,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 let results = parallel_decoder.drain_results();
-                emit_results(results, &tx_sender, &mut latency_tracker);
+                emit_results(results, &tx_sender, &filter_registry, &mut latency_tracker);
 
                 if last_report.elapsed() >= metrics_interval {
                     report_metrics(
@@ -494,7 +501,7 @@ fn run_main_loop(
         parallel_decoder.dispatch(&batch);
 
         let results = parallel_decoder.drain_results();
-        emit_results(results, &tx_sender, &mut latency_tracker);
+        emit_results(results, &tx_sender, &filter_registry, &mut latency_tracker);
 
         if last_report.elapsed() >= metrics_interval {
             report_metrics(
@@ -508,7 +515,7 @@ fn run_main_loop(
     }
 
     let results = parallel_decoder.drain_results();
-    emit_results(results, &tx_sender, &mut latency_tracker);
+    emit_results(results, &tx_sender, &filter_registry, &mut latency_tracker);
     report_metrics(
         &parallel_decoder,
         &listener_metrics,
@@ -600,9 +607,14 @@ async fn spawn_jito_heartbeats(
 /// All fields are already Bytes (zero-copy slices of the payload buffer) — we just
 /// move them into the proto struct. No allocation, no copying on the hot path.
 /// Bytes::clone() is O(1) (Arc increment), so broadcasting to N subscribers is cheap.
+///
+/// `filter_registry.admits()` is the union-filter pre-gate. Txs that no subscriber
+/// wants are dropped here before proto construction, saving N atomic refcount
+/// ops per skipped tx (the cost surfaced by `parse_tx_real` in BENCHMARKS.md).
 fn emit_results(
     results: Vec<DecodeResult>,
     tx_sender: &broadcast::Sender<Arc<Transaction>>,
+    filter_registry: &Arc<FilterRegistry>,
     latency_tracker: &mut LatencyTracker,
 ) {
     for result in results {
@@ -610,6 +622,10 @@ fn emit_results(
         latency_tracker.record_from_ns(result.first_seen_ns);
 
         for tx in result.transactions {
+            if !filter_registry.admits(&tx.account_keys) {
+                continue;
+            }
+
             let proto_tx = Transaction {
                 signature: tx.signature,
                 data: tx.data,
