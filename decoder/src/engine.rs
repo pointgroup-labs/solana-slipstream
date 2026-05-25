@@ -95,31 +95,13 @@ fn parse_shred(data: Bytes) -> ParseResult {
     }
 
     let variant = data[OFFSET_OF_SHRED_VARIANT];
-    let high_nibble = variant & 0xF0;
-
-    if variant == VARIANT_LEGACY_CODE {
-        return ParseResult::CodingShred(data);
+    // 0 = invalid, 1 = data, 2 = coding. Same LUT used by `parse_shred_header`.
+    let kind = VARIANT_KIND_LUT[variant as usize];
+    if kind == 0 {
+        return ParseResult::InvalidVariant;
     }
-    if variant != VARIANT_LEGACY_DATA {
-        let is_coding_shred = matches!(
-            high_nibble,
-            VARIANT_MERKLE_CODE_BASE
-                | VARIANT_MERKLE_CODE_CHAINED
-                | VARIANT_MERKLE_CODE_CHAINED_RESIGNED
-        );
-        if is_coding_shred {
-            return ParseResult::CodingShred(data);
-        }
-
-        let is_data_shred = matches!(
-            high_nibble,
-            VARIANT_MERKLE_DATA_BASE
-                | VARIANT_MERKLE_DATA_CHAINED
-                | VARIANT_MERKLE_DATA_CHAINED_RESIGNED
-        );
-        if !is_data_shred {
-            return ParseResult::InvalidVariant;
-        }
+    if kind == 2 {
+        return ParseResult::CodingShred(data);
     }
 
     let slot = match data[OFFSET_OF_SHRED_SLOT..OFFSET_OF_SHRED_SLOT + 8].try_into() {
@@ -304,14 +286,18 @@ impl ShredDecoder {
         // batch_results are already fully decoded by process_packets_common.
         let mut results = std::mem::take(&mut self.batch_results);
 
-        let completed_fec = std::mem::take(&mut self.completed_fec_sets);
+        // Swap out, iterate, swap back — `mem::take` alone would replace the
+        // field with a zero-capacity default and force a reallocation every batch.
+        let mut completed_fec = std::mem::take(&mut self.completed_fec_sets);
         if !self.disable_fec_set_path {
             for fec_id in &completed_fec {
                 self.try_decode_fec_set(*fec_id, &mut results);
             }
         }
+        completed_fec.clear();
+        self.completed_fec_sets = completed_fec;
 
-        let updated = std::mem::take(&mut self.updated_slots);
+        let mut updated = std::mem::take(&mut self.updated_slots);
         for slot in &updated {
             // Skip full-slot decode if FEC-set-level already emitted for this slot.
             if self.fec_decoded_slots.contains(slot) {
@@ -321,6 +307,8 @@ impl ShredDecoder {
                 results.push(result);
             }
         }
+        updated.clear();
+        self.updated_slots = updated;
 
         // Throttle cleanup — only run every N batches.
         self.batch_count += 1;
@@ -343,13 +331,15 @@ impl ShredDecoder {
     pub fn process_packets_raw(&mut self, packets: &[Bytes]) -> Vec<RawDecodeResult> {
         self.process_packets_common(packets);
 
-        let updated = std::mem::take(&mut self.updated_slots);
+        let mut updated = std::mem::take(&mut self.updated_slots);
         let mut results = Vec::new();
         for slot in &updated {
             if let Some(result) = self.try_assemble_raw_slot(*slot) {
                 results.push(result);
             }
         }
+        updated.clear();
+        self.updated_slots = updated;
 
         self.batch_count += 1;
         if self.batch_count.is_multiple_of(CLEANUP_BATCH_INTERVAL) {
@@ -406,12 +396,12 @@ impl ShredDecoder {
         }
 
         if self.fec_enabled {
-            // Take the set to avoid borrow issues — also avoids the Vec allocation
-            // that drain().collect() would do.
-            let fec_set_ids = std::mem::take(&mut self.updated_fec_sets);
+            let mut fec_set_ids = std::mem::take(&mut self.updated_fec_sets);
             for fec_set_id in &fec_set_ids {
                 self.try_fec_recovery(*fec_set_id, now_ns);
             }
+            fec_set_ids.clear();
+            self.updated_fec_sets = fec_set_ids;
         }
     }
 

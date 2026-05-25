@@ -61,15 +61,15 @@ extract_slot/legacy_shred                1.34 ns        (~745 Melem/s)
 extract_slot/batch_packet                1.30 ns        (~770 Melem/s)
 extract_slot_compare/slipstream          1.34 ns        (~749 Melem/s)
 extract_slot_compare/solana_ledger       726 ps         (~1.38 Gelem/s)
-extract_slot_real/slipstream            138.02 ns/100   (~1.38 ns/shred, ~725 Melem/s)
-extract_slot_real/slipstream_shred_only  68.12 ns/100   (~0.68 ns/shred, ~1.47 Gelem/s)
-extract_slot_real/solana_ledger          65.50 ns/100   (~0.66 ns/shred, ~1.53 Gelem/s)
-parse_header_real/slipstream            273.71 ns/100   (~2.74 ns/shred, ~365 Melem/s)
-parse_header_real/solana_ledger         519.52 ns/100   (~5.20 ns/shred, ~192 Melem/s)
-parse_shred_real/slipstream              958.82 µs/100  (~9.59 µs/shred, ~104 Kelem/s)
-parse_shred_real/solana_ledger             0.92 µs/100  (~9.24 ns/shred, ~108 Melem/s)
-batch_throughput_real/slipstream         689.60 µs/100  (~6.90 µs/shred, ~145 Kelem/s)
-batch_throughput_real/solana_ledger        0.65 µs/100  (~6.52 ns/shred, ~153 Melem/s)
+extract_slot_real/slipstream            140.02 ns/100   (~1.40 ns/shred, ~714 Melem/s)
+extract_slot_real/slipstream_shred_only  66.89 ns/100   (~0.67 ns/shred, ~1.49 Gelem/s)
+extract_slot_real/solana_ledger          66.75 ns/100   (~0.67 ns/shred, ~1.50 Gelem/s)
+parse_header_real/slipstream            283.02 ns/100   (~2.83 ns/shred, ~353 Melem/s)
+parse_header_real/solana_ledger         514.39 ns/100   (~5.14 ns/shred, ~194 Melem/s)
+parse_shred_real/slipstream              809.89 µs/100  (~8.10 µs/shred, ~123 Kelem/s)
+parse_shred_real/solana_ledger             0.64 µs/100  (~6.44 ns/shred, ~155 Melem/s)
+batch_throughput_real/slipstream         672.04 µs/100  (~6.72 µs/shred, ~149 Kelem/s)
+batch_throughput_real/solana_ledger        0.65 µs/100  (~6.46 ns/shred, ~155 Melem/s)
 reject_garbage/1024_undersized           5.77 µs        (~177 Melem/s)
 ```
 
@@ -87,8 +87,8 @@ Both sides take the same 100 real shreds and extract `slot + index + fec_set_ind
 
 | | per shred | throughput | ratio |
 |---|---|---|---|
-| slipstream `parse_shred_header` | **2.74 ns** | ~365 Melem/s | **1.90× faster** |
-| solana-ledger ctor + 3 accessors | 5.20 ns | ~192 Melem/s | — |
+| slipstream `parse_shred_header` | **2.83 ns** | ~353 Melem/s | **1.82× faster** |
+| solana-ledger ctor + 3 accessors | 5.14 ns | ~194 Melem/s | — |
 
 Slipstream wins because the parse is monomorphic over `&[u8]`, classifies the variant byte via a 256-entry lookup table, reads all five header fields in one branch-light pass, and never wraps the payload in an enum that downstream accessors then re-validate. solana-ledger's `Shred` enum carries `(Legacy | Merkle) × (Data | Code)` variants and most accessors re-dispatch on the variant tag.
 
@@ -113,8 +113,8 @@ These two bench groups compare slipstream's `ShredDecoder::process_packets` agai
 
 | | slipstream | solana-ledger | ratio |
 |---|---|---|---|
-| Per-shred single-call | 9.59 µs | 9.24 ns | ~1040× |
-| Batch of 100 | 6.90 µs/shred | 6.52 ns/shred | ~1060× |
+| Per-shred single-call | 8.10 µs | 6.44 ns | ~1260× |
+| Batch of 100 | 6.72 µs/shred | 6.46 ns/shred | ~1040× |
 
 The two sides do drastically different amounts of work:
 

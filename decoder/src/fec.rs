@@ -18,7 +18,6 @@
 //! - Low nibble (bits 0-3): proof_size for Merkle shreds
 //! - High nibble (bits 4-7): variant type and flags (chained, resigned)
 
-use ahash::AHashMap;
 use bytes::Bytes;
 use log::{debug, trace, warn};
 use lru::LruCache;
@@ -290,9 +289,14 @@ pub struct FecSet {
     pub erasure_slice_size: usize,
     /// 0 for legacy, 64 for Merkle.
     pub data_shred_erasure_offset: usize,
-    /// Key is `(shred_index - fec_set_index)`, i.e. position within the FEC set.
-    data_shreds: AHashMap<u16, Bytes>,
-    coding_shreds: AHashMap<u16, Bytes>,
+    /// Indexed by `(shred_index - fec_set_index)`. `None` = not yet received.
+    /// FEC sets cap at 64 positions per side, so a dense Vec is cheaper than a
+    /// hash map: no hashing on every add, sequential scan in recovery hits one
+    /// or two cache lines.
+    data_shreds: Vec<Option<Bytes>>,
+    coding_shreds: Vec<Option<Bytes>>,
+    data_count: u16,
+    coding_count: u16,
     recovered: bool,
 }
 
@@ -310,8 +314,10 @@ impl FecSet {
             num_coding_shreds,
             erasure_slice_size,
             data_shred_erasure_offset,
-            data_shreds: AHashMap::with_capacity(num_data_shreds as usize),
-            coding_shreds: AHashMap::with_capacity(num_coding_shreds as usize),
+            data_shreds: vec![None; num_data_shreds as usize],
+            coding_shreds: vec![None; num_coding_shreds as usize],
+            data_count: 0,
+            coding_count: 0,
             recovered: false,
         }
     }
@@ -320,61 +326,65 @@ impl FecSet {
     /// from `data_shred_erasure_offset`; rejects shreds too short to contain it
     /// (zero-padding before that offset would corrupt RS recovery).
     pub fn add_data_shred(&mut self, position: u16, raw_shred: Bytes) {
-        if position < self.num_data_shreds && !self.data_shreds.contains_key(&position) {
-            let offset = self.data_shred_erasure_offset;
-            let shard_size = self.erasure_slice_size;
-            let end = offset + shard_size;
-
-            let erasure_shard = if raw_shred.len() >= end {
-                raw_shred.slice(offset..end)
-            } else if raw_shred.len() > offset {
-                // Partial data — pad to required shard size. Acceptable because
-                // data starts at the right offset (e.g., last shred in a set).
-                let mut padded = raw_shred.slice(offset..).to_vec();
-                padded.resize(shard_size, 0);
-                Bytes::from(padded)
-            } else {
-                trace!(
-                    "Data shred {} too short for erasure extraction: len={} offset={}",
-                    position,
-                    raw_shred.len(),
-                    offset
-                );
-                return;
-            };
-            self.data_shreds.insert(position, erasure_shard);
+        let idx = position as usize;
+        if idx >= self.data_shreds.len() || self.data_shreds[idx].is_some() {
+            return;
         }
+        let offset = self.data_shred_erasure_offset;
+        let shard_size = self.erasure_slice_size;
+        let end = offset + shard_size;
+
+        let erasure_shard = if raw_shred.len() >= end {
+            raw_shred.slice(offset..end)
+        } else if raw_shred.len() > offset {
+            // Partial data — pad to required shard size. Acceptable because
+            // data starts at the right offset (e.g., last shred in a set).
+            let mut padded = raw_shred.slice(offset..).to_vec();
+            padded.resize(shard_size, 0);
+            Bytes::from(padded)
+        } else {
+            trace!(
+                "Data shred {} too short for erasure extraction: len={} offset={}",
+                position,
+                raw_shred.len(),
+                offset
+            );
+            return;
+        };
+        self.data_shreds[idx] = Some(erasure_shard);
+        self.data_count += 1;
     }
 
     /// `info.payload` (after 89-byte coding header) is the erasure shard.
     pub fn add_coding_shred(&mut self, info: &CodingShredInfo) {
-        if info.position < self.num_coding_shreds
-            && !self.coding_shreds.contains_key(&info.position)
-        {
-            let shard_size = self.erasure_slice_size;
-            let erasure_shard = if info.payload.len() >= shard_size {
-                info.payload.slice(0..shard_size)
-            } else {
-                let mut padded = info.payload.to_vec();
-                padded.resize(shard_size, 0);
-                Bytes::from(padded)
-            };
-            self.coding_shreds.insert(info.position, erasure_shard);
+        let idx = info.position as usize;
+        if idx >= self.coding_shreds.len() || self.coding_shreds[idx].is_some() {
+            return;
         }
+        let shard_size = self.erasure_slice_size;
+        let erasure_shard = if info.payload.len() >= shard_size {
+            info.payload.slice(0..shard_size)
+        } else {
+            let mut padded = info.payload.to_vec();
+            padded.resize(shard_size, 0);
+            Bytes::from(padded)
+        };
+        self.coding_shreds[idx] = Some(erasure_shard);
+        self.coding_count += 1;
     }
 
     pub fn is_complete(&self) -> bool {
-        self.data_shreds.len() == self.num_data_shreds as usize
+        self.data_count == self.num_data_shreds
     }
 
     pub fn can_recover(&self) -> bool {
         !self.recovered
-            && self.data_shreds.len() + self.coding_shreds.len() >= self.num_data_shreds as usize
+            && (self.data_count + self.coding_count) as usize >= self.num_data_shreds as usize
     }
 
     #[allow(dead_code)]
     pub fn missing_data_count(&self) -> usize {
-        self.num_data_shreds as usize - self.data_shreds.len()
+        (self.num_data_shreds - self.data_count) as usize
     }
 
     /// Reuses an RS decoder from `rs_cache`. Returns recovered erasure shards
@@ -401,27 +411,29 @@ impl FecSet {
 
         let mut shards: Vec<Option<Vec<u8>>> = vec![None; total_shards];
 
-        for (&pos, erasure_shard) in &self.data_shreds {
-            if (pos as usize) < data_count {
+        for (pos, shard_opt) in self.data_shreds.iter().enumerate() {
+            if let Some(erasure_shard) = shard_opt {
                 let mut shard = erasure_shard.to_vec();
                 shard.resize(shard_size, 0);
-                shards[pos as usize] = Some(shard);
+                shards[pos] = Some(shard);
             }
         }
 
-        for (&pos, erasure_shard) in &self.coding_shreds {
-            let idx = data_count + pos as usize;
-            if idx < total_shards {
+        for (pos, shard_opt) in self.coding_shreds.iter().enumerate() {
+            if let Some(erasure_shard) = shard_opt {
                 let mut shard = erasure_shard.to_vec();
                 shard.resize(shard_size, 0);
-                shards[idx] = Some(shard);
+                shards[data_count + pos] = Some(shard);
             }
         }
 
         let rs = rs_cache.get_or_create(data_count, coding_count, metrics)?;
 
-        let missing_before: Vec<u16> = (0..self.num_data_shreds)
-            .filter(|&i| !self.data_shreds.contains_key(&i))
+        let missing_before: Vec<u16> = self
+            .data_shreds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.is_none().then_some(i as u16))
             .collect();
 
         match rs.reconstruct(&mut shards) {
@@ -440,7 +452,8 @@ impl FecSet {
                 for pos in missing_before {
                     if let Some(Some(shard)) = shards.get_mut(pos as usize).map(Option::take) {
                         let bytes = Bytes::from(shard);
-                        self.data_shreds.insert(pos, bytes.clone());
+                        self.data_shreds[pos as usize] = Some(bytes.clone());
+                        self.data_count += 1;
                         recovered.push((pos, bytes));
                     }
                 }
@@ -450,12 +463,7 @@ impl FecSet {
             Err(e) => {
                 debug!(
                     "FEC recovery failed for {:?}: {} (had {}/{} data, {}/{} coding)",
-                    self.id,
-                    e,
-                    self.data_shreds.len(),
-                    data_count,
-                    self.coding_shreds.len(),
-                    coding_count
+                    self.id, e, self.data_count, data_count, self.coding_count, coding_count
                 );
                 None
             }
@@ -469,8 +477,8 @@ impl FecSet {
         }
 
         let mut payloads = Vec::with_capacity(self.num_data_shreds as usize);
-        for i in 0..self.num_data_shreds {
-            payloads.push(self.data_shreds.get(&i)?.clone());
+        for slot in &self.data_shreds {
+            payloads.push(slot.as_ref()?.clone());
         }
         Some(payloads)
     }
@@ -615,17 +623,14 @@ mod tests {
         // Add data shreds 0, 1, 2 (missing 3)
         // Note: add_data_shred extracts the erasure shard from the input
         // For testing, we pass the shard directly since it's already the right size
-        for i in 0..3 {
-            // Simulate raw_shred that is at least SIZE_OF_ERASURE_ENCODED_SLICE
-            fec_set
-                .data_shreds
-                .insert(i, Bytes::from(shards[i as usize].clone()));
+        for (i, shard) in shards.iter().enumerate().take(3) {
+            fec_set.data_shreds[i] = Some(Bytes::from(shard.clone()));
+            fec_set.data_count += 1;
         }
 
         // Add coding shred 0 - directly insert the coding shard for testing
-        fec_set
-            .coding_shreds
-            .insert(0, Bytes::from(shards[4].clone()));
+        fec_set.coding_shreds[0] = Some(Bytes::from(shards[4].clone()));
+        fec_set.coding_count += 1;
 
         // Should be able to recover
         assert!(fec_set.can_recover());
