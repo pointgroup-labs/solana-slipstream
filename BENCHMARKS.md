@@ -20,7 +20,8 @@ The `bench/` crate exists so that `solana-ledger = "4.0"` (which gates its publi
 | `extract_slot/{legacy_shred, batch_packet}` | The O(1) slot extractor used by the parallel decoder to partition packets by slot. Touches one of two known offsets. |
 | `extract_slot_compare/{slipstream, solana_ledger}` | Head-to-head: slipstream's `extract_slot` vs `solana_ledger::shred::layout::get_slot` on the same synthesized shred. |
 | `extract_slot_real/{slipstream, solana_ledger}` | Same comparison on a batch of 100 real mainnet shreds (vendored from jito-labs/shredstream-proxy). Catches input-dependent variance. |
-| `parse_shred_real/{slipstream_process_packets, solana_ledger_new_from_serialized}` | Single-shred decode through both libraries. **Asymmetric** — slipstream's side does parse + FEC + dedup; solana-ledger's does parse only. |
+| `parse_header_real/{slipstream, solana_ledger}` | **Fair head-to-head**: both sides extract `slot + index + fec_set_index` from the shred header on the same 100 real shreds. Slipstream uses `parse_shred_header`; solana-ledger uses `Shred::new_from_serialized_shred` + lazy accessors. Apples to apples. |
+| `parse_shred_real/{slipstream_process_packets, solana_ledger_new_from_serialized}` | Single-shred call through both libraries. **Asymmetric** — slipstream's side runs the full pipeline (parse + FEC + dedup + slot bookkeeping); solana-ledger's side is a constructor only. Recorded as a floor, not a decode-speed comparison. Use `parse_header_real` for that. |
 | `batch_throughput_real/{slipstream_batch, solana_ledger_loop}` | Throughput across 100 real shreds in one call (slipstream's intended workload). Same asymmetry as `parse_shred_real`. |
 | `reject_garbage/1024_undersized`   | DoS-resistance proxy: how fast can the decoder reject 1024 malformed packets in a batch. Not real decoding throughput. |
 | `pcap_replay/process_packets`      | Optional. Reads a pcap, extracts UDP payloads (Ethernet / LINUX_SLL / LINUX_SLL2), and replays them through `ShredDecoder::process_packets` in 64-packet chunks. |
@@ -62,10 +63,12 @@ extract_slot_compare/slipstream          1.34 ns        (~749 Melem/s)
 extract_slot_compare/solana_ledger       726 ps         (~1.38 Gelem/s)
 extract_slot_real/slipstream            137.55 ns/100   (~1.38 ns/shred, ~727 Melem/s)
 extract_slot_real/solana_ledger          65.80 ns/100   (~0.66 ns/shred, ~1.52 Gelem/s)
-parse_shred_real/slipstream              833.70 µs/100  (~8.34 µs/shred, ~120 Kelem/s)
-parse_shred_real/solana_ledger             0.64 µs/100  (~6.39 ns/shred, ~156 Melem/s)
-batch_throughput_real/slipstream         678.13 µs/100  (~6.78 µs/shred, ~147 Kelem/s)
-batch_throughput_real/solana_ledger        0.65 µs/100  (~6.54 ns/shred, ~153 Melem/s)
+parse_header_real/slipstream            285.48 ns/100   (~2.85 ns/shred, ~350 Melem/s)
+parse_header_real/solana_ledger         524.54 ns/100   (~5.25 ns/shred, ~191 Melem/s)
+parse_shred_real/slipstream              958.82 µs/100  (~9.59 µs/shred, ~104 Kelem/s)
+parse_shred_real/solana_ledger             0.92 µs/100  (~9.24 ns/shred, ~108 Melem/s)
+batch_throughput_real/slipstream         689.60 µs/100  (~6.90 µs/shred, ~145 Kelem/s)
+batch_throughput_real/solana_ledger        0.65 µs/100  (~6.52 ns/shred, ~153 Melem/s)
 reject_garbage/1024_undersized           5.77 µs        (~177 Melem/s)
 ```
 
@@ -77,9 +80,22 @@ Read these as:
 
 ## Head-to-head vs solana-ledger
 
-`solana_ledger::shred::layout::get_slot` is what `jito-shredstream-proxy` calls to partition shreds by slot — the same role slipstream's `extract_slot` plays.
+### Header extraction (parse_header_real) — the honest decode comparison
 
-### extract_slot
+Both sides take the same 100 real shreds and extract `slot + index + fec_set_index` from each. Slipstream uses the public [`parse_shred_header`] function, which does one eager byte walk and returns a typed enum. solana-ledger uses `Shred::new_from_serialized_shred` followed by `.slot() / .index() / .fec_set_index()` accessors — the canonical way `jito-shredstream-proxy` reads header fields after construction.
+
+| | per shred | throughput | ratio |
+|---|---|---|---|
+| slipstream `parse_shred_header` | **2.85 ns** | ~350 Melem/s | **1.84× faster** |
+| solana-ledger ctor + 3 accessors | 5.25 ns | ~191 Melem/s | — |
+
+Slipstream wins because the parse is monomorphic over `&[u8]`, classifies + reads all five header fields in one branch-light pass, and never wraps the payload in an enum that downstream accessors then re-validate. solana-ledger's `Shred` enum carries `(Legacy | Merkle) × (Data | Code)` variants and most accessors re-dispatch on the variant tag.
+
+This is the answer to "is slipstream faster at decoding shreds." At the operation that maps to a fair definition of "decoding" — turning raw bytes into the header fields a downstream pipeline needs — slipstream is consistently faster.
+
+### extract_slot (slot-only fast path)
+
+`solana_ledger::shred::layout::get_slot` is what `jito-shredstream-proxy` calls to partition shreds by slot — the same role slipstream's `extract_slot` plays.
 
 Result: **solana-ledger is ~1.85–2.09× faster per call** (726 ps vs 1.34 ns on synth shred; 0.66 ns vs 1.38 ns on real shreds). The gap is real and reflects a design difference, not an implementation gap on slipstream's side:
 
@@ -90,30 +106,30 @@ That dispatch is mandatory for slipstream's source-agnostic design — without i
 
 If you have a homogeneous shred-only source and the dispatch cost matters for some reason, a `extract_slot_shred_only` variant that skips `batch::detect_batch` would land at ~726 ps too. That's a one-line optimization gated on use case — currently unjustified.
 
-### parse_shred and batch_throughput
+### parse_shred and batch_throughput — full pipeline floor (asymmetric)
 
-These two bench groups compare slipstream's `ShredDecoder::process_packets` against `solana_ledger::shred::Shred::new_from_serialized_shred`. On real mainnet shreds (vendored from jito-labs/shredstream-proxy, 100 mixed data + coding shreds):
+These two bench groups compare slipstream's `ShredDecoder::process_packets` against `solana_ledger::shred::Shred::new_from_serialized_shred`. They are deliberately retained as a floor, not as a decode-speed comparison. For that, use `parse_header_real` above.
 
 | | slipstream | solana-ledger | ratio |
 |---|---|---|---|
-| Per-shred single-call | 8.34 µs | 6.39 ns | ~1300× |
-| Batch of 100 | 6.78 µs/shred | 6.54 ns/shred | ~1000× |
+| Per-shred single-call | 9.59 µs | 9.24 ns | ~1040× |
+| Batch of 100 | 6.90 µs/shred | 6.52 ns/shred | ~1060× |
 
-**These ratios are not what they look like at first glance.** The two sides do drastically different amounts of work:
+The two sides do drastically different amounts of work:
 
-- `Shred::new_from_serialized_shred` is a *constructor*: it reads the variant byte, stores the payload, and returns a `Shred` wrapper. Full parse-and-validate (merkle proof check, signature lookup, payload section accessors) happens lazily on the consuming side. ~6 ns is what it costs to dispatch on one byte and move a refcounted buffer.
+- `Shred::new_from_serialized_shred` is a *constructor*: variant byte + payload move + return. ~6–9 ns is what it costs to dispatch on one byte and move a refcounted buffer.
 - `ShredDecoder::process_packets` parses, identifies the FEC set, enrolls the shred in the per-slot FEC state, deduplicates against previously seen shreds, tracks the slot's progress for fast-path emission, and primes the downstream transaction extractor.
 
-To get transactions out of a `Shred` — the thing slipstream actually delivers — `jito-shredstream-proxy` then runs `deshred.rs`, which does FEC reconstruction, slot assembly, and entry decoding on top. That code is microseconds per shred too. The ~1000× gap measured here is essentially "constructor only" vs "full pipeline," and a fair end-to-end comparison would need to time `jito-shredstream-proxy`'s `Packets → reconstructed-transactions` path against slipstream's `process_packets → DecodeResult` path.
+To get transactions out of a `Shred` — the thing slipstream actually delivers — `jito-shredstream-proxy` then runs `deshred.rs`, which does FEC reconstruction, slot assembly, and entry decoding on top. That code is microseconds per shred too. The ~1000× gap measured here is "constructor only" vs "full pipeline," and a fair end-to-end comparison would need to time `jito-shredstream-proxy`'s `Packets → reconstructed-transactions` path against slipstream's `process_packets → DecodeResult` path.
 
-That's Tier 2 work — it requires running both pipelines on the same input and comparing output. The current numbers are useful only as a floor (slipstream's per-shred cost is in the single-µs range; solana-ledger's bare constructor is single-digit ns).
+That's Tier 2 work — it requires running both pipelines on the same input and comparing output.
 
-A previous revision of these benches passed `s.to_vec()` into `new_from_serialized_shred`, which added a ~1 µs allocation per shred to the solana-ledger side and made the gap look smaller (~150–190×). That was an asymmetric measurement — slipstream's side moves `Bytes` by refcount — and has been corrected. Cloning a `Bytes` on both sides isolates parse cost from allocator cost.
+A previous revision of these benches passed `s.to_vec()` into `new_from_serialized_shred`, which added a ~1 µs allocation per shred to the solana-ledger side and made the gap look smaller (~150–190×). That was an asymmetric measurement — slipstream's side moves `Bytes` by refcount — and has been corrected.
 
 ### Run it
 
 ```bash
-cargo bench -p slipstream-bench -- --quick "(extract_slot_compare|extract_slot_real|parse_shred_real|batch_throughput_real)"
+cargo bench -p slipstream-bench -- --quick "(extract_slot_compare|extract_slot_real|parse_header_real|parse_shred_real|batch_throughput_real)"
 ```
 
 ## Interpreting the optional pcap bench

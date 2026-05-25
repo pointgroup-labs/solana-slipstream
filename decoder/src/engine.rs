@@ -554,14 +554,15 @@ impl ShredDecoder {
         self.updated_fec_sets.insert(fec_id);
 
         // Data shreds may have arrived before the coding shreds; backfill them now.
+        // Range-probe the contiguous fec_start..fec_end indices directly rather
+        // than iterating the whole slot — the slot can hold hundreds of shreds
+        // while a FEC set spans at most 64.
+        let fec_start = coding_info.fec_set_index;
+        let fec_end = fec_start + coding_info.num_data_shreds as u32;
         if let Some(slot_data) = self.slots.get(&coding_info.slot) {
-            let fec_start = coding_info.fec_set_index;
-            let fec_end = fec_start + coding_info.num_data_shreds as u32;
-
-            for (&shred_index, shred_info) in &slot_data.shreds {
-                if shred_index >= fec_start && shred_index < fec_end {
+            for shred_index in fec_start..fec_end {
+                if let Some(shred_info) = slot_data.shreds.get(&shred_index) {
                     let position = (shred_index - fec_start) as u16;
-                    // FEC operates on full shred data (header + payload).
                     fec_set.add_data_shred(position, shred_info.raw_data.clone());
                 }
             }
@@ -1709,6 +1710,129 @@ pub fn extract_slot(packet: &[u8]) -> Option<Slot> {
         .try_into()
         .ok()?;
     Some(u64::from_le_bytes(bytes))
+}
+
+/// Eagerly-parsed shred header, returned by [`parse_shred_header`]. The
+/// counterpart to `solana_ledger::shred::Shred::new_from_serialized_shred`
+/// followed by `.slot() / .index() / .fec_set_index()` accessors — same
+/// header fields, but extracted in one byte walk and without wrapping the
+/// payload in a `Shred` enum.
+#[derive(Debug, Clone)]
+pub enum ParsedShredHeader {
+    Data {
+        slot: Slot,
+        index: u32,
+        fec_set_index: u32,
+        is_data_complete: bool,
+        is_last_in_slot: bool,
+    },
+    Coding {
+        slot: Slot,
+        index: u32,
+        fec_set_index: u32,
+        num_data_shreds: u16,
+        num_coding_shreds: u16,
+        position: u16,
+    },
+}
+
+/// Allocation-free header parse and classification. Returns `None` for
+/// undersized packets, unknown variants, or sanity-check failures. Does no
+/// merkle/signature validation — that's part of the FEC recovery path.
+pub fn parse_shred_header(packet: &[u8]) -> Option<ParsedShredHeader> {
+    if packet.len() < SIZE_OF_DATA_SHRED_HEADERS {
+        return None;
+    }
+    let variant = packet[OFFSET_OF_SHRED_VARIANT];
+    let high_nibble = variant & 0xF0;
+
+    let is_coding = variant == VARIANT_LEGACY_CODE
+        || matches!(
+            high_nibble,
+            VARIANT_MERKLE_CODE_BASE
+                | VARIANT_MERKLE_CODE_CHAINED
+                | VARIANT_MERKLE_CODE_CHAINED_RESIGNED
+        );
+    let is_data = variant == VARIANT_LEGACY_DATA
+        || matches!(
+            high_nibble,
+            VARIANT_MERKLE_DATA_BASE
+                | VARIANT_MERKLE_DATA_CHAINED
+                | VARIANT_MERKLE_DATA_CHAINED_RESIGNED
+        );
+    if !is_coding && !is_data {
+        return None;
+    }
+
+    let slot = u64::from_le_bytes(
+        packet[OFFSET_OF_SHRED_SLOT..OFFSET_OF_SHRED_SLOT + 8]
+            .try_into()
+            .ok()?,
+    );
+    if slot > 10_000_000_000 {
+        return None;
+    }
+    let index = u32::from_le_bytes(
+        packet[OFFSET_OF_SHRED_INDEX..OFFSET_OF_SHRED_INDEX + 4]
+            .try_into()
+            .ok()?,
+    );
+    let fec_set_index = u32::from_le_bytes(
+        packet[OFFSET_OF_FEC_SET_INDEX..OFFSET_OF_FEC_SET_INDEX + 4]
+            .try_into()
+            .ok()?,
+    );
+
+    if is_data {
+        let flags = packet[OFFSET_OF_FLAGS];
+        return Some(ParsedShredHeader::Data {
+            slot,
+            index,
+            fec_set_index,
+            is_data_complete: (flags & DATA_COMPLETE_FLAG) != 0,
+            is_last_in_slot: (flags & LAST_IN_SLOT_FLAG) == LAST_IN_SLOT_FLAG,
+        });
+    }
+
+    // Coding-shred header is 89 bytes; data-shred header is 88. The earlier
+    // length check covered 88, so re-check for the extra byte.
+    if packet.len() < 89 {
+        return None;
+    }
+    const OFFSET_OF_NUM_DATA_SHREDS: usize = 83;
+    const OFFSET_OF_NUM_CODING_SHREDS: usize = 85;
+    const OFFSET_OF_CODING_POSITION: usize = 87;
+    let num_data_shreds = u16::from_le_bytes(
+        packet[OFFSET_OF_NUM_DATA_SHREDS..OFFSET_OF_NUM_DATA_SHREDS + 2]
+            .try_into()
+            .ok()?,
+    );
+    let num_coding_shreds = u16::from_le_bytes(
+        packet[OFFSET_OF_NUM_CODING_SHREDS..OFFSET_OF_NUM_CODING_SHREDS + 2]
+            .try_into()
+            .ok()?,
+    );
+    let position = u16::from_le_bytes(
+        packet[OFFSET_OF_CODING_POSITION..OFFSET_OF_CODING_POSITION + 2]
+            .try_into()
+            .ok()?,
+    );
+    if num_data_shreds == 0
+        || num_data_shreds > 64
+        || num_coding_shreds == 0
+        || num_coding_shreds > 64
+        || position >= num_coding_shreds
+    {
+        return None;
+    }
+    Some(ParsedShredHeader::Coding {
+        slot,
+        index,
+        fec_set_index,
+        num_data_shreds,
+        num_coding_shreds,
+        position,
+    })
 }
 
 #[cfg(test)]

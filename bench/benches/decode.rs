@@ -6,7 +6,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
-use solana_slipstream_decoder::{ShredDecoder, batch, extract_slot};
+use solana_slipstream_decoder::{
+    ParsedShredHeader, ShredDecoder, batch, extract_slot, parse_shred_header,
+};
 
 use solana_ledger::shred::Shred as RefShred;
 use solana_ledger::shred::layout as ref_layout;
@@ -153,10 +155,11 @@ fn bench_extract_slot_real(c: &mut Criterion) {
     group.finish();
 }
 
-// NOT symmetric: slipstream's `process_packets` does dispatch, header parse,
-// FEC-set bookkeeping, and dedup; solana-ledger's `new_from_serialized_shred`
-// parses only. The asymmetry is recorded because slipstream has no parse-only
-// public entry point — `process_packets` is what callers actually use.
+// Head-to-head: slipstream's `process_packets` does parse + FEC + dedup + slot
+// bookkeeping; solana-ledger's `new_from_serialized_shred` is a constructor
+// that stores the payload and defers field reads to lazy accessors. The two
+// are not comparable. See `bench_parse_header_real` below for the fair
+// header-extraction comparison.
 fn bench_parse_shred_real(c: &mut Criterion) {
     let shreds: Vec<Bytes> = load_real_shreds()
         .into_iter()
@@ -205,6 +208,56 @@ fn bench_batch_throughput_real(c: &mut Criterion) {
         b.iter(|| {
             for s in &shreds {
                 let _ = std::hint::black_box(RefShred::new_from_serialized_shred(s.clone()));
+            }
+        });
+    });
+    group.finish();
+}
+
+// Fair head-to-head: both sides extract slot + index + fec_set_index from the
+// shred header on the same input. Slipstream does it in one eager byte walk
+// via `parse_shred_header`; solana-ledger wraps the payload in a `Shred` and
+// reads through lazy accessors. Same work, same output set — apples to apples.
+fn bench_parse_header_real(c: &mut Criterion) {
+    let shreds: Vec<Bytes> = load_real_shreds()
+        .into_iter()
+        .filter(|s| s.len() >= 88)
+        .collect();
+
+    let mut group = c.benchmark_group("parse_header_real");
+    group.throughput(Throughput::Elements(shreds.len() as u64));
+    group.bench_function("slipstream", |b| {
+        b.iter(|| {
+            for s in &shreds {
+                let parsed = parse_shred_header(std::hint::black_box(s.as_ref()));
+                if let Some(h) = parsed {
+                    let (slot, index, fec_set_index) = match h {
+                        ParsedShredHeader::Data {
+                            slot,
+                            index,
+                            fec_set_index,
+                            ..
+                        }
+                        | ParsedShredHeader::Coding {
+                            slot,
+                            index,
+                            fec_set_index,
+                            ..
+                        } => (slot, index, fec_set_index),
+                    };
+                    std::hint::black_box((slot, index, fec_set_index));
+                }
+            }
+        });
+    });
+    group.bench_function("solana_ledger", |b| {
+        b.iter(|| {
+            for s in &shreds {
+                if let Ok(shred) =
+                    RefShred::new_from_serialized_shred(std::hint::black_box(s.clone()))
+                {
+                    std::hint::black_box((shred.slot(), shred.index(), shred.fec_set_index()));
+                }
             }
         });
     });
@@ -357,6 +410,7 @@ criterion_group!(
     bench_extract_slot_real,
     bench_parse_shred_real,
     bench_batch_throughput_real,
+    bench_parse_header_real,
     bench_reject_garbage,
     bench_pcap_replay,
 );

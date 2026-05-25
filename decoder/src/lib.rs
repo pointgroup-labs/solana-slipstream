@@ -13,7 +13,7 @@ pub mod metrics;
 pub mod parallel;
 mod types;
 
-pub use engine::{ShredDecoder, extract_slot};
+pub use engine::{ParsedShredHeader, ShredDecoder, extract_slot, parse_shred_header};
 pub use types::{DecodeResult, DecodedTransaction, RawDecodeResult};
 
 /// `Bytes` so downstream slicing stays zero-copy.
