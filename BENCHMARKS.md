@@ -66,10 +66,10 @@ extract_slot_real/slipstream_shred_only  66.89 ns/100   (~0.67 ns/shred, ~1.49 G
 extract_slot_real/solana_ledger          66.75 ns/100   (~0.67 ns/shred, ~1.50 Gelem/s)
 parse_header_real/slipstream            283.02 ns/100   (~2.83 ns/shred, ~353 Melem/s)
 parse_header_real/solana_ledger         514.39 ns/100   (~5.14 ns/shred, ~194 Melem/s)
-parse_shred_real/slipstream              809.89 µs/100  (~8.10 µs/shred, ~123 Kelem/s)
-parse_shred_real/solana_ledger             0.64 µs/100  (~6.44 ns/shred, ~155 Melem/s)
-batch_throughput_real/slipstream         672.04 µs/100  (~6.72 µs/shred, ~149 Kelem/s)
-batch_throughput_real/solana_ledger        0.65 µs/100  (~6.46 ns/shred, ~155 Melem/s)
+parse_shred_real/slipstream              805.15 µs/100  (~8.05 µs/shred, ~124 Kelem/s)
+parse_shred_real/solana_ledger             0.63 µs/100  (~6.33 ns/shred, ~158 Melem/s)
+batch_throughput_real/slipstream         660.58 µs/100  (~6.61 µs/shred, ~151 Kelem/s)
+batch_throughput_real/solana_ledger        0.64 µs/100  (~6.36 ns/shred, ~157 Melem/s)
 reject_garbage/1024_undersized           5.77 µs        (~177 Melem/s)
 ```
 
@@ -113,8 +113,8 @@ These two bench groups compare slipstream's `ShredDecoder::process_packets` agai
 
 | | slipstream | solana-ledger | ratio |
 |---|---|---|---|
-| Per-shred single-call | 8.10 µs | 6.44 ns | ~1260× |
-| Batch of 100 | 6.72 µs/shred | 6.46 ns/shred | ~1040× |
+| Per-shred single-call | 8.05 µs | 6.33 ns | ~1270× |
+| Batch of 100 | 6.61 µs/shred | 6.36 ns/shred | ~1040× |
 
 The two sides do drastically different amounts of work:
 
