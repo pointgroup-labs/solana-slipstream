@@ -1,0 +1,14 @@
+# Fixture provenance
+
+`shreds_100.bin` and `shreds_data_complete_100.bin` are the first 100 packets extracted from `bins/serialized_shreds.bin` and `bins/serialized_shreds_data_complete_test.bin` in [`jito-labs/shredstream-proxy`](https://github.com/jito-labs/shredstream-proxy/tree/master/bins) (git-lfs blobs, ~58 MB and ~175 MB respectively, captured mainnet shreds).
+
+Format: borsh-serialized `Vec<Vec<u8>>` — a `u32` count, then `(u32 len, bytes)` per packet.
+
+Size distribution in the source files:
+- 1228 bytes — coding shreds
+- 1203 bytes — data shreds
+- 23 bytes — heartbeat/sentinel packets
+
+`shreds_100.bin` contains a mix of all three. The first ~50 packets are data shreds; coding shreds appear toward the end.
+
+License: jito-labs/shredstream-proxy is Apache-2.0. These fixtures are captured wire bytes, not original work — re-distribution under the same license is preserved by attribution here.

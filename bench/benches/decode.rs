@@ -17,6 +17,7 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
 use solana_slipstream_decoder::{ShredDecoder, batch, extract_slot};
 
+use solana_ledger::shred::Shred as RefShred;
 use solana_ledger::shred::layout as ref_layout;
 
 const SYNTH_SLOT: u64 = 412_000_000;
@@ -110,6 +111,114 @@ fn bench_extract_slot_compare(c: &mut Criterion) {
     });
     group.bench_function("solana_ledger", |b| {
         b.iter(|| std::hint::black_box(ref_layout::get_slot(std::hint::black_box(&shred))));
+    });
+    group.finish();
+}
+
+// Real mainnet shreds vendored from jito-labs/shredstream-proxy (Apache-2.0).
+// Format: borsh-serialized `Vec<Vec<u8>>` — u32 LE count, then (u32 LE len,
+// bytes) per shred. See bench/fixtures/README.md for provenance.
+const REAL_SHREDS_BIN: &[u8] = include_bytes!("../fixtures/shreds_100.bin");
+
+fn load_real_shreds() -> Vec<Bytes> {
+    let mut out = Vec::with_capacity(100);
+    let mut pos = 0;
+    let count = u32::from_le_bytes(REAL_SHREDS_BIN[0..4].try_into().unwrap()) as usize;
+    pos += 4;
+    for _ in 0..count {
+        let len = u32::from_le_bytes(REAL_SHREDS_BIN[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        out.push(Bytes::copy_from_slice(&REAL_SHREDS_BIN[pos..pos + len]));
+        pos += len;
+    }
+    out
+}
+
+// `extract_slot` on real captured shreds rather than the synth header. Only
+// shred-sized packets (>= 88 bytes) are kept; 23-byte sentinels in the fixture
+// would all return None and skew the comparison.
+fn bench_extract_slot_real(c: &mut Criterion) {
+    let shreds: Vec<Bytes> = load_real_shreds()
+        .into_iter()
+        .filter(|s| s.len() >= 88)
+        .collect();
+    assert!(!shreds.is_empty(), "fixture had no shred-sized packets");
+
+    let mut group = c.benchmark_group("extract_slot_real");
+    group.throughput(Throughput::Elements(shreds.len() as u64));
+    group.bench_function("slipstream", |b| {
+        b.iter(|| {
+            for s in &shreds {
+                std::hint::black_box(extract_slot(std::hint::black_box(s)));
+            }
+        });
+    });
+    group.bench_function("solana_ledger", |b| {
+        b.iter(|| {
+            for s in &shreds {
+                std::hint::black_box(ref_layout::get_slot(std::hint::black_box(s)));
+            }
+        });
+    });
+    group.finish();
+}
+
+// NOT symmetric: slipstream's `process_packets` does dispatch, header parse,
+// FEC-set bookkeeping, and dedup; solana-ledger's `new_from_serialized_shred`
+// parses only. The asymmetry is recorded because slipstream has no parse-only
+// public entry point — `process_packets` is what callers actually use.
+fn bench_parse_shred_real(c: &mut Criterion) {
+    let shreds: Vec<Bytes> = load_real_shreds()
+        .into_iter()
+        .filter(|s| s.len() >= 88)
+        .collect();
+
+    let mut group = c.benchmark_group("parse_shred_real");
+    group.throughput(Throughput::Elements(shreds.len() as u64));
+    group.bench_function("slipstream_process_packets", |b| {
+        b.iter(|| {
+            let mut decoder = ShredDecoder::new();
+            for s in &shreds {
+                let one = [s.clone()];
+                std::hint::black_box(decoder.process_packets(std::hint::black_box(&one)));
+            }
+        });
+    });
+    group.bench_function("solana_ledger_new_from_serialized", |b| {
+        b.iter(|| {
+            for s in &shreds {
+                let payload = s.to_vec();
+                let _ = std::hint::black_box(RefShred::new_from_serialized_shred(payload));
+            }
+        });
+    });
+    group.finish();
+}
+
+// Batch throughput: process all shreds in one slipstream call vs solana-ledger's
+// per-shred parse loop. Closer to slipstream's actual workload — `process_packets`
+// is designed to amortize FEC bookkeeping across a batch.
+fn bench_batch_throughput_real(c: &mut Criterion) {
+    let shreds: Vec<Bytes> = load_real_shreds()
+        .into_iter()
+        .filter(|s| s.len() >= 88)
+        .collect();
+
+    let mut group = c.benchmark_group("batch_throughput_real");
+    group.throughput(Throughput::Elements(shreds.len() as u64));
+    group.bench_function("slipstream_batch", |b| {
+        b.iter(|| {
+            let mut decoder = ShredDecoder::new();
+            std::hint::black_box(decoder.process_packets(std::hint::black_box(&shreds)));
+        });
+    });
+    group.bench_function("solana_ledger_loop", |b| {
+        b.iter(|| {
+            for s in &shreds {
+                let payload = s.to_vec();
+                let _ = std::hint::black_box(RefShred::new_from_serialized_shred(payload));
+            }
+        });
     });
     group.finish();
 }
@@ -257,6 +366,9 @@ criterion_group!(
     bench_batch_parse,
     bench_extract_slot,
     bench_extract_slot_compare,
+    bench_extract_slot_real,
+    bench_parse_shred_real,
+    bench_batch_throughput_real,
     bench_reject_garbage,
     bench_pcap_replay,
 );
