@@ -179,7 +179,7 @@ Replay prints a slot-by-slot transaction count, FEC-set census, and the full met
 
 ## Benchmarks
 
-Microbenchmarks for the decoder hot paths live under `decoder/benches/decode.rs`. Run with `cargo bench -p solana-slipstream-decoder`. See [`BENCHMARKS.md`](BENCHMARKS.md) for what's measured, what isn't, and reference numbers.
+Microbenchmarks for the decoder hot paths live under `bench/benches/decode.rs` (workspace member `slipstream-bench`). Run with `cargo bench -p slipstream-bench`. Includes a head-to-head against `solana_ledger::shred::layout::get_slot`. See [`BENCHMARKS.md`](BENCHMARKS.md) for what's measured, what isn't, and reference numbers.
 
 ## Layout
 

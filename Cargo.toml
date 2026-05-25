@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["proto", "decoder", "server"]
-exclude = ["bench-ext"]
+members = ["proto", "decoder", "server", "bench"]
 
 [workspace.dependencies]
 ahash = "0.8"
@@ -52,3 +51,14 @@ debug = true
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Bench inherits release by default — release uses lto = "fat", which fails
+# to link on macOS when deps (notably spl-token confidential-transfer) emit
+# bitcode from a newer LLVM than Apple's system ld can read. Disable LTO for
+# bench; codegen-units > 1 keeps compile fast without losing meaningful perf
+# at the microbench scale.
+[profile.bench]
+opt-level = 3
+lto = "off"
+codegen-units = 16
+debug = false

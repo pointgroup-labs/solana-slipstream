@@ -7,8 +7,8 @@
 //! SLIPSTREAM_BENCH_PCAP to a captured file. See BENCHMARKS.md for context.
 //!
 //! Run:
-//!   cargo bench -p solana-slipstream-decoder
-//!   SLIPSTREAM_BENCH_PCAP=tmp/shreds.pcap cargo bench -p solana-slipstream-decoder
+//!   cargo bench -p slipstream-bench
+//!   SLIPSTREAM_BENCH_PCAP=tmp/shreds.pcap cargo bench -p slipstream-bench
 
 use std::time::Duration;
 
@@ -16,6 +16,8 @@ use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
 use solana_slipstream_decoder::{ShredDecoder, batch, extract_slot};
+
+use solana_ledger::shred::layout as ref_layout;
 
 const SYNTH_SLOT: u64 = 412_000_000;
 
@@ -89,6 +91,25 @@ fn bench_extract_slot(c: &mut Criterion) {
     });
     group.bench_function("batch_packet", |b| {
         b.iter(|| std::hint::black_box(extract_slot(std::hint::black_box(&batch_pkt))));
+    });
+    group.finish();
+}
+
+// Head-to-head: slipstream's extract_slot vs solana_ledger::shred::layout::get_slot.
+// Both read 8 bytes at offset 65; slipstream additionally handles the batch
+// packet format. On a plain-shred input this isolates per-packet routing cost.
+// solana-ledger 4.0 gates its public surface behind the `agave-unstable-api`
+// feature — enabled in this crate's Cargo.toml.
+fn bench_extract_slot_compare(c: &mut Criterion) {
+    let shred = synth_shred_header(SYNTH_SLOT);
+
+    let mut group = c.benchmark_group("extract_slot_compare");
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("slipstream", |b| {
+        b.iter(|| std::hint::black_box(extract_slot(std::hint::black_box(&shred))));
+    });
+    group.bench_function("solana_ledger", |b| {
+        b.iter(|| std::hint::black_box(ref_layout::get_slot(std::hint::black_box(&shred))));
     });
     group.finish();
 }
@@ -235,6 +256,7 @@ criterion_group!(
     bench_batch_detect,
     bench_batch_parse,
     bench_extract_slot,
+    bench_extract_slot_compare,
     bench_reject_garbage,
     bench_pcap_replay,
 );
