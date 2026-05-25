@@ -1,0 +1,16 @@
+[package]
+name = "slipstream-bench-ext"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Workspace-excluded head-to-head bench: slipstream::extract_slot vs solana_ledger::shred::layout::get_slot. Isolated to dodge the cargo feature-resolver panic that fires when solana-ledger 4.0 is activated alongside the main workspace's solana-sdk pin."
+
+[dependencies]
+
+[dev-dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+solana-ledger = { version = "4.0", features = ["agave-unstable-api"] }
+
+[[bench]]
+name = "compare"
+harness = false

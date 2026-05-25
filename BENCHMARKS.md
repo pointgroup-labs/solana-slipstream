@@ -25,7 +25,6 @@ SLIPSTREAM_BENCH_PCAP=path/to/shreds.pcap cargo bench -p solana-slipstream-decod
 - **FEC recovery throughput.** The recovery path is exercised by the optional pcap bench, but not as an isolated microbench — synthesizing a valid coding shred wire format from outside the crate would require duplicating the validator's emit code.
 - **Full transaction extraction.** The batch microbenches use `entry_type=0` (hash-only) so no transaction body is parsed. Synthesizing valid bincode-encoded transactions in v0/legacy form is the same wall as above.
 - **Multi-core scaling.** All benches are single-threaded. The `parallel::ParallelDecoder` worker pool sits above `ShredDecoder` and is measured separately by the binary's `METRICS` log.
-- **Head-to-head vs `solana-ledger`.** Attempted by adding `solana-ledger = "4.0"` as a dev-dep to call `solana_ledger::shred::layout::get_slot` from inside the criterion harness. Cargo's feature resolver panics on the agave feature graph when activated alongside the workspace's pinned `solana-sdk` — a known limitation, not a slipstream bug. A fair comparison requires a separate binary that links solana-ledger independently and replays the same pcap; that's Tier 2 work.
 
 ## Reference numbers
 
@@ -46,6 +45,37 @@ Read these as:
 - `extract_slot` and `batch_detect` are sub-nanosecond. Per-packet routing in the parallel decoder is essentially free relative to the cost of recv()ing a UDP packet.
 - `batch_parse` scales sub-linearly with entry count (per-entry cost drops from 1.9 to 1.4 ns as N grows). The fixed-cost header parse amortizes.
 - The rejection-path microbench (`reject_garbage`) gives a worst-case ceiling under packet-flood: ~186M garbage packets/sec rejected on this machine. Headroom is large.
+
+## Head-to-head vs solana-ledger
+
+`solana_ledger::shred::layout::get_slot` is the same read slipstream performs — 8 bytes at offset 65 of a shred. The comparison answers the only honest question a microbench can: is slipstream's hot path competitive with the reference implementation that `jito-shredstream-proxy` uses?
+
+The bench lives in `bench-ext/`, a workspace-*excluded* crate. Two reasons it's separate:
+
+1. `solana-ledger = "4.0"` gates its entire public surface behind `#![cfg(feature = "agave-unstable-api")]` (line 1 of its `lib.rs`). It's an internal agave crate that requires explicit opt-in.
+2. Cargo's feature resolver panics when activating `solana-ledger`'s deep feature graph alongside the main workspace's pinned `solana-sdk`. Isolating the comparison into its own crate (own `Cargo.lock`, own resolver invocation) sidesteps that.
+
+Run it:
+
+```bash
+cd bench-ext && cargo bench --bench compare -- --quick
+```
+
+Measured on the same Apple M-series laptop, criterion 0.8.2, `--quick`, on a synthesized 1228-byte shred with the slot field at offset 65:
+
+```
+extract_slot/slipstream      651.73 ps    [645.00 ps  653.41 ps]   ~1.53 Gelem/s
+extract_slot/solana_ledger   656.91 ps    [650.88 ps  681.04 ps]   ~1.52 Gelem/s
+```
+
+**Reading:** the two implementations are within ~1% on the median and their confidence intervals overlap. That's the expected result — both functions do the same 8-byte read at the same offset — and now it's measured rather than asserted. Per-packet slot routing in the parallel decoder is not where slipstream wins or loses against the reference.
+
+What this comparison does *not* cover:
+
+- **FEC recovery.** solana-ledger's recovery API (`shred::merkle::recover`) is a free function over pre-parsed shreds; slipstream's `FecSet::try_recover_with_cache` owns the cache and the parse. They're not interface-compatible — a fair comparison requires synthesizing a valid coding shred, which means duplicating validator emit code.
+- **Single-shred parse.** slipstream has no public single-shred parse entry point that maps to `Shred::new_from_serialized_shred`; its closest equivalent (`ShredDecoder::process_packets`) does dispatch + FEC + dedup, not raw parse.
+
+Both belong in a future Tier 2 comparison harness that replays the same pcap through both decoders out-of-process.
 
 ## Interpreting the optional pcap bench
 

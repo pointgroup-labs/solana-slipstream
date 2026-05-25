@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["proto", "decoder", "server"]
+exclude = ["bench-ext"]
 
 [workspace.dependencies]
 ahash = "0.8"
