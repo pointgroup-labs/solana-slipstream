@@ -47,7 +47,7 @@ Numbers below were captured on:
 - **Toolchain:** `rustc 1.95.0 (59807616e 2026-04-14)`, criterion 0.8.2
 - **Profile:** workspace `[profile.bench]` (`lto = "off"`, `codegen-units = 16`)
 - **Mode:** `cargo bench -p slipstream-bench -- --quick` (criterion's fast-iteration mode, fewer samples than the default 100)
-- **Commit:** `030c7f1`
+- **Commit:** `d785d35`
 
 Read them as orders of magnitude on a laptop, not as production-hardware claims. The `--quick` flag trades sample count for wall time; numbers move by 1–3% between runs, occasionally more under thermal pressure.
 
