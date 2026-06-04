@@ -30,7 +30,7 @@ The `bench/` crate exists so that `solana-ledger = "4.0"` (which gates its publi
 ## What's *not* measured
 
 - **End-to-end UDP → gRPC latency.** Requires live infrastructure; see "Tier 2" below.
-- **FEC recovery throughput.** The recovery path is exercised by the optional pcap bench, but not as an isolated microbench — synthesizing a valid coding shred wire format from outside the crate would require duplicating the validator's emit code. solana-ledger's `shred::merkle::recover` is also not directly comparable: it's a free function over pre-parsed shreds, while slipstream's `FecSet::try_recover_with_cache` owns the cache and the parse. `reed-solomon-erasure` is built with the `simd-accel` feature, so x86_64 production builds use AVX-accelerated GF(2^8); aarch64 falls back to the scalar implementation.
+- **FEC recovery throughput.** The recovery path is exercised by the optional pcap bench, but not as an isolated microbench — synthesizing a valid coding shred wire format from outside the crate would require duplicating the validator's emit code. solana-ledger's `shred::merkle::recover` is also not directly comparable: it's a free function over pre-parsed shreds, while slipstream's `FecSet::try_recover_with_cache` owns the cache and the parse. The underlying Reed-Solomon backend is `sia_reed_solomon`, which selects SIMD at runtime via CPUID / HWCAP — AVX2 + GFNI on x86_64 server CPUs, NEON on aarch64 (Apple Silicon, Graviton). No build features required.
 - **Single-shred parse.** Slipstream has no public single-shred parse entry point that maps to `Shred::new_from_serialized_shred`; its closest equivalent (`ShredDecoder::process_packets`) does dispatch + FEC + dedup, not raw parse.
 - **Full transaction extraction.** The batch microbenches use `entry_type=0` (hash-only) so no transaction body is parsed. Synthesizing valid bincode-encoded transactions in v0/legacy form is the same wall as the coding-shred one.
 - **Multi-core scaling.** All benches are single-threaded. The `parallel::ParallelDecoder` worker pool sits above `ShredDecoder` and is measured separately by the binary's `METRICS` log.
@@ -41,14 +41,15 @@ The workspace's release profile uses `lto = "fat"`, which on macOS fails to link
 
 ## Production build
 
-Two operator-facing knobs are not the default and are worth flipping when you build for deployment:
+The committed `.cargo/config.toml` already pins `x86_64-unknown-linux-gnu` builds to `target-cpu=x86-64-v3` (Haswell-2013 baseline: AVX2 + BMI2 + FMA). This unlocks vectorization in non-Reed-Solomon hot paths (bincode walk, ahash dedup, batch iteration) without sacrificing portability — any cloud or bare-metal Intel/AMD CPU from the last decade runs the resulting binary. macOS aarch64 dev builds are intentionally left at default tuning.
 
-```bash
-RUSTFLAGS="-C target-cpu=native" cargo build --release --locked
-```
+`sia_reed_solomon` (the RS backend) does its own runtime CPUID/HWCAP dispatch into AVX2/GFNI/NEON, so the RS hot path is already at SIMD ceiling regardless of `target-cpu`. The cargo-config flag only matters for the *rest* of the binary.
 
-- **`-C target-cpu=native`** lets `reed-solomon-erasure`'s `simd-accel` path codegen against the host's actual ISA (AVX2 / AVX-512 on x86_64, NEON on aarch64) instead of the base x86_64-v1 baseline. Recovery throughput moves measurably on capture-heavy workloads. Skip this only if the build artifact must run on older silicon than the build host.
+The one operator-facing knob remaining:
+
 - **jemalloc** is the default allocator for the binary (`server` crate, feature `jemalloc`, on by default). The system allocator fragments badly under the `Arc<Transaction>` + `Bytes` fanout pattern. Opt out with `--no-default-features` if you have an external allocator policy.
+
+`RUSTFLAGS="-C target-cpu=native"` is **not** recommended: it makes binaries non-portable across deploy targets and only adds marginal codegen on top of the v3 baseline.
 
 ## Allocator A/B
 
@@ -78,7 +79,7 @@ Numbers below were captured on:
 - **Toolchain:** `rustc 1.95.0 (59807616e 2026-04-14)`, criterion 0.8.2
 - **Profile:** workspace `[profile.bench]` (`lto = "off"`, `codegen-units = 16`)
 - **Mode:** `cargo bench -p slipstream-bench -- --quick` (criterion's fast-iteration mode, fewer samples than the default 100)
-- **Commit:** `3b3a9a6`
+- **Commit:** `1908757`
 
 Read them as orders of magnitude on a laptop, not as production-hardware claims. The `--quick` flag trades sample count for wall time; numbers move by 1–3% between runs, occasionally more under thermal pressure.
 
@@ -101,9 +102,9 @@ parse_header_real/solana_ledger         514.39 ns/100   (~5.14 ns/shred, ~194 Me
 parse_tx_real/legacy_3_keys              36.60 ns       (~27.3 Melem/s)
 parse_tx_real/legacy_32_keys            198.92 ns       (~5.03 Melem/s, ~5.6 ns/key)
 parse_tx_real/v0_32_keys_4_lookups      206.48 ns       (~4.84 Melem/s)
-parse_shred_real/slipstream              805.15 µs/100  (~8.05 µs/shred, ~124 Kelem/s)
+parse_shred_real/slipstream              414.37 µs/100  (~4.14 µs/shred, ~241 Kelem/s)
 parse_shred_real/solana_ledger             0.63 µs/100  (~6.33 ns/shred, ~158 Melem/s)
-batch_throughput_real/slipstream         660.58 µs/100  (~6.61 µs/shred, ~151 Kelem/s)
+batch_throughput_real/slipstream         345.48 µs/100  (~3.45 µs/shred, ~289 Kelem/s)
 batch_throughput_real/solana_ledger        0.64 µs/100  (~6.36 ns/shred, ~157 Melem/s)
 reject_garbage/1024_undersized           5.77 µs        (~177 Melem/s)
 ```
@@ -180,15 +181,15 @@ These two bench groups compare slipstream's `ShredDecoder::process_packets` agai
 
 | | slipstream | solana-ledger | ratio |
 |---|---|---|---|
-| Per-shred single-call | 8.05 µs | 6.33 ns | ~1270× |
-| Batch of 100 | 6.61 µs/shred | 6.36 ns/shred | ~1040× |
+| Per-shred single-call | 4.14 µs | 6.33 ns | ~654× |
+| Batch of 100 | 3.45 µs/shred | 6.36 ns/shred | ~543× |
 
 The two sides do drastically different amounts of work:
 
 - `Shred::new_from_serialized_shred` is a *constructor*: variant byte + payload move + return. ~6–9 ns is what it costs to dispatch on one byte and move a refcounted buffer.
 - `ShredDecoder::process_packets` parses, identifies the FEC set, enrolls the shred in the per-slot FEC state, deduplicates against previously seen shreds, tracks the slot's progress for fast-path emission, and primes the downstream transaction extractor.
 
-To get transactions out of a `Shred` — the thing slipstream actually delivers — `jito-shredstream-proxy` then runs `deshred.rs`, which does FEC reconstruction, slot assembly, and entry decoding on top. That code is microseconds per shred too. The ~1000× gap measured here is "constructor only" vs "full pipeline," and a fair end-to-end comparison would need to time `jito-shredstream-proxy`'s `Packets → reconstructed-transactions` path against slipstream's `process_packets → DecodeResult` path.
+To get transactions out of a `Shred` — the thing slipstream actually delivers — `jito-shredstream-proxy` then runs `deshred.rs`, which does FEC reconstruction, slot assembly, and entry decoding on top. That code is microseconds per shred too. The several-hundred-fold gap measured here is "constructor only" vs "full pipeline," and a fair end-to-end comparison would need to time `jito-shredstream-proxy`'s `Packets → reconstructed-transactions` path against slipstream's `process_packets → DecodeResult` path.
 
 That's Tier 2 work — it requires running both pipelines on the same input and comparing output.
 
