@@ -179,10 +179,10 @@ narrow-filter workloads, 0% when any subscriber requests "all".
 
 These two bench groups compare slipstream's `ShredDecoder::process_packets` against `solana_ledger::shred::Shred::new_from_serialized_shred`. They are deliberately retained as a floor, not as a decode-speed comparison. For that, use `parse_header_real` above.
 
-| | slipstream | solana-ledger | ratio |
+| | slipstream (full pipeline) | solana-ledger (constructor only) | gap |
 |---|---|---|---|
-| Per-shred single-call | 4.14 µs | 6.33 ns | ~654× |
-| Batch of 100 | 3.45 µs/shred | 6.36 ns/shred | ~543× |
+| Per-shred single-call | 4.14 µs | 6.33 ns | slipstream does ~654× more work |
+| Batch of 100 | 3.45 µs/shred | 6.36 ns/shred | slipstream does ~543× more work |
 
 The two sides do drastically different amounts of work:
 
