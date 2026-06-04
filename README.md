@@ -54,11 +54,7 @@ $EDITOR config.toml
 ./target/release/solana_slipstream -c config.toml
 ```
 
-For deployment builds, set `target-cpu=native` so `reed-solomon-erasure`'s SIMD path codegens against the host ISA rather than the x86_64-v1 baseline. The binary already defaults to jemalloc — see [`BENCHMARKS.md`](BENCHMARKS.md#production-build) for the full reasoning and opt-out flag.
-
-```bash
-RUSTFLAGS="-C target-cpu=native" cargo build --release --locked
-```
+The committed `.cargo/config.toml` pins `x86-64-v3` (Haswell-2013 baseline: AVX2 + BMI2 + FMA) for Linux release builds — no extra flags required, and the resulting binary still runs on any modern server CPU. The Reed-Solomon backend (`sia_reed_solomon`) does its own runtime CPUID/HWCAP dispatch into AVX2/GFNI/NEON, so the RS hot path is at SIMD ceiling regardless. The binary defaults to jemalloc — see [`BENCHMARKS.md`](BENCHMARKS.md#production-build) for the full reasoning and opt-out flag.
 
 You'll know it's alive when log lines like this start scrolling:
 
