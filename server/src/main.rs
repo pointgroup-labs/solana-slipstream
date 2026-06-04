@@ -19,6 +19,15 @@
 //! slipstream --replay shreds.pcap
 //! ```
 
+// System allocator fragments badly under the Arc<Transaction> + Bytes
+// fanout workload (many small short-lived allocations per shred, broadcast
+// to K subscribers). jemalloc is binary-only — the lib never installs a
+// global allocator. MSVC has no jemalloc port; the cfg-gate falls back
+// to the platform allocator there.
+#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 mod config;
 mod filter_registry;
 mod jito_heartbeat;
