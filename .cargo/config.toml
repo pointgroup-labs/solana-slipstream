@@ -1,0 +1,9 @@
+# Production Linux x86_64 builds target Haswell-or-newer (x86-64-v3): AVX2 +
+# BMI2 + FMA + LZCNT + MOVBE. Covers every server CPU shipped since 2013 and
+# every current cloud instance type, so the resulting binary still runs on any
+# realistic deployment target. Avoiding `target-cpu=native` keeps CI artifacts
+# bit-identical across build hosts and prevents SIGILL on older deploy targets.
+# macOS aarch64 dev builds are intentionally untouched — Apple Silicon's
+# default tuning already emits NEON, which is what Sia's RS path uses.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
