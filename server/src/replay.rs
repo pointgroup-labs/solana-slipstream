@@ -7,7 +7,7 @@ use std::path::Path;
 
 use ahash::AHashMap;
 use anyhow::{Context, Result};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use log::{debug, info, warn};
 
 const SLL2_HEADER_SIZE: usize = 20;
@@ -32,7 +32,7 @@ struct FragKey {
 
 struct IpFragment {
     offset: usize, // byte offset of this fragment's payload within the original datagram
-    payload: Vec<u8>,
+    payload: Bytes,
     more_fragments: bool,
 }
 
@@ -59,7 +59,7 @@ fn parse_ip_packet(data: &[u8]) -> Option<ParsedIp> {
         return None;
     }
 
-    let (ip_start, _link_type) = detect_link_layer(data)?;
+    let ip_start = detect_link_layer(data)?;
 
     if data.len() < ip_start + IP_HEADER_MIN_SIZE {
         return None;
@@ -97,7 +97,11 @@ fn parse_ip_packet(data: &[u8]) -> Option<ParsedIp> {
     if payload_end <= ip_header_len {
         return None;
     }
-    let payload = ip_data[ip_header_len..payload_end].to_vec();
+    // pcap's `packet.data` is borrowed from an internal buffer reused
+    // on the next iteration — we must own this slice. One Bytes alloc
+    // here lets the unfragmented path return a zero-copy sub-slice
+    // for the UDP payload.
+    let payload = Bytes::copy_from_slice(&ip_data[ip_header_len..payload_end]);
 
     Some(ParsedIp {
         key: FragKey {
@@ -115,7 +119,7 @@ fn parse_ip_packet(data: &[u8]) -> Option<ParsedIp> {
 struct ParsedIp {
     key: FragKey,
     offset: usize,
-    payload: Vec<u8>,
+    payload: Bytes,
     more_fragments: bool,
 }
 
@@ -124,8 +128,8 @@ struct ParsedIp {
 /// captured payload is shorter than `udp_len` — a live UDP socket only
 /// delivers complete datagrams, and emitting a clipped payload here
 /// would reintroduce the truncated-tx errors this module exists to
-/// avoid.
-fn extract_udp_payload(ip_payload: &[u8]) -> Option<Bytes> {
+/// avoid. Returns a zero-copy slice of the caller's `Bytes`.
+fn extract_udp_payload(ip_payload: &Bytes) -> Option<Bytes> {
     if ip_payload.len() < UDP_HEADER_SIZE {
         return None;
     }
@@ -136,54 +140,38 @@ fn extract_udp_payload(ip_payload: &[u8]) -> Option<Bytes> {
     if udp_len == UDP_HEADER_SIZE {
         return None;
     }
-    Some(Bytes::copy_from_slice(
-        &ip_payload[UDP_HEADER_SIZE..udp_len],
-    ))
+    Some(ip_payload.slice(UDP_HEADER_SIZE..udp_len))
 }
 
-/// Returns `(ip_header_offset, link_type_label)`.
-fn detect_link_layer(data: &[u8]) -> Option<(usize, &'static str)> {
+fn detect_link_layer(data: &[u8]) -> Option<usize> {
     if data.len() < 20 {
         return None;
     }
 
     if data.len() > SLL2_HEADER_SIZE + IP_HEADER_MIN_SIZE {
         let sll2_protocol = u16::from_be_bytes([data[0], data[1]]);
-        if sll2_protocol == 0x0800 {
-            let potential_ip = &data[SLL2_HEADER_SIZE..];
-            let ip_version = (potential_ip[0] >> 4) & 0x0F;
-            if ip_version == 4 {
-                return Some((SLL2_HEADER_SIZE, "SLL2"));
-            }
+        if sll2_protocol == 0x0800 && (data[SLL2_HEADER_SIZE] >> 4) & 0x0F == 4 {
+            return Some(SLL2_HEADER_SIZE);
         }
     }
 
     const SLL_HEADER_SIZE: usize = 16;
     if data.len() > SLL_HEADER_SIZE + IP_HEADER_MIN_SIZE {
         let sll_protocol = u16::from_be_bytes([data[14], data[15]]);
-        if sll_protocol == 0x0800 {
-            let potential_ip = &data[SLL_HEADER_SIZE..];
-            let ip_version = (potential_ip[0] >> 4) & 0x0F;
-            if ip_version == 4 {
-                return Some((SLL_HEADER_SIZE, "SLL"));
-            }
+        if sll_protocol == 0x0800 && (data[SLL_HEADER_SIZE] >> 4) & 0x0F == 4 {
+            return Some(SLL_HEADER_SIZE);
         }
     }
 
     if data.len() > ETHERNET_HEADER_SIZE + IP_HEADER_MIN_SIZE {
         let eth_type = u16::from_be_bytes([data[12], data[13]]);
-        if eth_type == 0x0800 {
-            let potential_ip = &data[ETHERNET_HEADER_SIZE..];
-            let ip_version = (potential_ip[0] >> 4) & 0x0F;
-            if ip_version == 4 {
-                return Some((ETHERNET_HEADER_SIZE, "Ethernet"));
-            }
+        if eth_type == 0x0800 && (data[ETHERNET_HEADER_SIZE] >> 4) & 0x0F == 4 {
+            return Some(ETHERNET_HEADER_SIZE);
         }
     }
 
-    let ip_version = (data[0] >> 4) & 0x0F;
-    if ip_version == 4 {
-        return Some((0, "Raw IP"));
+    if (data[0] >> 4) & 0x0F == 4 {
+        return Some(0);
     }
 
     None
@@ -195,7 +183,7 @@ fn detect_link_layer(data: &[u8]) -> Option<(usize, &'static str)> {
 /// Exact retransmissions (same offset + same length) are deduped — the
 /// kernel reassembler does the same and a contiguity check that didn't
 /// would falsely reject any group containing a duplicate fragment.
-fn reassemble(mut fragments: Vec<IpFragment>) -> Option<Vec<u8>> {
+fn reassemble(mut fragments: Vec<IpFragment>) -> Option<Bytes> {
     fragments.sort_by_key(|f| f.offset);
     fragments.dedup_by(|a, b| a.offset == b.offset && a.payload.len() == b.payload.len());
 
@@ -208,7 +196,7 @@ fn reassemble(mut fragments: Vec<IpFragment>) -> Option<Vec<u8>> {
 
     let mut expected = 0usize;
     let total: usize = fragments.iter().map(|f| f.payload.len()).sum();
-    let mut out = Vec::with_capacity(total);
+    let mut out = BytesMut::with_capacity(total);
     for frag in fragments {
         if frag.offset != expected {
             return None;
@@ -216,7 +204,7 @@ fn reassemble(mut fragments: Vec<IpFragment>) -> Option<Vec<u8>> {
         expected += frag.payload.len();
         out.extend_from_slice(&frag.payload);
     }
-    Some(out)
+    Some(out.freeze())
 }
 
 /// Read packets from a pcap/pcapng file, reassemble IP fragments, and
@@ -376,7 +364,7 @@ mod tests {
     fn frag(offset: usize, len: usize, more: bool) -> IpFragment {
         IpFragment {
             offset,
-            payload: vec![0xAB; len],
+            payload: Bytes::from(vec![0xAB; len]),
             more_fragments: more,
         }
     }
