@@ -5,6 +5,7 @@
 
 use std::path::Path;
 
+use ahash::AHashMap;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use log::{debug, info, warn};
@@ -14,17 +15,35 @@ const ETHERNET_HEADER_SIZE: usize = 14;
 const IP_HEADER_MIN_SIZE: usize = 20;
 const UDP_HEADER_SIZE: usize = 8;
 
-fn extract_udp_payload(data: &[u8]) -> Option<Bytes> {
+// Gateways that ship jumbo (>MTU) batches rely on the OS IP-fragment
+// reassembler. tcpdump captures pre-reassembly raw fragments, so a pcap
+// replay that wants to match production behavior must reassemble in
+// userspace. Without this, the decoder sees only first-fragment prefixes
+// and reports inflated `tx_parse_errors` that wouldn't exist on a live
+// socket.
+
+#[derive(Hash, Eq, PartialEq)]
+struct FragKey {
+    src: [u8; 4],
+    dst: [u8; 4],
+    ip_id: u16,
+    protocol: u8,
+}
+
+struct IpFragment {
+    offset: usize, // byte offset of this fragment's payload within the original datagram
+    payload: Vec<u8>,
+    more_fragments: bool,
+}
+
+/// Parsed link layer + IP header, with the IP payload separated for
+/// reassembly. Returns None for non-IPv4 / non-UDP / malformed packets.
+fn parse_ip_packet(data: &[u8]) -> Option<ParsedIp> {
     if data.len() < 50 {
         return None;
     }
 
-    let (ip_start, link_type) = detect_link_layer(data)?;
-
-    debug!(
-        "Detected link layer: {}, IP starts at offset {}",
-        link_type, ip_start
-    );
+    let (ip_start, _link_type) = detect_link_layer(data)?;
 
     if data.len() < ip_start + IP_HEADER_MIN_SIZE {
         return None;
@@ -34,67 +53,73 @@ fn extract_udp_payload(data: &[u8]) -> Option<Bytes> {
 
     let ip_version = (ip_data[0] >> 4) & 0x0F;
     if ip_version != 4 {
-        debug!("Not IPv4 (version={}), skipping", ip_version);
         return None;
     }
 
     let ip_header_len = ((ip_data[0] & 0x0F) as usize) * 4;
-    if ip_header_len < IP_HEADER_MIN_SIZE {
+    if ip_header_len < IP_HEADER_MIN_SIZE || ip_data.len() < ip_header_len {
         return None;
     }
 
-    let protocol = ip_data[9];
-    if protocol != 17 {
-        debug!("Not UDP (protocol={}), skipping", protocol);
-        return None;
-    }
-
+    let total_length = u16::from_be_bytes([ip_data[2], ip_data[3]]) as usize;
+    let ip_id = u16::from_be_bytes([ip_data[4], ip_data[5]]);
     let flags_frag = u16::from_be_bytes([ip_data[6], ip_data[7]]);
     let more_fragments = (flags_frag >> 13) & 1 == 1;
-    let frag_offset = (flags_frag & 0x1FFF) * 8;
+    let frag_offset_bytes = ((flags_frag & 0x1FFF) as usize) * 8;
+    let protocol = ip_data[9];
 
-    // Continuation fragments have no UDP header.
-    if frag_offset > 0 {
+    if protocol != 17 {
         return None;
     }
 
-    let udp_start = ip_header_len;
-    if ip_data.len() < udp_start + UDP_HEADER_SIZE {
+    let src: [u8; 4] = ip_data[12..16].try_into().ok()?;
+    let dst: [u8; 4] = ip_data[16..20].try_into().ok()?;
+
+    // The capture may have been snaplen-truncated below the IP total_length.
+    // Take what we have; the reassembler validates contiguity downstream.
+    let payload_end = total_length.min(ip_data.len());
+    if payload_end <= ip_header_len {
         return None;
     }
+    let payload = ip_data[ip_header_len..payload_end].to_vec();
 
-    let udp_data = &ip_data[udp_start..];
+    Some(ParsedIp {
+        key: FragKey {
+            src,
+            dst,
+            ip_id,
+            protocol,
+        },
+        offset: frag_offset_bytes,
+        payload,
+        more_fragments,
+    })
+}
 
-    let dst_port = u16::from_be_bytes([udp_data[2], udp_data[3]]);
-    let udp_len = u16::from_be_bytes([udp_data[4], udp_data[5]]) as usize;
+struct ParsedIp {
+    key: FragKey,
+    offset: usize,
+    payload: Vec<u8>,
+    more_fragments: bool,
+}
 
-    debug!(
-        "UDP packet: dst_port={}, len={}, fragmented={}",
-        dst_port, udp_len, more_fragments
-    );
-
-    let payload_start = UDP_HEADER_SIZE;
-    let payload_len = udp_len.saturating_sub(UDP_HEADER_SIZE);
-
-    // For fragmented packets, the full UDP payload is larger than what's in this
-    // first fragment. Extract whatever payload we have — it may still contain
-    // complete shreds near the start of a batched datagram.
-    let available = udp_data.len() - payload_start;
-    let extract_len = if more_fragments && available < payload_len {
-        available
-    } else if udp_data.len() < payload_start + payload_len {
-        return None;
-    } else {
-        payload_len
-    };
-
-    let payload = Bytes::copy_from_slice(&udp_data[payload_start..payload_start + extract_len]);
-
-    if payload.is_empty() {
+/// Extract the UDP payload bytes from a complete (post-reassembly) IP
+/// payload. The first 8 bytes are the UDP header.
+fn extract_udp_payload(ip_payload: &[u8]) -> Option<Bytes> {
+    if ip_payload.len() < UDP_HEADER_SIZE {
         return None;
     }
-
-    Some(payload)
+    let udp_len = u16::from_be_bytes([ip_payload[4], ip_payload[5]]) as usize;
+    if udp_len < UDP_HEADER_SIZE {
+        return None;
+    }
+    // Trust udp_len for the upper bound, but clamp to what we actually
+    // have — snaplen-truncated captures will fall short.
+    let end = udp_len.min(ip_payload.len());
+    if end <= UDP_HEADER_SIZE {
+        return None;
+    }
+    Some(Bytes::copy_from_slice(&ip_payload[UDP_HEADER_SIZE..end]))
 }
 
 /// Returns `(ip_header_offset, link_type_label)`.
@@ -103,20 +128,9 @@ fn detect_link_layer(data: &[u8]) -> Option<(usize, &'static str)> {
         return None;
     }
 
-    // Check for Linux SLL2 (cooked capture v2) - 20 byte header
-    // SLL2 format:
-    //   0-1:   Protocol (EtherType) - 0x0800 = IPv4
-    //   2-3:   Reserved
-    //   4-7:   Interface index
-    //   8-9:   ARPHRD_ type
-    //   10:    Packet type
-    //   11:    Link-layer address length
-    //   12-19: Link-layer address (8 bytes)
     if data.len() > SLL2_HEADER_SIZE + IP_HEADER_MIN_SIZE {
-        // EtherType is at bytes 0-1 in SLL2
         let sll2_protocol = u16::from_be_bytes([data[0], data[1]]);
         if sll2_protocol == 0x0800 {
-            // Verify it looks like an IP header after SLL2
             let potential_ip = &data[SLL2_HEADER_SIZE..];
             let ip_version = (potential_ip[0] >> 4) & 0x0F;
             if ip_version == 4 {
@@ -125,13 +139,6 @@ fn detect_link_layer(data: &[u8]) -> Option<(usize, &'static str)> {
         }
     }
 
-    // Check for Linux SLL (cooked capture v1) - 16 byte header
-    // SLL format:
-    //   0-1:   Packet type
-    //   2-3:   ARPHRD_ type
-    //   4-5:   Link-layer address length
-    //   6-13:  Link-layer address (8 bytes)
-    //   14-15: Protocol (EtherType)
     const SLL_HEADER_SIZE: usize = 16;
     if data.len() > SLL_HEADER_SIZE + IP_HEADER_MIN_SIZE {
         let sll_protocol = u16::from_be_bytes([data[14], data[15]]);
@@ -144,8 +151,6 @@ fn detect_link_layer(data: &[u8]) -> Option<(usize, &'static str)> {
         }
     }
 
-    // Check for standard Ethernet
-    // Ethertype at bytes 12-13, 0x0800 = IPv4
     if data.len() > ETHERNET_HEADER_SIZE + IP_HEADER_MIN_SIZE {
         let eth_type = u16::from_be_bytes([data[12], data[13]]);
         if eth_type == 0x0800 {
@@ -157,7 +162,6 @@ fn detect_link_layer(data: &[u8]) -> Option<(usize, &'static str)> {
         }
     }
 
-    // Try raw IP (no link layer)
     let ip_version = (data[0] >> 4) & 0x0F;
     if ip_version == 4 {
         return Some((0, "Raw IP"));
@@ -166,7 +170,34 @@ fn detect_link_layer(data: &[u8]) -> Option<(usize, &'static str)> {
     None
 }
 
-/// Read packets from a pcap/pcapng file and extract UDP payloads.
+/// Validate + concatenate a fragment group into one IP payload. Returns
+/// None if the group is non-contiguous, missing the terminal fragment,
+/// or missing the first fragment (which carries the UDP header).
+fn reassemble(mut fragments: Vec<IpFragment>) -> Option<Vec<u8>> {
+    fragments.sort_by_key(|f| f.offset);
+
+    if fragments.first()?.offset != 0 {
+        return None;
+    }
+    if fragments.last()?.more_fragments {
+        return None;
+    }
+
+    let mut expected = 0usize;
+    let total: usize = fragments.iter().map(|f| f.payload.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for frag in fragments {
+        if frag.offset != expected {
+            return None;
+        }
+        expected += frag.payload.len();
+        out.extend_from_slice(&frag.payload);
+    }
+    Some(out)
+}
+
+/// Read packets from a pcap/pcapng file, reassemble IP fragments, and
+/// return one UDP payload per reassembled datagram.
 pub fn read_pcap_packets<P: AsRef<Path>>(path: P) -> Result<Vec<Bytes>> {
     let path = path.as_ref();
     info!("Reading pcap file: {}", path.display());
@@ -183,9 +214,11 @@ pub fn read_pcap_packets<P: AsRef<Path>>(path: P) -> Result<Vec<Bytes>> {
             .unwrap_or("no description")
     );
 
-    let mut packets = Vec::new();
+    let mut single: Vec<Bytes> = Vec::new();
+    let mut groups: AHashMap<FragKey, Vec<IpFragment>> = AHashMap::new();
     let mut total_packets = 0;
-    let mut udp_packets = 0;
+    let mut udp_unfragmented = 0;
+    let mut udp_fragment_packets = 0;
     let mut debug_logged = false;
 
     while let Ok(packet) = capture.next_packet() {
@@ -200,23 +233,75 @@ pub fn read_pcap_packets<P: AsRef<Path>>(path: P) -> Result<Vec<Bytes>> {
             debug_logged = true;
         }
 
-        if let Some(payload) = extract_udp_payload(packet.data) {
-            packets.push(payload);
-            udp_packets += 1;
+        let Some(parsed) = parse_ip_packet(packet.data) else {
+            continue;
+        };
+
+        if !parsed.more_fragments && parsed.offset == 0 {
+            if let Some(payload) = extract_udp_payload(&parsed.payload) {
+                single.push(payload);
+                udp_unfragmented += 1;
+            }
+        } else {
+            udp_fragment_packets += 1;
+            groups.entry(parsed.key).or_default().push(IpFragment {
+                offset: parsed.offset,
+                payload: parsed.payload,
+                more_fragments: parsed.more_fragments,
+            });
+        }
+    }
+
+    let mut reassembled_ok = 0;
+    let mut reassembled_drop = 0;
+    let mut first_fragment_only_groups = 0;
+    for (_key, fragments) in groups {
+        let only_first = fragments.len() == 1 && fragments[0].offset == 0;
+        match reassemble(fragments) {
+            Some(full_ip_payload) => match extract_udp_payload(&full_ip_payload) {
+                Some(payload) => {
+                    single.push(payload);
+                    reassembled_ok += 1;
+                }
+                None => reassembled_drop += 1,
+            },
+            None => {
+                reassembled_drop += 1;
+                if only_first {
+                    first_fragment_only_groups += 1;
+                }
+            }
         }
     }
 
     info!(
-        "Read {} packets, extracted {} UDP payloads from pcap",
-        total_packets, udp_packets
+        "pcap: total_packets={} udp_unfragmented={} fragment_packets={} \
+         reassembled_ok={} reassembled_drop={} → {} datagrams",
+        total_packets,
+        udp_unfragmented,
+        udp_fragment_packets,
+        reassembled_ok,
+        reassembled_drop,
+        single.len()
     );
 
-    if packets.is_empty() && total_packets > 0 {
-        warn!("No UDP packets extracted. The pcap may use an unsupported link layer format.");
+    if first_fragment_only_groups > 0 && first_fragment_only_groups == reassembled_drop {
+        warn!(
+            "pcap is incomplete: {} datagrams have only their first IP fragment captured \
+             (no continuations). tcpdump captured truncated traffic — capture with a larger \
+             snaplen (-s 65535) or capture post-reassembly (e.g. via SO_BINDTODEVICE on the \
+             real interface, not a tunnel). The decoder is correctly refusing to emit \
+             transactions from partial datagrams.",
+            first_fragment_only_groups
+        );
+    }
+
+    if single.is_empty() && total_packets > 0 {
+        warn!("No UDP datagrams extracted. The pcap may use an unsupported link layer format.");
         warn!("Try capturing with: tcpdump -i eth0 udp port 20000 -w shreds.pcap");
     }
 
-    Ok(packets)
+    Ok(single)
 }
 
 #[cfg(test)]
@@ -226,12 +311,64 @@ mod tests {
     #[test]
     fn test_extract_udp_payload_too_short() {
         let data = vec![0u8; 30];
-        assert!(extract_udp_payload(&data).is_none());
+        assert!(parse_ip_packet(&data).is_none());
     }
 
     #[test]
     fn test_detect_link_layer_empty() {
         let data = vec![0u8; 10];
         assert!(detect_link_layer(&data).is_none());
+    }
+
+    fn frag(offset: usize, len: usize, more: bool) -> IpFragment {
+        IpFragment {
+            offset,
+            payload: vec![0xAB; len],
+            more_fragments: more,
+        }
+    }
+
+    #[test]
+    fn reassemble_contiguous_three_fragments() {
+        let out = reassemble(vec![
+            frag(0, 1480, true),
+            frag(1480, 1480, true),
+            frag(2960, 200, false),
+        ])
+        .expect("contiguous + terminal MF=0 must reassemble");
+        assert_eq!(out.len(), 1480 + 1480 + 200);
+    }
+
+    #[test]
+    fn reassemble_out_of_order_is_sorted() {
+        let out = reassemble(vec![
+            frag(2960, 200, false),
+            frag(0, 1480, true),
+            frag(1480, 1480, true),
+        ])
+        .expect("out-of-order fragments must sort and reassemble");
+        assert_eq!(out.len(), 3160);
+    }
+
+    #[test]
+    fn reassemble_missing_first_fragment_rejected() {
+        assert!(reassemble(vec![frag(1480, 1480, true), frag(2960, 200, false)]).is_none());
+    }
+
+    #[test]
+    fn reassemble_missing_terminal_fragment_rejected() {
+        // All fragments still carry MF=1 → no terminator.
+        assert!(reassemble(vec![frag(0, 1480, true), frag(1480, 1480, true)]).is_none());
+    }
+
+    #[test]
+    fn reassemble_non_contiguous_rejected() {
+        assert!(
+            reassemble(vec![
+                frag(0, 1480, true),
+                frag(2960, 200, false), // gap: 1480..2960 missing
+            ])
+            .is_none()
+        );
     }
 }
