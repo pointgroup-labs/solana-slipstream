@@ -36,6 +36,22 @@ struct IpFragment {
     more_fragments: bool,
 }
 
+struct FragGroup {
+    fragments: Vec<IpFragment>,
+    // Packet index when this group was first seen. Used to age-evict
+    // groups whose terminator never arrived (mirrors the kernel's
+    // ipfrag_time timer, but counted in packets rather than seconds
+    // because pcap timestamps may be unreliable).
+    first_seen: u64,
+}
+
+// Cap concurrent in-flight groups to bound memory on adversarial
+// captures. When exceeded, drop any group older than EVICT_AGE_PACKETS
+// — a terminator that arrives that far behind its first fragment is
+// almost certainly from a different datagram with a re-used ip_id.
+const MAX_INFLIGHT_GROUPS: usize = 8192;
+const EVICT_AGE_PACKETS: u64 = 100_000;
+
 /// Parsed link layer + IP header, with the IP payload separated for
 /// reassembly. Returns None for non-IPv4 / non-UDP / malformed packets.
 fn parse_ip_packet(data: &[u8]) -> Option<ParsedIp> {
@@ -176,8 +192,12 @@ fn detect_link_layer(data: &[u8]) -> Option<(usize, &'static str)> {
 /// Validate + concatenate a fragment group into one IP payload. Returns
 /// None if the group is non-contiguous, missing the terminal fragment,
 /// or missing the first fragment (which carries the UDP header).
+/// Exact retransmissions (same offset + same length) are deduped — the
+/// kernel reassembler does the same and a contiguity check that didn't
+/// would falsely reject any group containing a duplicate fragment.
 fn reassemble(mut fragments: Vec<IpFragment>) -> Option<Vec<u8>> {
     fragments.sort_by_key(|f| f.offset);
+    fragments.dedup_by(|a, b| a.offset == b.offset && a.payload.len() == b.payload.len());
 
     if fragments.first()?.offset != 0 {
         return None;
@@ -218,12 +238,13 @@ pub fn read_pcap_packets<P: AsRef<Path>>(path: P) -> Result<Vec<Bytes>> {
     );
 
     let mut out: Vec<Bytes> = Vec::new();
-    let mut groups: AHashMap<FragKey, Vec<IpFragment>> = AHashMap::new();
-    let mut total_packets = 0;
+    let mut groups: AHashMap<FragKey, FragGroup> = AHashMap::new();
+    let mut total_packets: u64 = 0;
     let mut udp_unfragmented = 0;
     let mut udp_fragment_packets = 0;
     let mut reassembled_ok = 0;
     let mut reassembled_drop = 0;
+    let mut evicted_groups: u64 = 0;
     let mut debug_logged = false;
 
     while let Ok(packet) = capture.next_packet() {
@@ -252,9 +273,12 @@ pub fn read_pcap_packets<P: AsRef<Path>>(path: P) -> Result<Vec<Bytes>> {
 
         udp_fragment_packets += 1;
         let key = parsed.key;
-        let entry = groups.entry(key).or_default();
         let is_terminator = !parsed.more_fragments;
-        entry.push(IpFragment {
+        let group = groups.entry(key).or_insert_with(|| FragGroup {
+            fragments: Vec::new(),
+            first_seen: total_packets,
+        });
+        group.fragments.push(IpFragment {
             offset: parsed.offset,
             payload: parsed.payload,
             more_fragments: parsed.more_fragments,
@@ -265,8 +289,8 @@ pub fn read_pcap_packets<P: AsRef<Path>>(path: P) -> Result<Vec<Bytes>> {
         // a fresh group rather than colliding with an already-completed
         // one. Mirrors what a kernel reassembler does.
         if is_terminator {
-            let fragments = groups.remove(&key).expect("just inserted");
-            match reassemble(fragments) {
+            let group = groups.remove(&key).expect("just inserted");
+            match reassemble(group.fragments) {
                 Some(full_ip_payload) => match extract_udp_payload(&full_ip_payload) {
                     Some(payload) => {
                         out.push(payload);
@@ -277,26 +301,40 @@ pub fn read_pcap_packets<P: AsRef<Path>>(path: P) -> Result<Vec<Bytes>> {
                 None => reassembled_drop += 1,
             }
         }
+
+        // Bound memory on captures with heavy fragment loss. A group
+        // whose terminator hasn't arrived within EVICT_AGE_PACKETS is
+        // almost certainly orphaned by a dropped packet or an ip_id
+        // re-use; clearing it lets a fresh group reclaim the slot.
+        if groups.len() > MAX_INFLIGHT_GROUPS {
+            let cutoff = total_packets.saturating_sub(EVICT_AGE_PACKETS);
+            let before = groups.len();
+            groups.retain(|_, g| g.first_seen >= cutoff);
+            evicted_groups += (before - groups.len()) as u64;
+        }
     }
+
+    reassembled_drop += evicted_groups;
 
     // Groups still resident at EOF never saw a terminator — count first-
     // fragment-only stragglers so we can warn that the capture was
     // snaplen-truncated rather than the decoder being broken.
     let first_fragment_only_groups = groups
         .values()
-        .filter(|frags| frags.len() == 1 && frags[0].offset == 0)
+        .filter(|g| g.fragments.len() == 1 && g.fragments[0].offset == 0)
         .count();
     let unterminated_groups = groups.len();
-    reassembled_drop += unterminated_groups;
+    reassembled_drop += unterminated_groups as u64;
 
     info!(
         "pcap: total_packets={} udp_unfragmented={} fragment_packets={} \
-         reassembled_ok={} reassembled_drop={} → {} datagrams",
+         reassembled_ok={} reassembled_drop={} evicted={} → {} datagrams",
         total_packets,
         udp_unfragmented,
         udp_fragment_packets,
         reassembled_ok,
         reassembled_drop,
+        evicted_groups,
         out.len()
     );
 
@@ -385,5 +423,19 @@ mod tests {
             ])
             .is_none()
         );
+    }
+
+    #[test]
+    fn reassemble_dedupes_exact_retransmit() {
+        // Same (offset, len) appearing twice — a retransmitted fragment.
+        // Without dedupe, the second copy fails the contiguity check.
+        let out = reassemble(vec![
+            frag(0, 1480, true),
+            frag(1480, 1480, true),
+            frag(1480, 1480, true), // duplicate of previous
+            frag(2960, 200, false),
+        ])
+        .expect("exact-retransmit duplicates must dedupe");
+        assert_eq!(out.len(), 3160);
     }
 }
