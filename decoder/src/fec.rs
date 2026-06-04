@@ -611,13 +611,7 @@ impl ReedSolomonCache {
         fill(&mut self.scratch[..total]);
 
         let key = (data_count, parity_count);
-        let is_hit = self.cache.contains(&key);
-        if is_hit {
-            metrics.rs_cache_hits += 1;
-        } else {
-            metrics.rs_cache_misses += 1;
-        }
-
+        let was_hit = self.cache.contains(&key);
         let rs = self
             .cache
             .try_get_or_insert(key, || {
@@ -629,6 +623,13 @@ impl ReedSolomonCache {
                 })
             })
             .ok()?;
+        // Counted only past `?` so a failed RS construction doesn't inflate
+        // the miss counter with phantom inserts.
+        if was_hit {
+            metrics.rs_cache_hits += 1;
+        } else {
+            metrics.rs_cache_misses += 1;
+        }
 
         rs.reconstruct(&mut self.scratch[..total]).ok()?;
         Some(&mut self.scratch[..total])

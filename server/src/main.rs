@@ -609,8 +609,9 @@ async fn spawn_jito_heartbeats(
 /// Bytes::clone() is O(1) (Arc increment), so broadcasting to N subscribers is cheap.
 ///
 /// `filter_registry.admits()` is the union-filter pre-gate. Txs that no subscriber
-/// wants are dropped here before proto construction, saving N atomic refcount
-/// ops per skipped tx (the cost surfaced by `parse_tx_real` in BENCHMARKS.md).
+/// wants are dropped here before proto construction — saves the per-tx
+/// `Arc::new(proto)` allocation, the broadcast send, and K subscriber-side
+/// filter iterations.
 fn emit_results(
     results: Vec<DecodeResult>,
     tx_sender: &broadcast::Sender<Arc<Transaction>>,
