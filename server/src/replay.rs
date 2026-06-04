@@ -22,7 +22,7 @@ const UDP_HEADER_SIZE: usize = 8;
 // and reports inflated `tx_parse_errors` that wouldn't exist on a live
 // socket.
 
-#[derive(Hash, Eq, PartialEq)]
+#[derive(Hash, Eq, PartialEq, Clone, Copy)]
 struct FragKey {
     src: [u8; 4],
     dst: [u8; 4],
@@ -104,22 +104,25 @@ struct ParsedIp {
 }
 
 /// Extract the UDP payload bytes from a complete (post-reassembly) IP
-/// payload. The first 8 bytes are the UDP header.
+/// payload. The first 8 bytes are the UDP header. Returns None if the
+/// captured payload is shorter than `udp_len` — a live UDP socket only
+/// delivers complete datagrams, and emitting a clipped payload here
+/// would reintroduce the truncated-tx errors this module exists to
+/// avoid.
 fn extract_udp_payload(ip_payload: &[u8]) -> Option<Bytes> {
     if ip_payload.len() < UDP_HEADER_SIZE {
         return None;
     }
     let udp_len = u16::from_be_bytes([ip_payload[4], ip_payload[5]]) as usize;
-    if udp_len < UDP_HEADER_SIZE {
+    if udp_len < UDP_HEADER_SIZE || udp_len > ip_payload.len() {
         return None;
     }
-    // Trust udp_len for the upper bound, but clamp to what we actually
-    // have — snaplen-truncated captures will fall short.
-    let end = udp_len.min(ip_payload.len());
-    if end <= UDP_HEADER_SIZE {
+    if udp_len == UDP_HEADER_SIZE {
         return None;
     }
-    Some(Bytes::copy_from_slice(&ip_payload[UDP_HEADER_SIZE..end]))
+    Some(Bytes::copy_from_slice(
+        &ip_payload[UDP_HEADER_SIZE..udp_len],
+    ))
 }
 
 /// Returns `(ip_header_offset, link_type_label)`.
@@ -214,11 +217,13 @@ pub fn read_pcap_packets<P: AsRef<Path>>(path: P) -> Result<Vec<Bytes>> {
             .unwrap_or("no description")
     );
 
-    let mut single: Vec<Bytes> = Vec::new();
+    let mut out: Vec<Bytes> = Vec::new();
     let mut groups: AHashMap<FragKey, Vec<IpFragment>> = AHashMap::new();
     let mut total_packets = 0;
     let mut udp_unfragmented = 0;
     let mut udp_fragment_packets = 0;
+    let mut reassembled_ok = 0;
+    let mut reassembled_drop = 0;
     let mut debug_logged = false;
 
     while let Ok(packet) = capture.next_packet() {
@@ -239,40 +244,50 @@ pub fn read_pcap_packets<P: AsRef<Path>>(path: P) -> Result<Vec<Bytes>> {
 
         if !parsed.more_fragments && parsed.offset == 0 {
             if let Some(payload) = extract_udp_payload(&parsed.payload) {
-                single.push(payload);
+                out.push(payload);
                 udp_unfragmented += 1;
             }
-        } else {
-            udp_fragment_packets += 1;
-            groups.entry(parsed.key).or_default().push(IpFragment {
-                offset: parsed.offset,
-                payload: parsed.payload,
-                more_fragments: parsed.more_fragments,
-            });
+            continue;
+        }
+
+        udp_fragment_packets += 1;
+        let key = parsed.key;
+        let entry = groups.entry(key).or_default();
+        let is_terminator = !parsed.more_fragments;
+        entry.push(IpFragment {
+            offset: parsed.offset,
+            payload: parsed.payload,
+            more_fragments: parsed.more_fragments,
+        });
+
+        // Emit on terminator arrival so datagram order tracks the capture
+        // and a re-used ip_id (16 bits wraps within long captures) starts
+        // a fresh group rather than colliding with an already-completed
+        // one. Mirrors what a kernel reassembler does.
+        if is_terminator {
+            let fragments = groups.remove(&key).expect("just inserted");
+            match reassemble(fragments) {
+                Some(full_ip_payload) => match extract_udp_payload(&full_ip_payload) {
+                    Some(payload) => {
+                        out.push(payload);
+                        reassembled_ok += 1;
+                    }
+                    None => reassembled_drop += 1,
+                },
+                None => reassembled_drop += 1,
+            }
         }
     }
 
-    let mut reassembled_ok = 0;
-    let mut reassembled_drop = 0;
-    let mut first_fragment_only_groups = 0;
-    for (_key, fragments) in groups {
-        let only_first = fragments.len() == 1 && fragments[0].offset == 0;
-        match reassemble(fragments) {
-            Some(full_ip_payload) => match extract_udp_payload(&full_ip_payload) {
-                Some(payload) => {
-                    single.push(payload);
-                    reassembled_ok += 1;
-                }
-                None => reassembled_drop += 1,
-            },
-            None => {
-                reassembled_drop += 1;
-                if only_first {
-                    first_fragment_only_groups += 1;
-                }
-            }
-        }
-    }
+    // Groups still resident at EOF never saw a terminator — count first-
+    // fragment-only stragglers so we can warn that the capture was
+    // snaplen-truncated rather than the decoder being broken.
+    let first_fragment_only_groups = groups
+        .values()
+        .filter(|frags| frags.len() == 1 && frags[0].offset == 0)
+        .count();
+    let unterminated_groups = groups.len();
+    reassembled_drop += unterminated_groups;
 
     info!(
         "pcap: total_packets={} udp_unfragmented={} fragment_packets={} \
@@ -282,10 +297,10 @@ pub fn read_pcap_packets<P: AsRef<Path>>(path: P) -> Result<Vec<Bytes>> {
         udp_fragment_packets,
         reassembled_ok,
         reassembled_drop,
-        single.len()
+        out.len()
     );
 
-    if first_fragment_only_groups > 0 && first_fragment_only_groups == reassembled_drop {
+    if first_fragment_only_groups > 0 && first_fragment_only_groups == unterminated_groups {
         warn!(
             "pcap is incomplete: {} datagrams have only their first IP fragment captured \
              (no continuations). tcpdump captured truncated traffic — capture with a larger \
@@ -296,12 +311,12 @@ pub fn read_pcap_packets<P: AsRef<Path>>(path: P) -> Result<Vec<Bytes>> {
         );
     }
 
-    if single.is_empty() && total_packets > 0 {
+    if out.is_empty() && total_packets > 0 {
         warn!("No UDP datagrams extracted. The pcap may use an unsupported link layer format.");
         warn!("Try capturing with: tcpdump -i eth0 udp port 20000 -w shreds.pcap");
     }
 
-    Ok(single)
+    Ok(out)
 }
 
 #[cfg(test)]
