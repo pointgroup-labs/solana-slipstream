@@ -60,6 +60,9 @@ pub struct ParallelDecoder {
     exit: Arc<AtomicBool>,
     /// Reused across dispatches to avoid per-call Vec allocation.
     dispatch_buffers: Vec<Vec<Bytes>>,
+    /// Batches dropped because a worker channel was full. Folded into
+    /// the aggregated `ShredMetrics` on `collect_metrics`.
+    worker_full_drops: u64,
 }
 
 impl ParallelDecoder {
@@ -101,6 +104,7 @@ impl ParallelDecoder {
             num_workers,
             exit,
             dispatch_buffers,
+            worker_full_drops: 0,
         }
     }
 
@@ -139,6 +143,7 @@ impl ParallelDecoder {
                         if let WorkerRequest::Packets(returned) = msg {
                             *buf = returned;
                         }
+                        self.worker_full_drops += 1;
                         debug!("Worker {} input channel full, dropping batch", i);
                     }
                     crossbeam_channel::TrySendError::Disconnected(_) => {
@@ -211,6 +216,8 @@ impl ParallelDecoder {
             }
         }
 
+        agg_shred.worker_full_drops += self.worker_full_drops;
+
         (
             agg_shred,
             agg_fec,
@@ -218,6 +225,12 @@ impl ParallelDecoder {
             total_tracked_fec_sets,
             max_highest_slot,
         )
+    }
+
+    /// Drop count, observable independently of `collect_metrics` so a
+    /// hot loop can poll it without paying the worker round-trip.
+    pub fn worker_full_drops(&self) -> u64 {
+        self.worker_full_drops
     }
 
     #[allow(dead_code)] // Public API + used in tests
@@ -382,5 +395,32 @@ mod tests {
         a += b;
         assert_eq!(a.recovery_attempts, 10);
         assert_eq!(a.recovery_successes, 7);
+    }
+
+    #[test]
+    fn test_worker_full_drops_counted() {
+        // Saturate by dispatching far more batches than the worker can
+        // possibly drain in the same wall-clock window. 1 worker,
+        // capacity 1, 100K dispatches — even a worker draining in 1 µs
+        // can only consume ~100K total, but we dispatch in tight loop
+        // with no yields. At least one batch will collide with a full
+        // channel. If this ever flakes, the dispatcher silently
+        // succeeded in being slower than the worker (good problem).
+        let exit = Arc::new(AtomicBool::new(false));
+        let mut decoder = ParallelDecoder::new(1, 1, exit.clone());
+
+        let pkt = Bytes::from(vec![0u8; 100]);
+        let batch: PacketBatch = vec![pkt; 8];
+
+        for _ in 0..100_000 {
+            decoder.dispatch(&batch);
+        }
+
+        assert!(
+            decoder.worker_full_drops() > 0,
+            "expected at least one drop, saw {}",
+            decoder.worker_full_drops()
+        );
+        decoder.shutdown();
     }
 }

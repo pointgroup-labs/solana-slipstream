@@ -45,6 +45,11 @@ pub struct ShredMetrics {
     pub cross_fec_joins_succeeded: u64,
     /// Total txs recovered via cross-FEC-set joining.
     pub cross_fec_joined_txs: u64,
+    /// Batches the dispatcher dropped because the target worker's input
+    /// channel was full. Sustained non-zero values mean a worker can't
+    /// keep up with its slot partition — raise `num_threads` or
+    /// `input_buffer_size`. Silent before this counter existed.
+    pub worker_full_drops: u64,
 }
 
 impl std::ops::AddAssign for ShredMetrics {
@@ -73,6 +78,7 @@ impl std::ops::AddAssign for ShredMetrics {
         self.cross_fec_joins_attempted += rhs.cross_fec_joins_attempted;
         self.cross_fec_joins_succeeded += rhs.cross_fec_joins_succeeded;
         self.cross_fec_joined_txs += rhs.cross_fec_joined_txs;
+        self.worker_full_drops += rhs.worker_full_drops;
     }
 }
 
@@ -88,7 +94,7 @@ impl ShredMetrics {
         };
 
         format!(
-            "packets={} shreds={} entries={} txs={} decode_rate={:.1}% deser_err={} missing={} fec_set_txs={}",
+            "packets={} shreds={} entries={} txs={} decode_rate={:.1}% deser_err={} missing={} fec_set_txs={} worker_drops={}",
             self.packets_received,
             self.shreds_added,
             self.entries_produced,
@@ -97,6 +103,7 @@ impl ShredMetrics {
             self.deserialize_errors,
             self.slot_decode_missing_shreds,
             self.fec_set_transactions_extracted,
+            self.worker_full_drops,
         )
     }
 }
