@@ -1,6 +1,14 @@
 //! Microbenchmarks: synth + real-shred head-to-head vs solana-ledger.
 //! Caveats and what isn't measured live in BENCHMARKS.md.
 
+// Feature-gated so the same bench code runs under both allocators
+// for the A/B comparison without rebuilding the workspace. Default off:
+// historical reference numbers in BENCHMARKS.md were captured on the
+// system allocator and must stay comparable.
+#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use std::time::Duration;
 
 use bytes::Bytes;

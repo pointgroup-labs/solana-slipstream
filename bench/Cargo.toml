@@ -11,6 +11,16 @@ criterion = { version = "0.8.2", default-features = false, features = ["cargo_be
 solana-ledger = { version = "4.0", features = ["agave-unstable-api"] }
 solana-slipstream-decoder = { path = "../decoder" }
 
+[features]
+# Opt-in allocator swap for the A/B run documented under
+# BENCHMARKS.md "Allocator A/B". Default is the system allocator so
+# `cargo bench` numbers stay comparable to historical reference rows.
+jemalloc = ["dep:tikv-jemallocator"]
+
+# jemalloc unsupported on MSVC; the feature compiles to a no-op there.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { version = "0.6", optional = true }
+
 [[bench]]
 name = "decode"
 harness = false

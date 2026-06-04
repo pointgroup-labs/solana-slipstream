@@ -5588,6 +5588,7 @@ dependencies = [
  "criterion",
  "solana-ledger",
  "solana-slipstream-decoder",
+ "tikv-jemallocator",
 ]
 
 [[package]]

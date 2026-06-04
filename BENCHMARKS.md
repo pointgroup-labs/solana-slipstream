@@ -50,6 +50,26 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release --locked
 - **`-C target-cpu=native`** lets `reed-solomon-erasure`'s `simd-accel` path codegen against the host's actual ISA (AVX2 / AVX-512 on x86_64, NEON on aarch64) instead of the base x86_64-v1 baseline. Recovery throughput moves measurably on capture-heavy workloads. Skip this only if the build artifact must run on older silicon than the build host.
 - **jemalloc** is the default allocator for the binary (`server` crate, feature `jemalloc`, on by default). The system allocator fragments badly under the `Arc<Transaction>` + `Bytes` fanout pattern. Opt out with `--no-default-features` if you have an external allocator policy.
 
+## Allocator A/B
+
+The bench crate has its own opt-in `jemalloc` feature (default off, so reference numbers above stay comparable). To measure the allocator effect on a real workload, run the pcap bench under each allocator against the same capture:
+
+```bash
+# Capture once
+sudo timeout 30 tcpdump -i eth0 -s 65535 udp port 20000 -w /tmp/shreds.pcap
+export SLIPSTREAM_BENCH_PCAP=/tmp/shreds.pcap
+
+# A: system allocator (default)
+cargo bench -p slipstream-bench -- pcap_replay
+
+# B: jemalloc
+cargo bench -p slipstream-bench --features jemalloc -- pcap_replay
+```
+
+Criterion stores each run's baseline under a different bench-binary hash, so the two histories don't mix. Compare the `pcap_replay/process_packets` line from each output. Drop the result into the reference-numbers block above as a new row when the comparison is meaningful (≥30s of real traffic, both data and coding shreds present).
+
+The A/B is workload-dependent: a capture that mostly hits the dedup fast path won't allocate much, and the allocator choice will look like noise. The win shows up on captures that drive sustained FEC reconstruction with broad subscriber fanout — exactly the production case that motivated the default.
+
 ## Measurement environment
 
 Numbers below were captured on:
