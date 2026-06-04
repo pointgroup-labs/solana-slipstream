@@ -1,0 +1,101 @@
+# cargo-audit policy.
+#
+# Every advisory below is confined to dev-dependencies of the `slipstream-bench`
+# crate, which links `solana-ledger 4.0` for the head-to-head benchmark against
+# `solana_ledger::shred::layout::get_slot` (see BENCHMARKS.md head-to-head
+# section). The decoder and server production trees use the fixed versions of
+# every advisory crate listed here:
+#
+#   curve25519-dalek 4.1.3   (production) vs 3.2.0 (bench dev-dep, vulnerable)
+#   ed25519-dalek     2.2.0  (production) vs 1.0.1 (bench dev-dep, vulnerable)
+#   rustls-webpki     0.103.13 (production) vs 0.101.7 (bench dev-dep, vulnerable)
+#
+# Re-evaluate the entire file on every solana-ledger major bump: most ignores
+# clear when Agave migrates to modern rustls + dalek 4. Do not add a new ignore
+# without (1) fixed-version range from the advisory, (2) upstream blocker,
+# (3) honest residual-risk note.
+
+[advisories]
+ignore = [
+  # curve25519-dalek timing variability in Scalar29 subtraction.
+  # Fixed in: >=4.1.3.
+  # Blocker: pulled by ed25519-dalek 1.0.1 -> agave-precompiles 4.0 -> solana-runtime 4.0
+  #          -> solana-ledger 4.0, all pinned in Agave's 4.x lineage. Production binary
+  #          uses curve25519-dalek 4.1.3 directly via solana-sdk.
+  # Residual risk: none in production. Vulnerable version reaches only the bench crate's
+  #                head-to-head comparison binary, which never runs cryptography.
+  "RUSTSEC-2024-0344",
+
+  # ed25519-dalek 1.x oracle-attack vector via double-public-key signing API.
+  # Fixed in: >=2.
+  # Blocker: same as RUSTSEC-2024-0344 — agave-precompiles 4.0 chain.
+  # Residual risk: none in production. Production binary uses ed25519-dalek 2.2.0
+  #                via solana-sdk. Bench dev-dep never signs.
+  "RUSTSEC-2022-0093",
+
+  # rustls-webpki name-constraint validation bypass / chain construction CVEs.
+  # Fixed in: >=0.103.12 (-0098, -0099) and >=0.103.13 (-0104), or 0.104.0-alpha series.
+  # Blocker: rustls 0.21 -> tokio-rustls 0.24 -> tonic 0.9 chain inside
+  #          solana-storage-bigtable 4.0 (dev-dep of slipstream-bench).
+  # Residual risk: none in production. Production binary uses tonic 0.14 + rustls 0.23
+  #                + rustls-webpki 0.103.13 (above fix line). Bench dev-dep does not
+  #                speak TLS.
+  "RUSTSEC-2026-0104",
+  "RUSTSEC-2026-0098",
+  "RUSTSEC-2026-0099",
+
+  # backoff unmaintained — pulled by solana-storage-bigtable 4.0 (bench dev-dep only).
+  # Fixed in: no successor crate adopted; tokio-retry is the closest equivalent.
+  # Blocker: solana-storage-bigtable 4.0 dependency.
+  # Residual risk: none in production. Production binary has no retry-wrapper deps.
+  "RUSTSEC-2025-0012",
+
+  # bincode 1.x unmaintained — superseded by 2.x.
+  # Fixed in: >=2.0.
+  # Blocker: solana-sdk 4.0 and solana-runtime 4.0 transitively pin bincode 1.3.
+  #          Migration requires coordinated wire-format change across Agave.
+  # Residual risk: low. bincode 1.x has no known security CVE; "unmaintained" only
+  #                means upstream stewardship has moved. Production binary uses
+  #                bincode 1.3.3 via solana-sdk for tx (de)serialization on the wire.
+  "RUSTSEC-2025-0141",
+
+  # derivative unmaintained — proc-macro pulled by ark-ec 0.4 (curve work for Solana).
+  # Fixed in: no replacement; derive_more covers most uses.
+  # Blocker: arkworks 0.4 chain inside agave-precompiles 4.0 (bench dev-dep only).
+  # Residual risk: none in production. Proc-macros do not ship into binaries.
+  "RUSTSEC-2024-0388",
+
+  # instant unmaintained — replaced by web-time.
+  # Fixed in: migrate to web-time.
+  # Blocker: backoff 0.4 transitive (bench dev-dep only).
+  # Residual risk: none in production. Not in any production tree.
+  "RUSTSEC-2024-0384",
+
+  # libsecp256k1 unmaintained — Solana migrates to k256 or secp256k1 (bitcoin lineage).
+  # Fixed in: no successor flagged by upstream advisory.
+  # Blocker: agave-precompiles 4.0 transitive (bench dev-dep only).
+  # Residual risk: none in production. Not in any production tree.
+  "RUSTSEC-2025-0161",
+
+  # paste unmaintained — macro-only, no security CVE.
+  # Fixed in: no replacement; pastey 0.1 is the community fork.
+  # Blocker: ark-ff 0.4 transitive (bench dev-dep only). Production binary uses
+  #          pastey 0.2 via solana-sdk.
+  # Residual risk: none in production. Proc-macros do not ship into binaries.
+  "RUSTSEC-2024-0436",
+
+  # rustls-pemfile 1.x unmaintained — superseded by 2.x.
+  # Fixed in: >=2.0.
+  # Blocker: reqwest 0.11 inside goauth 0.13 -> solana-storage-bigtable 4.0
+  #          (bench dev-dep only). Production uses reqwest 0.13.
+  # Residual risk: none in production. Not in any production tree.
+  "RUSTSEC-2025-0134",
+
+  # rand 0.7 unsound RNG seeding under specific feature combinations.
+  # Fixed in: >=0.8 with default features.
+  # Blocker: ed25519-dalek 1.0.1 transitive (bench dev-dep only). Production uses
+  #          rand 0.8.6 via solana-sdk.
+  # Residual risk: none in production. Vulnerable code path requires generating
+  #                signing keys with old rand, which only the bench dev-dep links.
+  "RUSTSEC-2026-0097",
+]
