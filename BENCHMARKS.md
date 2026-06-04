@@ -39,6 +39,17 @@ The `bench/` crate exists so that `solana-ledger = "4.0"` (which gates its publi
 
 The workspace's release profile uses `lto = "fat"`, which on macOS fails to link some Solana transitive deps (spl-token confidential-transfer emits bitcode from an LLVM newer than Apple's system `ld` can read). The bench profile is therefore configured at the workspace root with `lto = "off"` and `codegen-units = 16`. That is the profile under which the numbers below were measured. Production release builds still use `lto = "fat"` and will inline the dispatch costs visible here.
 
+## Production build
+
+Two operator-facing knobs are not the default and are worth flipping when you build for deployment:
+
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo build --release --locked
+```
+
+- **`-C target-cpu=native`** lets `reed-solomon-erasure`'s `simd-accel` path codegen against the host's actual ISA (AVX2 / AVX-512 on x86_64, NEON on aarch64) instead of the base x86_64-v1 baseline. Recovery throughput moves measurably on capture-heavy workloads. Skip this only if the build artifact must run on older silicon than the build host.
+- **jemalloc** is the default allocator for the binary (`server` crate, feature `jemalloc`, on by default). The system allocator fragments badly under the `Arc<Transaction>` + `Bytes` fanout pattern. Opt out with `--no-default-features` if you have an external allocator policy.
+
 ## Measurement environment
 
 Numbers below were captured on:

@@ -54,6 +54,12 @@ $EDITOR config.toml
 ./target/release/solana_slipstream -c config.toml
 ```
 
+For deployment builds, set `target-cpu=native` so `reed-solomon-erasure`'s SIMD path codegens against the host ISA rather than the x86_64-v1 baseline. The binary already defaults to jemalloc — see [`BENCHMARKS.md`](BENCHMARKS.md#production-build) for the full reasoning and opt-out flag.
+
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo build --release --locked
+```
+
 You'll know it's alive when log lines like this start scrolling:
 
 ```
@@ -180,6 +186,8 @@ Replay prints a slot-by-slot transaction count, FEC-set census, and the full met
 ## Benchmarks
 
 Microbenchmarks for the decoder hot paths live under `bench/benches/decode.rs` (workspace member `slipstream-bench`). Run with `cargo bench -p slipstream-bench`. Includes a head-to-head against `solana_ledger::shred::layout::get_slot`. See [`BENCHMARKS.md`](BENCHMARKS.md) for what's measured, what isn't, and reference numbers.
+
+No end-to-end latency number is quoted here. Wall-clock NIC-to-subscriber latency depends on hardware, leader proximity, upstream source, and capture method — quoting a single sub-100µs figure without that context would be marketing, not measurement. `BENCHMARKS.md` calls this out explicitly under "Tier 2 — what's missing".
 
 ## Layout
 
