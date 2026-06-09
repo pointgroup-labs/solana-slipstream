@@ -25,10 +25,8 @@ pub mod config;
 #[allow(dead_code)]
 pub mod filter_registry;
 pub mod jito_heartbeat;
-#[allow(dead_code)] // listener is only reachable from the binary entry point
-mod listener;
-#[allow(dead_code)] // ingest-side observability consumed only from the binary crate
-mod listener_metrics;
+pub mod listener;
+pub mod listener_metrics;
 #[allow(dead_code)] // gRPC entry points are consumed from the binary crate
 pub mod server;
 #[allow(dead_code)] // snapshot/summary helpers used only from the binary crate
@@ -54,6 +52,8 @@ pub mod jito_proto {
 pub use config::{Config, JitoSourceConfig, ShredSourceConfig};
 pub use jito_heartbeat::{JitoConfig, JitoHeartbeat};
 pub use server::GrpcServerHandle;
+pub use listener::{ListenerConfig, ShredListener};
+pub use listener_metrics::ListenerMetrics;
 
 pub use solana_slipstream_decoder::DecoderConfig;
 pub use solana_slipstream_decoder::metrics::ShredMetrics;
