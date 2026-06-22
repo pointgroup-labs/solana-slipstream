@@ -215,6 +215,7 @@ pub fn parse_batch(data: &Bytes, metrics: &mut BatchMetrics, now_ns: u64) -> Opt
         slot,
         transactions,
         first_seen_ns: now_ns,
+        fec_first_seen_ns: now_ns,
     })
 }
 

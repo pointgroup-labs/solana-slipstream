@@ -382,6 +382,11 @@ impl FecSet {
             && (self.data_count + self.coding_count) as usize >= self.num_data_shreds as usize
     }
 
+    /// True once Reed-Solomon reconstruct has filled in ≥1 missing data shred for this set
+    pub fn was_recovered(&self) -> bool {
+        self.recovered
+    }
+
     #[allow(dead_code)]
     pub fn missing_data_count(&self) -> usize {
         (self.num_data_shreds - self.data_count) as usize

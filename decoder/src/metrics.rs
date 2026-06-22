@@ -20,6 +20,10 @@ pub struct ShredMetrics {
     pub fec_set_decode_attempts: u64,
     pub fec_set_decode_successes: u64,
     pub fec_set_transactions_extracted: u64,
+    /// Txs decoded from FEC sets that completed using only directly-received DATA shreds
+    pub txs_from_data_shreds: u64,
+    /// Txs decoded from FEC sets that required Reed-Solomon recovery (≥1 data shred was reconstructed from coding shreds) to become complete.
+    pub txs_from_fec_recovery: u64,
     /// `parse_shred` fell back to `data.len()` because `size_field` was invalid.
     /// On Merkle data shreds this risks appending merkle root/proof bytes to the
     /// payload — bump indicates corrupted shreds in the wild.
@@ -71,6 +75,8 @@ impl std::ops::AddAssign for ShredMetrics {
         self.fec_set_decode_attempts += rhs.fec_set_decode_attempts;
         self.fec_set_decode_successes += rhs.fec_set_decode_successes;
         self.fec_set_transactions_extracted += rhs.fec_set_transactions_extracted;
+        self.txs_from_data_shreds += rhs.txs_from_data_shreds;
+        self.txs_from_fec_recovery += rhs.txs_from_fec_recovery;
         self.size_field_fallbacks += rhs.size_field_fallbacks;
         self.fec_set_decode_truncations += rhs.fec_set_decode_truncations;
         self.fec_set_decode_unparseable += rhs.fec_set_decode_unparseable;

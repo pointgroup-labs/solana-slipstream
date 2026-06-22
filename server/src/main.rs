@@ -668,6 +668,13 @@ fn report_metrics(
         server.snapshot().summary(),
         latency.summary(),
     );
+
+    // Decode-source breakdown: txs that came straight from DATA shreds vs txs
+    // that only decoded because Reed-Solomon recovery rebuilt missing shreds.
+    info!(
+        "DECODE_SOURCE | data_shreds={} fec_recovery={}",
+        shred.txs_from_data_shreds, shred.txs_from_fec_recovery,
+    );
 }
 
 fn print_banner() {

@@ -187,6 +187,8 @@ pub struct ShredDecoder {
     metrics: ShredMetrics,
     fec_metrics: FecMetrics,
     fec_sets: AHashMap<FecSetId, FecSet>,
+    /// Nanoseconds since Unix epoch when we first saw any shred (data or coding)
+    fec_first_seen: AHashMap<FecSetId, u64>,
     rs_cache: ReedSolomonCache,
     slot_lookback: Slot,
     batch_count: u64,
@@ -235,6 +237,7 @@ impl ShredDecoder {
             metrics: ShredMetrics::default(),
             fec_metrics: FecMetrics::default(),
             fec_sets: AHashMap::new(),
+            fec_first_seen: AHashMap::new(),
             rs_cache: ReedSolomonCache::new(),
             slot_lookback: 50,
             batch_count: 0,
@@ -380,7 +383,7 @@ impl ShredDecoder {
                 }
                 ParseResult::CodingShred(raw_data) => {
                     if self.fec_enabled {
-                        self.process_coding_shred_inner(raw_data);
+                        self.process_coding_shred_inner(raw_data, now_ns);
                     } else {
                         self.metrics.coding_shreds_skipped += 1;
                     }
@@ -480,6 +483,11 @@ impl ShredDecoder {
             };
             // Guard against underflow from corrupted data.
             if index >= fec_set_index {
+                // Record first-seen for this FEC set. Done even when the FEC set
+                // object doesn't exist yet (no coding shred seen), because this
+                // data shred IS the first shred of the set chronologically.
+                self.fec_first_seen.entry(fec_id).or_insert(now_ns);
+
                 let position = (index - fec_set_index) as u16;
 
                 if let Some(fec_set) = self.fec_sets.get_mut(&fec_id) {
@@ -505,7 +513,7 @@ impl ShredDecoder {
         }
     }
 
-    fn process_coding_shred_inner(&mut self, raw_data: Bytes) {
+    fn process_coding_shred_inner(&mut self, raw_data: Bytes, now_ns: u64) {
         let coding_info = match parse_coding_shred(raw_data) {
             Some(info) => info,
             None => {
@@ -528,6 +536,8 @@ impl ShredDecoder {
             slot: coding_info.slot,
             fec_set_index: coding_info.fec_set_index,
         };
+
+        self.fec_first_seen.entry(fec_id).or_insert(now_ns);
 
         let fec_set = self.fec_sets.entry(fec_id).or_insert_with(|| {
             self.fec_metrics.fec_sets_created += 1;
@@ -812,6 +822,7 @@ impl ShredDecoder {
             slot,
             transactions,
             first_seen_ns,
+            fec_first_seen_ns: first_seen_ns,
         })
     }
 
@@ -1053,6 +1064,8 @@ impl ShredDecoder {
             _ => return,
         };
         let num_data = fec_set.num_data_shreds as u32;
+        // Was this set completed via Reed-Solomon recovery
+        let used_fec_recovery = fec_set.was_recovered();
 
         self.metrics.fec_set_decode_attempts += 1;
 
@@ -1061,6 +1074,11 @@ impl ShredDecoder {
             None => return,
         };
         let first_seen_ns = slot_data.first_seen_ns;
+        let fec_first_seen_ns = self
+            .fec_first_seen
+            .get(&fec_id)
+            .copied()
+            .unwrap_or(first_seen_ns);
         let mut payload = BytesMut::with_capacity(num_data as usize * AVG_PAYLOAD_SIZE);
 
         for i in 0..num_data {
@@ -1147,6 +1165,11 @@ impl ShredDecoder {
         self.fec_decoded_slots.insert(fec_id.slot);
         self.metrics.fec_set_decode_successes += 1;
         self.metrics.fec_set_transactions_extracted += transactions.len() as u64;
+        if used_fec_recovery {
+            self.metrics.txs_from_fec_recovery += transactions.len() as u64;
+        } else {
+            self.metrics.txs_from_data_shreds += transactions.len() as u64;
+        }
 
         debug!(
             "FEC-set decode slot {} fec_set {}: {} txs (low-latency path)",
@@ -1161,6 +1184,7 @@ impl ShredDecoder {
             slot: fec_id.slot,
             transactions,
             first_seen_ns,
+            fec_first_seen_ns,
         });
 
         // RETROACTIVE join: if the successor already arrived earlier (out-of-order
@@ -1268,6 +1292,17 @@ impl ShredDecoder {
         self.metrics.cross_fec_joins_succeeded += 1;
         self.metrics.cross_fec_joined_txs += new_txs.len() as u64;
         self.metrics.fec_set_transactions_extracted += new_txs.len() as u64;
+        // Boundary txs are attributed to the successor set consumed at this hop:
+        // if it needed Reed-Solomon recovery, these txs only exist because of FEC.
+        if self
+            .fec_sets
+            .get(&successor_id)
+            .is_some_and(|s| s.was_recovered())
+        {
+            self.metrics.txs_from_fec_recovery += new_txs.len() as u64;
+        } else {
+            self.metrics.txs_from_data_shreds += new_txs.len() as u64;
+        }
         self.decoded_fec_sets.insert(successor_id);
         self.fec_decoded_slots.insert(successor_id.slot);
 
@@ -1279,10 +1314,18 @@ impl ShredDecoder {
             boundary,
         );
 
+        // The boundary txs were unblocked by `successor_id`'s arrival, so anchor
+        // their FEC-set latency to that set's first shred.
+        let fec_first_seen_ns = self
+            .fec_first_seen
+            .get(&successor_id)
+            .copied()
+            .unwrap_or(first_seen_ns);
         out.push(DecodeResult {
             slot: successor_id.slot,
             transactions: new_txs,
             first_seen_ns,
+            fec_first_seen_ns,
         });
 
         // CHAIN-of-3+: if the joined parse is still truncated, the spanning entry
@@ -1340,6 +1383,8 @@ impl ShredDecoder {
         self.decoded_slots.retain(|slot| *slot >= threshold);
 
         self.fec_sets.retain(|fec_id, _| fec_id.slot >= threshold);
+        self.fec_first_seen
+            .retain(|fec_id, _| fec_id.slot >= threshold);
 
         self.decoded_fec_sets
             .retain(|fec_id| fec_id.slot >= threshold);
