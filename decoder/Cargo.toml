@@ -22,6 +22,12 @@ solana-sdk = { workspace = true }
 subtle = { workspace = true }
 tokio = { workspace = true }
 
+# libc backs `pin_worker_to_core` (sched_setaffinity), compiled only under
+# `#[cfg(target_os = "linux")]`. Scoping the dep to the linux target keeps the
+# crate libc-free on every other platform.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+
 # Pcap is dev-only — the differential test (tests/sia_compat.rs) reads
 # tmp/shreds*.pcap to validate that swapping Reed-Solomon backends doesn't
 # silently corrupt recovered shreds. Production never reads pcap files.

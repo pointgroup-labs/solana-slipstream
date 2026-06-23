@@ -87,22 +87,33 @@ impl AfXdpReceiver {
             iface, num_queues, num_workers
         );
 
-        let mut handles = Vec::with_capacity(num_queues as usize);
+        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(num_queues as usize);
 
         for queue_id in 0..num_queues {
-            let queue = QueueState::setup(iface, queue_id)?;
-            let worker_senders = worker_senders.clone();
-            let exit = exit.clone();
-            let metrics = metrics.clone();
+            let started = QueueState::setup(iface, queue_id).and_then(|queue| {
+                let worker_senders = worker_senders.clone();
+                let exit = exit.clone();
+                let metrics = metrics.clone();
+                thread::Builder::new()
+                    .name(format!("afxdp-rx-{queue_id}"))
+                    .spawn(move || {
+                        pin_thread_to_core(queue_id as usize);
+                        receiver_loop(queue, worker_senders, num_workers, exit, metrics);
+                    })
+            });
 
-            let handle = thread::Builder::new()
-                .name(format!("afxdp-rx-{queue_id}"))
-                .spawn(move || {
-                    pin_thread_to_core(queue_id as usize);
-                    receiver_loop(queue, worker_senders, num_workers, exit, metrics);
-                })?;
-
-            handles.push(handle);
+            match started {
+                Ok(handle) => handles.push(handle),
+                Err(e) => {
+                    // No partial start: stop and join the queues already running
+                    // before surfacing the error to the caller.
+                    exit.store(true, Ordering::SeqCst);
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                    return Err(e);
+                }
+            }
         }
 
         Ok(Self { handles, exit })
@@ -134,14 +145,15 @@ const UMEM_FRAME_SIZE: u64 = 4096;
 const UMEM_FRAME_COUNT: u64 = 2048;
 const UMEM_LEN: usize = (UMEM_FRAME_SIZE * UMEM_FRAME_COUNT) as usize;
 
-/// Owns the UMEM allocation and the ring handles for one RX queue. The `_area`
-/// box must not be dropped before the rings: the kernel holds pointers into it.
+/// Owns the UMEM allocation and the ring handles for one RX queue. Field order is
+/// drop order: `_area` is declared LAST so the backing store the kernel holds
+/// pointers into is freed only after every ring/UMEM handle that references it.
 struct QueueState {
     queue_id: u32,
-    _area: Box<UmemArea>,
     umem: Umem,
     device: xdpilone::DeviceQueue,
     rx: xdpilone::RingRx,
+    _area: Box<UmemArea>,
 }
 
 // Safety: `Umem` is `!Send` only because it holds a `NonNull<[u8]>` into the
