@@ -143,6 +143,12 @@ struct Args {
     /// saturation to measure steady-state latency rather than queue buildup.
     #[arg(long, default_value = "50000")]
     bench_rate: u64,
+
+    /// Run the loopback bench in run-to-completion mode: the receiver thread
+    /// decodes inline (no worker channel, no parking) so the A/B isolates the
+    /// cross-thread handoff's tail-latency cost.
+    #[arg(long)]
+    bench_rtc: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -162,6 +168,9 @@ fn main() -> anyhow::Result<()> {
     }
 
     if let Some(pcap_path) = &args.bench_loopback {
+        if args.bench_rtc {
+            return run_loopback_bench_rtc(pcap_path, args.bench_rate);
+        }
         return run_loopback_bench(pcap_path, args.bench_rate, args.decoder_threads);
     }
 
@@ -497,15 +506,79 @@ fn run_replay_shreds(
     Ok(())
 }
 
+fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// Probe a free ephemeral loopback port, then hand it back for (re)bind.
+fn free_loopback_addr() -> anyhow::Result<std::net::SocketAddr> {
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let port = probe.local_addr()?.port();
+    Ok(format!("127.0.0.1:{port}").parse().expect("loopback addr"))
+}
+
+/// Fire `packets` at `bind_addr` over UDP in bursts of 32, paced to approximate
+/// `rate_pps`, so the bench measures steady-state latency rather than recv-buffer
+/// saturation. Returns (sent, elapsed).
+fn send_pcap_paced(
+    packets: &[bytes::Bytes],
+    bind_addr: std::net::SocketAddr,
+    rate_pps: u64,
+) -> anyhow::Result<(u64, std::time::Duration)> {
+    use std::time::{Duration, Instant};
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let burst = 32usize;
+    let burst_interval = Duration::from_nanos(burst as u64 * 1_000_000_000 / rate_pps.max(1));
+    let start = Instant::now();
+    let mut sent = 0u64;
+    for chunk in packets.chunks(burst) {
+        let t = Instant::now();
+        for pkt in chunk {
+            if sender.send_to(pkt.as_ref(), bind_addr).is_ok() {
+                sent += 1;
+            }
+        }
+        if let Some(rem) = burst_interval.checked_sub(t.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    Ok((sent, start.elapsed()))
+}
+
+/// Print recv→emit latency percentiles (µs) for a labelled bench run.
+fn report_bench_latency(label: &str, mut latency: Vec<u64>) {
+    if latency.is_empty() {
+        warn!("[{label}] no recv→emit latency samples (no txs decoded — check pcap/rate)");
+        return;
+    }
+    latency.sort_unstable();
+    let pct = |p: f64| -> u64 {
+        let idx = ((p / 100.0) * (latency.len() - 1) as f64).round() as usize;
+        latency[idx.min(latency.len() - 1)]
+    };
+    info!(
+        "[{label}] recv→emit latency (µs): min={} p50={} p90={} p99={} p99.9={} max={} (n={})",
+        latency[0],
+        pct(50.0),
+        pct(90.0),
+        pct(99.0),
+        pct(99.9),
+        latency[latency.len() - 1],
+        latency.len(),
+    );
+}
+
 /// Replay a pcap over `127.0.0.1` through the live listener→worker→emit
 /// pipeline and report recv→emit latency percentiles. Measures the software
 /// latency stack (recv stamp, channel, decode, emit) end-to-end; only the
 /// NIC-ingress slice differs from production (loopback has none).
 fn run_loopback_bench(pcap_path: &str, rate_pps: u64, num_workers: usize) -> anyhow::Result<()> {
-    use std::net::{SocketAddr, UdpSocket};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    info!("=== LOOPBACK LATENCY BENCH ===");
+    info!("=== LOOPBACK LATENCY BENCH (channel) ===");
     let packets = replay::read_pcap_packets(pcap_path)?;
     if packets.is_empty() {
         anyhow::bail!("pcap '{}' yielded no usable packets", pcap_path);
@@ -530,20 +603,14 @@ fn run_loopback_bench(pcap_path: &str, rate_pps: u64, num_workers: usize) -> any
     let decoder = ParallelDecoder::new(num_workers, 512, exit.clone(), emitters);
     let worker_senders = decoder.worker_senders().to_vec();
 
-    // Bind the listener to a free loopback port (probe :0, reuse the port).
-    let probe = UdpSocket::bind("127.0.0.1:0")?;
-    let port = probe.local_addr()?.port();
-    drop(probe);
-    let bind_addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("loopback addr");
-
+    let bind_addr = free_loopback_addr()?;
     let listener_metrics = Arc::new(ListenerMetrics::new());
-    let listener_config = listener::ListenerConfig {
-        bind_addr,
-        num_threads: 1,
-        ..Default::default()
-    };
     let listener = ShredListener::new(
-        listener_config,
+        listener::ListenerConfig {
+            bind_addr,
+            num_threads: 1,
+            ..Default::default()
+        },
         worker_senders,
         num_workers,
         exit.clone(),
@@ -552,37 +619,18 @@ fn run_loopback_bench(pcap_path: &str, rate_pps: u64, num_workers: usize) -> any
 
     // Let the receiver finish binding before the first packet.
     std::thread::sleep(Duration::from_millis(150));
-
-    // Paced sender: bursts of 32 spaced to approximate `rate_pps`, so we measure
-    // steady-state latency rather than recv-buffer saturation.
-    let sender = UdpSocket::bind("127.0.0.1:0")?;
-    let burst = 32usize;
-    let burst_interval = Duration::from_nanos(burst as u64 * 1_000_000_000 / rate_pps.max(1));
-    let send_start = Instant::now();
-    let mut sent = 0u64;
-    for chunk in packets.chunks(burst) {
-        let t = Instant::now();
-        for pkt in chunk {
-            if sender.send_to(pkt.as_ref(), bind_addr).is_ok() {
-                sent += 1;
-            }
-        }
-        if let Some(rem) = burst_interval.checked_sub(t.elapsed()) {
-            std::thread::sleep(rem);
-        }
-    }
-    let send_elapsed = send_start.elapsed();
+    let (sent, elapsed) = send_pcap_paced(&packets, bind_addr, rate_pps)?;
     info!(
         "Sent {} packets in {:.2?} ({:.0} pps actual)",
         sent,
-        send_elapsed,
-        sent as f64 / send_elapsed.as_secs_f64().max(1e-9)
+        elapsed,
+        sent as f64 / elapsed.as_secs_f64().max(1e-9)
     );
 
     // Settle, then collect once: per-run latency samples are few (~one per FEC
     // set) and well under the tracker's ring, so a single drain captures them.
     std::thread::sleep(Duration::from_millis(750));
-    let (shred, fec, _slots, _fecsets, _high, mut latency) = decoder.collect_metrics();
+    let (shred, fec, _slots, _fecsets, _high, latency) = decoder.collect_metrics();
 
     exit.store(true, Ordering::SeqCst);
     listener.shutdown();
@@ -590,34 +638,102 @@ fn run_loopback_bench(pcap_path: &str, rate_pps: u64, num_workers: usize) -> any
 
     let snap = listener_metrics.snapshot();
     let txs = shred.transactions_extracted + shred.fec_set_transactions_extracted;
-    info!("--- results ---");
     info!(
-        "listener: {} | shreds_added={} txs={} fec_recovered_sets={}",
+        "[channel] listener: {} | shreds_added={} txs={} fec_recovered_sets={}",
         snap.summary(),
         shred.shreds_added,
         txs,
-        fec.recovery_successes
+        fec.recovery_successes,
     );
-    if latency.is_empty() {
-        warn!("no recv→emit latency samples (no txs decoded — check pcap/rate)");
-        return Ok(());
-    }
-    latency.sort_unstable();
-    let pct = |p: f64| -> u64 {
-        let idx = ((p / 100.0) * (latency.len() - 1) as f64).round() as usize;
-        latency[idx.min(latency.len() - 1)]
-    };
     info!(
-        "recv→emit latency (µs): min={} p50={} p90={} p99={} p99.9={} max={} (n={})",
-        latency[0],
-        pct(50.0),
-        pct(90.0),
-        pct(99.0),
-        pct(99.9),
-        latency[latency.len() - 1],
-        latency.len(),
+        "[channel] fec_set: attempts={} ok={} trunc={} unparseable={} | joins ok={} txs={} | full_slot={}",
+        shred.fec_set_decode_attempts,
+        shred.fec_set_decode_successes,
+        shred.fec_set_decode_truncations,
+        shred.fec_set_decode_unparseable,
+        shred.cross_fec_joins_succeeded,
+        shred.cross_fec_joined_txs,
+        shred.legacy_full_slot_decodes,
+    );
+    report_bench_latency("channel", latency);
+    Ok(())
+}
+
+/// Run-to-completion variant: a single receiver thread owns the `ShredDecoder`
+/// and decodes inline on recv — no worker channel, no cross-thread handoff, no
+/// parking-for-dispatch. A/B against `run_loopback_bench` isolates the handoff's
+/// tail-latency cost. Single-threaded (no slot partitioning) — a latency probe,
+/// not a throughput config.
+fn run_loopback_bench_rtc(pcap_path: &str, rate_pps: u64) -> anyhow::Result<()> {
+    use std::net::UdpSocket;
+    use std::time::Duration;
+
+    info!("=== LOOPBACK LATENCY BENCH (run-to-completion) ===");
+    let packets = replay::read_pcap_packets(pcap_path)?;
+    if packets.is_empty() {
+        anyhow::bail!("pcap '{}' yielded no usable packets", pcap_path);
+    }
+    info!("Loaded {} packets; target {} pps", packets.len(), rate_pps);
+
+    let bind_addr = free_loopback_addr()?;
+    let exit = Arc::new(AtomicBool::new(false));
+    let recv_exit = exit.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u64>>();
+
+    let recv = std::thread::Builder::new()
+        .name("rtc-recv".into())
+        .spawn(move || {
+            let sock = match UdpSocket::bind(bind_addr) {
+                Ok(s) => s,
+                Err(e) => {
+                    error!("rtc bind failed: {e}");
+                    return;
+                }
+            };
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
+            let mut decoder = ShredDecoder::new();
+            let mut latency = LatencyTracker::new();
+            let mut buf = vec![0u8; 65536];
+            loop {
+                match sock.recv(&mut buf) {
+                    Ok(size) if size >= 64 => {
+                        let arrival_ns = now_ns();
+                        let pkt = bytes::Bytes::copy_from_slice(&buf[..size]);
+                        for r in
+                            decoder.process_packets_arrival(std::slice::from_ref(&pkt), arrival_ns)
+                        {
+                            latency.record_from_ns(r.first_seen_ns);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        if recv_exit.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(latency.drain_samples());
+        })?;
+
+    std::thread::sleep(Duration::from_millis(150));
+    let (sent, elapsed) = send_pcap_paced(&packets, bind_addr, rate_pps)?;
+    info!(
+        "Sent {} packets in {:.2?} ({:.0} pps actual)",
+        sent,
+        elapsed,
+        sent as f64 / elapsed.as_secs_f64().max(1e-9)
     );
 
+    std::thread::sleep(Duration::from_millis(750));
+    exit.store(true, Ordering::SeqCst);
+    let _ = recv.join();
+    let latency = rx.recv().unwrap_or_default();
+    report_bench_latency("rtc", latency);
     Ok(())
 }
 
