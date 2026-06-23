@@ -332,7 +332,7 @@ impl ShredDecoder {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        self.process_packets_inner(packets, arrival_ns);
+        self.process_packets_inner(packets, arrival_ns, true);
 
         // batch_results are already fully decoded by process_packets_inner.
         let mut results = std::mem::take(&mut self.batch_results);
@@ -380,7 +380,7 @@ impl ShredDecoder {
         packets: &[Bytes],
         arrival_ns: u64,
     ) -> Vec<DecodeResult> {
-        self.process_packets_inner(packets, arrival_ns);
+        self.process_packets_inner(packets, arrival_ns, true);
 
         let mut results = std::mem::take(&mut self.batch_results);
 
@@ -427,7 +427,7 @@ impl ShredDecoder {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        self.process_packets_inner(packets, arrival_ns);
+        self.process_packets_inner(packets, arrival_ns, false);
 
         let mut updated = std::mem::take(&mut self.updated_slots);
         let mut results = Vec::new();
@@ -451,7 +451,7 @@ impl ShredDecoder {
     /// `arrival_ns` is the wall-clock nanoseconds at which the earliest packet
     /// arrived — stamped at recv time by the live listener, or at call time by
     /// the replay/bench paths.
-    fn process_packets_inner(&mut self, packets: &[Bytes], arrival_ns: u64) {
+    fn process_packets_inner(&mut self, packets: &[Bytes], arrival_ns: u64, decode_inline: bool) {
         // Defensive: take() at end of previous call already leaves them empty.
         self.updated_slots.clear();
         self.updated_fec_sets.clear();
@@ -489,6 +489,19 @@ impl ShredDecoder {
                     self.metrics.parse_errors += 1;
                 }
             };
+
+            // P1: emit FEC sets this packet completed before the rest of the batch
+            // parses. Only directly-complete sets (all data shreds present) reach
+            // `completed_fec_sets` mid-loop — recovery runs at batch-end — so
+            // assembly succeeds and decode call-order (cross-FEC joins) is unchanged.
+            if decode_inline && !self.disable_fec_set_path && !self.completed_fec_sets.is_empty() {
+                let completed = std::mem::take(&mut self.completed_fec_sets);
+                let mut out = Vec::new();
+                for fec_id in completed {
+                    self.try_decode_fec_set(fec_id, &mut out, arrival_ns);
+                }
+                self.batch_results.append(&mut out);
+            }
         }
 
         if self.fec_enabled {
