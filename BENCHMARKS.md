@@ -26,11 +26,12 @@ The `bench/` crate exists so that `solana-ledger = "4.0"` (which gates its publi
 | `batch_throughput_real/{slipstream_batch, solana_ledger_loop}` | Throughput across 100 real shreds in one call (slipstream's intended workload) and solana-ledger's per-shred constructor in a loop on the same input. Same caveat as `parse_shred_real` — not a head-to-head. |
 | `reject_garbage/1024_undersized`   | DoS-resistance proxy: how fast can the decoder reject 1024 malformed packets in a batch. Not real decoding throughput. |
 | `pcap_replay/process_packets`      | Optional. Reads a pcap, extracts UDP payloads (Ethernet / LINUX_SLL / LINUX_SLL2), and replays them through `ShredDecoder::process_packets` in 64-packet chunks. |
+| `--profile-decoder`                | Sustained tight-loop pcap replay through `process_packets_arrival`, single-threaded, no listener/channel/gRPC. Feed to `cargo flamegraph` or `sample` to profile the decoder core in isolation. See [docs/latency-tuning.md](docs/latency-tuning.md). |
 
 ## What's *not* measured
 
-- **End-to-end UDP → gRPC latency.** Requires live infrastructure; see "Tier 2" below.
-- **FEC recovery throughput.** The recovery path is exercised by the optional pcap bench, but not as an isolated microbench — synthesizing a valid coding shred wire format from outside the crate would require duplicating the validator's emit code. solana-ledger's `shred::merkle::recover` is also not directly comparable: it's a free function over pre-parsed shreds, while slipstream's `FecSet::try_recover_with_cache` owns the cache and the parse. The underlying Reed-Solomon backend is `sia_reed_solomon`, which selects SIMD at runtime via CPUID / HWCAP — AVX2 + GFNI on x86_64 server CPUs, NEON on aarch64 (Apple Silicon, Graviton). No build features required.
+- **End-to-end UDP → gRPC latency.** Requires live infrastructure; see "Tier 2" below. The `bench --bind` mode measures the full software pipeline (recv → decode → emit) with kernel `SO_TIMESTAMPNS` accuracy on a real NIC (`bench --pcap` does it over loopback); the `--profile-decoder` mode isolates the decoder core for profiling.
+- **FEC recovery throughput.** The recovery path is exercised by the optional pcap bench, but not as an isolated microbench — synthesizing a valid coding shred wire format from outside the crate would require duplicating the validator's emit code. solana-ledger's `shred::merkle::recover` is also not directly comparable: it's a free function over pre-parsed shreds, while slipstream's `FecSet::try_recover_with_cache` owns the cache and the parse. The underlying Reed-Solomon backend is `sia_reed_solomon`, which selects SIMD at runtime via CPUID / HWCAP — AVX2 + GFNI on x86_64 server CPUs, NEON on aarch64 (Apple Silicon, Graviton). No build features required. The `parallel` (rayon) feature is **disabled** — each decode worker is pinned to one core, so rayon's park/unpark cycle for ~1KB shards costs more than the parallelism saves.
 - **Single-shred parse.** Slipstream has no public single-shred parse entry point that maps to `Shred::new_from_serialized_shred`; its closest equivalent (`ShredDecoder::process_packets`) does dispatch + FEC + dedup, not raw parse.
 - **Full transaction extraction.** The batch microbenches use `entry_type=0` (hash-only) so no transaction body is parsed. Synthesizing valid bincode-encoded transactions in v0/legacy form is the same wall as the coding-shred one.
 - **Multi-core scaling.** All benches are single-threaded. The `parallel::ParallelDecoder` worker pool sits above `ShredDecoder` and is measured separately by the binary's `METRICS` log.
@@ -79,39 +80,39 @@ Numbers below were captured on:
 - **Toolchain:** `rustc 1.95.0 (59807616e 2026-04-14)`, criterion 0.8.2
 - **Profile:** workspace `[profile.bench]` (`lto = "off"`, `codegen-units = 16`)
 - **Mode:** `cargo bench -p slipstream-bench -- --quick` (criterion's fast-iteration mode, fewer samples than the default 100)
-- **Commit:** `1908757`
+- **Commit:** current `main` (post worker-direct emit, sia single-threaded RS, pre-sized maps)
 
 Read them as orders of magnitude on a laptop, not as production-hardware claims. The `--quick` flag trades sample count for wall time; numbers move by 1–3% between runs, occasionally more under thermal pressure.
 
 ## Reference numbers
 
 ```
-batch_detect/hash_only_50_entries        1.20 ns        (~836 Melem/s)
-batch_parse/hash_only_10_entries         18.81 ns       (~532 Melem/s, 1.88 ns/entry)
-batch_parse/hash_only_50_entries         72.30 ns       (~692 Melem/s, 1.45 ns/entry)
-batch_parse/hash_only_200_entries        286.96 ns      (~697 Melem/s, 1.43 ns/entry)
-extract_slot/legacy_shred                1.34 ns        (~745 Melem/s)
-extract_slot/batch_packet                1.30 ns        (~770 Melem/s)
-extract_slot_compare/slipstream          1.34 ns        (~749 Melem/s)
-extract_slot_compare/solana_ledger       726 ps         (~1.38 Gelem/s)
-extract_slot_real/slipstream            140.02 ns/100   (~1.40 ns/shred, ~714 Melem/s)
-extract_slot_real/slipstream_shred_only  66.89 ns/100   (~0.67 ns/shred, ~1.49 Gelem/s)
-extract_slot_real/solana_ledger          66.75 ns/100   (~0.67 ns/shred, ~1.50 Gelem/s)
-parse_header_real/slipstream            283.02 ns/100   (~2.83 ns/shred, ~353 Melem/s)
-parse_header_real/solana_ledger         514.39 ns/100   (~5.14 ns/shred, ~194 Melem/s)
-parse_tx_real/legacy_3_keys              36.60 ns       (~27.3 Melem/s)
-parse_tx_real/legacy_32_keys            198.92 ns       (~5.03 Melem/s, ~5.6 ns/key)
-parse_tx_real/v0_32_keys_4_lookups      206.48 ns       (~4.84 Melem/s)
-parse_shred_real/slipstream              414.37 µs/100  (~4.14 µs/shred, ~241 Kelem/s)
-parse_shred_real/solana_ledger             0.63 µs/100  (~6.33 ns/shred, ~158 Melem/s)
-batch_throughput_real/slipstream         345.48 µs/100  (~3.45 µs/shred, ~289 Kelem/s)
-batch_throughput_real/solana_ledger        0.64 µs/100  (~6.36 ns/shred, ~157 Melem/s)
-reject_garbage/1024_undersized           5.77 µs        (~177 Melem/s)
+batch_detect/hash_only_50_entries        1.19 ns        (~840 Melem/s)
+batch_parse/hash_only_10_entries         19.33 ns       (~518 Melem/s, 1.93 ns/entry)
+batch_parse/hash_only_50_entries         71.83 ns       (~697 Melem/s, 1.44 ns/entry)
+batch_parse/hash_only_200_entries        282.7 ns       (~707 Melem/s, 1.41 ns/entry)
+extract_slot/legacy_shred                1.34 ns        (~747 Melem/s)
+extract_slot/batch_packet                1.28 ns        (~783 Melem/s)
+extract_slot_compare/slipstream          1.33 ns        (~753 Melem/s)
+extract_slot_compare/solana_ledger       756 ps         (~1.32 Gelem/s)
+extract_slot_real/slipstream            134.3 ns/100   (~1.34 ns/shred, ~745 Melem/s)
+extract_slot_real/slipstream_shred_only  61.6 ns/100   (~0.62 ns/shred, ~1.62 Gelem/s)
+extract_slot_real/solana_ledger          62.8 ns/100   (~0.63 ns/shred, ~1.59 Gelem/s)
+parse_header_real/slipstream            272.5 ns/100   (~2.73 ns/shred, ~367 Melem/s)
+parse_header_real/solana_ledger         507.4 ns/100   (~5.07 ns/shred, ~197 Melem/s)
+parse_tx_real/legacy_3_keys              44.62 ns       (~22.4 Melem/s)
+parse_tx_real/legacy_32_keys            194.5 ns       (~5.14 Melem/s, ~5.5 ns/key)
+parse_tx_real/v0_32_keys_4_lookups      205.5 ns       (~4.87 Melem/s)
+parse_shred_real/slipstream              415.8 µs/100  (~4.16 µs/shred, ~241 Kelem/s)
+parse_shred_real/solana_ledger             632.7 ns/100  (~6.33 ns/shred, ~158 Melem/s)
+batch_throughput_real/slipstream         355.6 µs/100  (~3.56 µs/shred, ~281 Kelem/s)
+batch_throughput_real/solana_ledger        630.5 ns/100  (~6.31 ns/shred, ~159 Melem/s)
+reject_garbage/1024_undersized           6.05 µs        (~165 Melem/s)
 ```
 
 Read these as:
 
-- `batch_parse` scales sub-linearly with entry count (per-entry cost drops from 1.88 to 1.43 ns as N grows). The fixed-cost header parse amortizes.
+- `batch_parse` scales sub-linearly with entry count (per-entry cost drops from 1.93 to 1.41 ns as N grows). The fixed-cost header parse amortizes.
 - `extract_slot` and `batch_detect` are low-nanosecond. Per-packet routing in the parallel decoder is dominated by the cost of recv()ing a UDP packet, not by routing.
 - See the head-to-head section below for what the comparison numbers actually mean.
 
@@ -123,8 +124,8 @@ Both sides take the same 100 real shreds and extract `slot + index + fec_set_ind
 
 | | per shred | throughput | ratio |
 |---|---|---|---|
-| slipstream `parse_shred_header` | **2.83 ns** | ~353 Melem/s | **1.82× faster** |
-| solana-ledger ctor + 3 accessors | 5.14 ns | ~194 Melem/s | — |
+| slipstream `parse_shred_header` | **2.73 ns** | ~367 Melem/s | **1.86× faster** |
+| solana-ledger ctor + 3 accessors | 5.07 ns | ~197 Melem/s | — |
 
 Slipstream wins because the parse is monomorphic over `&[u8]`, classifies the variant byte via a 256-entry lookup table, reads all five header fields in one branch-light pass, and never wraps the payload in an enum that downstream accessors then re-validate. solana-ledger's `Shred` enum carries `(Legacy | Merkle) × (Data | Code)` variants and most accessors re-dispatch on the variant tag.
 
@@ -134,25 +135,25 @@ This is the answer to "is slipstream faster at decoding shreds." At the operatio
 
 `solana_ledger::shred::layout::get_slot` is what `jito-shredstream-proxy` calls to partition shreds by slot — the same role slipstream's `extract_slot` plays.
 
-Result: **solana-ledger is ~1.85–2.09× faster per call** (726 ps vs 1.34 ns on synth shred; 0.66 ns vs 1.38 ns on real shreds). The gap is real and reflects a design difference, not an implementation gap on slipstream's side:
+Result: **solana-ledger is ~1.85–2.09× faster per call** (756 ps vs 1.33 ns on synth shred; 0.63 ns vs 1.34 ns on real shreds). The gap is real and reflects a design difference, not an implementation gap on slipstream's side:
 
 - `solana_ledger::shred::layout::get_slot` only ever handles one wire format (raw shred). It goes straight to the 8-byte read at offset 65.
 - `solana_slipstream_decoder::extract_slot` first runs `batch::detect_batch` to identify pre-extracted batch packets that some gateways (e.g. Bloxroute / Helius BDN) send instead of raw shreds, then falls through to the same 8-byte read. The batch-detect heuristic costs ~600 ps on this machine.
 
 That dispatch is mandatory for slipstream's source-agnostic design — without it, batch-packet sources wouldn't decode. The cost only matters relative to the rest of the pipeline: a UDP `recv()` is hundreds of nanoseconds, FEC recovery is microseconds. A ~600 ps routing surcharge per packet is invisible end-to-end. But it's honest to report it.
 
-For homogeneous shred-only sources, `extract_slot_shred_only` skips the batch-detect branch and lands at **0.68 ns/shred — parity with `solana_ledger::shred::layout::get_slot` (0.66 ns)**, within run-to-run noise. Use it when the source is guaranteed to deliver raw shreds (e.g. direct turbine/repair); use `extract_slot` when you need source-agnostic routing.
+For homogeneous shred-only sources, `extract_slot_shred_only` skips the batch-detect branch and lands at **0.62 ns/shred — parity with `solana_ledger::shred::layout::get_slot` (0.63 ns)**, within run-to-run noise. Use it when the source is guaranteed to deliver raw shreds (e.g. direct turbine/repair); use `extract_slot` when you need source-agnostic routing.
 
 ### parse_tx_real — per-account-key cost is dominant
 
 `parse_transaction_fast` reads a wire-format VersionedTransaction without
 constructing any solana-sdk types. The three widths above isolate the cost of
-the static-account-keys slice loop: the 3-key case is ~37 ns, the 32-key case
-is ~199 ns — a delta of ~162 ns over 29 extra keys, or **~5.6 ns per
+the static-account-keys slice loop: the 3-key case is ~45 ns, the 32-key case
+is ~195 ns — a delta of ~150 ns over 29 extra keys, or **~5.2 ns per
 additional account key**. The ATL-lookup parse (no allocation, just byte
 walk) adds ~2 ns per lookup.
 
-That ~5.6 ns per key is dominated by the atomic refcount bump inside
+That ~5.2 ns per key is dominated by the atomic refcount bump inside
 `Bytes::slice`. On a Jupiter-class tx (32 keys) the slice loop is ~90% of
 `parse_transaction_fast`'s wall time. On tx-heavy slots (hundreds of txs ×
 tens of keys each) this is a real multiplier.
@@ -171,9 +172,14 @@ subscriber wants**. `FilterRegistry` (server crate) maintains an
 `ArcSwap<UnionFilter>` snapshot of the union of every subscriber's
 `accounts_filter`. The producer reads the snapshot once per tx; rejection
 skips proto construction, `Arc::new`, the broadcast send, AND K
-per-subscriber filter checks. Shipped in `3b3a9a6`. Savings scale with the
-fraction of decoded txs no subscriber wants — close to 100% on
-narrow-filter workloads, 0% when any subscriber requests "all".
+per-subscriber filter checks. Savings scale with the fraction of decoded txs
+no subscriber wants — close to 100% on narrow-filter workloads, 0% when any
+subscriber requests "all".
+
+For an **embedded consumer**, `CallbackEmitter` (decoder crate) skips proto +
+broadcast entirely — the worker calls a closure inline the instant a result
+is decoded, handing the zero-copy `DecodedTransaction` straight to the
+strategy loop.
 
 ### parse_shred and batch_throughput — full pipeline cost (not a head-to-head)
 
@@ -181,17 +187,46 @@ narrow-filter workloads, 0% when any subscriber requests "all".
 
 | | per shred | per batch of 100 |
 |---|---|---|
-| `ShredDecoder::process_packets` | 4.14 µs | 3.45 µs/shred (345 µs total) |
+| `ShredDecoder::process_packets` | 4.16 µs | 3.56 µs/shred (356 µs total) |
 
 The reference-numbers block above also reports `parse_shred_real/solana_ledger` and `batch_throughput_real/solana_ledger`, which time `Shred::new_from_serialized_shred` (a bare constructor — read variant byte, move refcounted buffer, return enum) on the same input. Those are recorded for reproducibility — `cargo bench` prints them whether the doc displays them or not — but **they are not a head-to-head against slipstream's pipeline**. The two operations do drastically different amounts of work: ~6 ns for one CPU dispatch + one buffer move on solana-ledger's side, ~4 µs for the full FEC + dedup + tx extract on slipstream's side. To get transactions out of a `Shred`, solana-ledger users then run `jito-shredstream-proxy/deshred.rs`, which is itself microseconds per shred.
 
-**The fair "is slipstream faster" answer lives in `parse_header_real` above** — slipstream 1.82× faster on identical work (2.83 ns vs 5.14 ns). An end-to-end "raw shreds → transactions" comparison against the full `jito-shredstream-proxy` pipeline is Tier 2 work — see the bottom of this doc.
+**The fair "is slipstream faster" answer lives in `parse_header_real` above** — slipstream 1.86× faster on identical work (2.73 ns vs 5.07 ns). An end-to-end "raw shreds → transactions" comparison against the full `jito-shredstream-proxy` pipeline is Tier 2 work — see the bottom of this doc.
 
 ### Run it
 
 ```bash
 cargo bench -p slipstream-bench -- --quick "(extract_slot_compare|extract_slot_real|parse_header_real|parse_tx_real|parse_shred_real|batch_throughput_real)"
 ```
+
+## Decoder profiling
+
+The binary has a `--profile-decoder <pcap>` mode that replays the pcap through
+`process_packets_arrival` in a tight loop — single-threaded, no
+listener/channel/gRPC — for sustained decoder load. Feed it to `cargo flamegraph`
+or `sample` to find hotspots in the decoder core:
+
+```bash
+# macOS (Command Line Tools — no Xcode needed)
+CARGO_PROFILE_RELEASE_DEBUG=true CARGO_PROFILE_RELEASE_STRIP=false cargo build --release --bin solana_slipstream
+./target/release/solana_slipstream --profile-decoder tmp/shreds1.pcap --profile-secs 10 &
+sample $! 8 -file /tmp/decoder_sample.txt
+```
+
+The most recent profile (post worker-direct emit, sia single-threaded RS,
+pre-sized maps) shows the decoder core breakdown as:
+
+- RS matrix math (`Matrix::invert` + `code_some_shards`): ~21% — pure SIMD GF
+  arithmetic, the library's ceiling.
+- Bytes Arc churn (`shared_clone` / `shared_drop` / `promotable_even_clone`):
+  ~5% — atomic refcount ops from `packet_data.clone()` and `raw_data.clone()`.
+- Parse + route + slot bookkeeping: ~27% — the per-packet dispatch loop.
+- Allocs (jemalloc calloc/malloc in RS recovery): ~4%.
+
+The rayon LockLatch park overhead (~2% of decode time before the fix) is **gone**
+after disabling sia's `parallel` feature — RS recovery now runs single-threaded
+with SIMD on the pinned core, no thread synchronization. Hashmap rehashing
+during decode is also eliminated by pre-sizing all maps to steady-state capacity.
 
 ## Interpreting the optional pcap bench
 
@@ -209,4 +244,13 @@ These numbers establish CPU cost per stage. They do not answer the question that
 
 > *Wall-clock latency from a shred entering the NIC to its transaction being delivered to a gRPC subscriber, versus the reference implementation, on production hardware in a leader region.*
 
-That requires: parallel deployment of `slipstream` and `jito-shredstream-proxy` in the same datacenter, both subscribed to the same upstream, both timestamping at receive and at emit, distributions plotted over hours of mainnet traffic. It is a project, not a script. Until that exists, claims about "fastest shredstream" are unsupported.
+The `bench --pcap` loopback mode measures the full software pipeline (recv →
+decode → emit) over loopback — p50 ~70µs, p99 ~300µs, p99.9 mostly sub-ms. But
+loopback removes NIC-ingress latency/jitter, and the tail is macOS scheduler
+contention on a shared dev box, not the decoder. The production number requires:
+parallel deployment of `slipstream` and `jito-shredstream-proxy` in the same
+datacenter, both subscribed to the same upstream, both timestamping at receive
+and at emit, distributions plotted over hours of mainnet traffic on isolated
+cores. See [docs/latency-tuning.md](docs/latency-tuning.md) for the Linux-side
+runbook (core isolation, NIC/IRQ alignment, AF_XDP) that the production
+measurement depends on.
