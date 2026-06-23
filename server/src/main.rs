@@ -38,6 +38,9 @@ mod replay;
 mod server;
 mod server_metrics;
 
+#[cfg(all(target_os = "linux", feature = "afxdp"))]
+mod afxdp;
+
 mod proto {
     pub use solana_slipstream_proto::slipstream::*;
 }
@@ -149,6 +152,28 @@ struct Args {
     /// cross-thread handoff's tail-latency cost.
     #[arg(long)]
     bench_rtc: bool,
+
+    /// Profile the decoder core: replay the pcap through
+    /// `process_packets_arrival` in a tight loop for `--profile-secs` seconds,
+    /// single-threaded, no listener/channel/gRPC. Feed to `cargo flamegraph`
+    /// to see where the decoder spends its time.
+    #[arg(long)]
+    profile_decoder: Option<String>,
+
+    /// Duration in seconds for `--profile-decoder`. Default 5.
+    #[arg(long, default_value = "5")]
+    profile_secs: u64,
+
+    /// AF_XDP ingest: bind this interface instead of the UDP listener. Requires
+    /// an XDP program + RSS steering set up out-of-band — see docs/latency-tuning.md.
+    #[cfg(all(target_os = "linux", feature = "afxdp"))]
+    #[arg(long)]
+    afxdp_iface: Option<String>,
+
+    /// AF_XDP RX queues to bind (one core-pinned receiver each).
+    #[cfg(all(target_os = "linux", feature = "afxdp"))]
+    #[arg(long, default_value = "4")]
+    afxdp_queues: u32,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -172,6 +197,10 @@ fn main() -> anyhow::Result<()> {
             return run_loopback_bench_rtc(pcap_path, args.bench_rate);
         }
         return run_loopback_bench(pcap_path, args.bench_rate, args.decoder_threads);
+    }
+
+    if let Some(pcap_path) = &args.profile_decoder {
+        return run_profile_decoder(pcap_path, args.profile_secs);
     }
 
     let config = if let Some(config_path) = &args.config {
@@ -275,27 +304,54 @@ fn main() -> anyhow::Result<()> {
     );
     let worker_senders: Vec<_> = parallel_decoder.worker_senders().to_vec();
 
+    // AF_XDP ingest (Linux + `afxdp` feature): when an interface is given, bind
+    // XSK queues straight to the workers and skip the UDP listeners entirely.
+    #[cfg(all(target_os = "linux", feature = "afxdp"))]
+    let afxdp_receiver = match args.afxdp_iface.as_deref() {
+        Some(iface) => {
+            info!(
+                "AF_XDP ingest on {} ({} queues) — UDP listeners disabled",
+                iface, args.afxdp_queues
+            );
+            Some(afxdp::AfXdpReceiver::new(
+                iface,
+                args.afxdp_queues,
+                worker_senders.clone(),
+                config.decoder.num_threads,
+                exit.clone(),
+                listener_metrics.clone(),
+            )?)
+        }
+        None => None,
+    };
+    #[cfg(all(target_os = "linux", feature = "afxdp"))]
+    let afxdp_active = afxdp_receiver.is_some();
+    #[cfg(not(all(target_os = "linux", feature = "afxdp")))]
+    let afxdp_active = false;
+
     if has_jito_sources {
         let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(async { spawn_jito_heartbeats(&shred_sources, &config, exit.clone()).await })?;
     }
 
-    info!("Starting UDP listeners...");
     let mut listeners = Vec::with_capacity(shred_sources.len());
-    for source in &shred_sources {
-        let listener_config = config.to_listener_config_for_source(source);
-        let name = source.name.as_deref().unwrap_or("unnamed");
+    if !afxdp_active {
+        info!("Starting UDP listeners...");
+        for source in &shred_sources {
+            let listener_config = config.to_listener_config_for_source(source);
+            let name = source.name.as_deref().unwrap_or("unnamed");
 
-        let listener = ShredListener::new(
-            listener_config,
-            worker_senders.clone(),
-            config.decoder.num_threads,
-            exit.clone(),
-            listener_metrics.clone(),
-        )?;
+            let listener = ShredListener::new(
+                listener_config,
+                worker_senders.clone(),
+                config.decoder.num_threads,
+                exit.clone(),
+                listener_metrics.clone(),
+            )?;
 
-        info!("  Started listener '{}' on {}", name, source.bind_addr);
-        listeners.push(listener);
+            info!("  Started listener '{}' on {}", name, source.bind_addr);
+            listeners.push(listener);
+        }
     }
 
     info!("Ready - waiting for shreds...");
@@ -314,6 +370,10 @@ fn main() -> anyhow::Result<()> {
     // then does parallel_decoder.shutdown() see channel disconnect and join.
     for listener in listeners {
         listener.shutdown();
+    }
+    #[cfg(all(target_os = "linux", feature = "afxdp"))]
+    if let Some(receiver) = afxdp_receiver {
+        receiver.shutdown();
     }
     parallel_decoder.shutdown();
     grpc_handle.shutdown();
@@ -656,6 +716,64 @@ fn run_loopback_bench(pcap_path: &str, rate_pps: u64, num_workers: usize) -> any
         shred.legacy_full_slot_decodes,
     );
     report_bench_latency("channel", latency);
+    Ok(())
+}
+
+/// Profile the decoder core in isolation. Replays the pcap through
+/// `process_packets_arrival` in a tight loop for `secs` seconds — no listener,
+/// no channel, no gRPC, no emit. Single-threaded. Feed to `cargo flamegraph`:
+///
+/// ```bash
+/// cargo flamegraph --bin solana_slipstream -- --profile-decoder tmp/shreds1.pcap --profile-secs 5
+/// ```
+///
+/// The decoder resets every full pcap pass so slot-lookback eviction doesn't
+/// starve the loop of work (a single pcap is ~1 slot; replaying it cold each
+/// pass exercises the full parse + FEC + extract path repeatedly).
+fn run_profile_decoder(pcap_path: &str, secs: u64) -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+
+    let packets = replay::read_pcap_packets(pcap_path)?;
+    if packets.is_empty() {
+        anyhow::bail!("pcap '{}' yielded no usable packets", pcap_path);
+    }
+    info!(
+        "=== DECODER PROFILE === {} packets, {}s",
+        packets.len(),
+        secs
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut passes = 0u64;
+    let mut total_txs = 0u64;
+
+    // `std::hint::black_box` on the result count prevents the optimizer from
+    // eliding the decode loop — without it, LTO + inlining can dead-strip the
+    // entire FEC + extract path, producing a meaningless flame graph.
+    let mut sink = 0u64;
+
+    while Instant::now() < deadline {
+        let mut decoder = ShredDecoder::new();
+        let arrival = now_ns();
+        let chunk = packets.chunks(32);
+        for batch in chunk {
+            let results = decoder.process_packets_arrival(batch, arrival);
+            sink = sink.wrapping_add(results.len() as u64);
+            for r in results {
+                sink = sink.wrapping_add(r.transactions.len() as u64);
+                total_txs += r.transactions.len() as u64;
+            }
+        }
+        passes += 1;
+    }
+
+    std::hint::black_box(sink);
+    info!(
+        "profiled: {} passes, {} txs decoded in {:.2?}",
+        passes,
+        total_txs,
+        Duration::from_secs(secs)
+    );
     Ok(())
 }
 
