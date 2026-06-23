@@ -323,13 +323,16 @@ fn receiver_loop(
         if !batch.is_empty() {
             let count = batch.len() as u64;
             let drops_before = drops;
+            let arrivals = vec![arrival_ns; batch.len()];
+            let mut arrival_buffers: Vec<Vec<u64>> = (0..num_workers).map(|_| Vec::new()).collect();
             route_to_workers(
                 &batch,
+                &arrivals,
                 num_workers,
                 &mut routing_buffers,
+                &mut arrival_buffers,
                 &worker_senders,
                 &mut drops,
-                arrival_ns,
             );
             let newly_dropped = drops - drops_before;
             metrics.add_forwarded(count.saturating_sub(newly_dropped));

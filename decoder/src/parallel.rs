@@ -109,11 +109,10 @@ struct WorkerMetricsSnapshot {
 pub enum WorkerRequest {
     Packets {
         batch: WorkerBatch,
-        /// Wall-clock nanoseconds since Unix epoch when the earliest packet in
-        /// `batch` was received from the kernel. Stamped in the listener at recv
-        /// time and carried through routing so the decoder measures wire-to-emit
-        /// latency, not just its own processing time.
-        arrival_ns: u64,
+        /// Per-packet kernel SO_TIMESTAMPNS arrival, same length as `batch`. A FEC
+        /// set is stamped with its completing shred's arrival instead of a 16-deep
+        /// recvmmsg batch's first packet (which is ~100µs stale during a burst).
+        arrivals: Vec<u64>,
     },
     MetricsRequest,
 }
@@ -229,13 +228,17 @@ impl ParallelDecoder {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
 
+        let arrivals = vec![arrival_ns; batch.len()];
+        let mut arrival_buffers: Vec<Vec<u64>> =
+            (0..self.num_workers).map(|_| Vec::new()).collect();
         route_to_workers(
             batch,
+            &arrivals,
             self.num_workers,
             &mut self.dispatch_buffers,
+            &mut arrival_buffers,
             &self.worker_senders,
             &mut self.worker_full_drops,
-            arrival_ns,
         );
     }
 
@@ -332,44 +335,52 @@ impl ParallelDecoder {
 /// (so capacity is preserved) and `*full_drops` is bumped.
 pub fn route_to_workers(
     batch: &PacketBatch,
+    arrivals: &[u64],
     num_workers: usize,
     routing_buffers: &mut [Vec<Bytes>],
+    arrival_buffers: &mut [Vec<u64>],
     worker_senders: &[Sender<WorkerRequest>],
     full_drops: &mut u64,
-    arrival_ns: u64,
 ) {
     for buf in routing_buffers.iter_mut() {
         buf.clear();
     }
+    for buf in arrival_buffers.iter_mut() {
+        buf.clear();
+    }
 
-    for packet in batch {
+    for (packet, &arrival) in batch.iter().zip(arrivals) {
         let worker_idx = match extract_slot(packet) {
             Some(slot) => (slot as usize) % num_workers,
             None => 0, // Fallback: too-small packets go to worker 0 (rejected there)
         };
         routing_buffers[worker_idx].push(packet.clone());
+        arrival_buffers[worker_idx].push(arrival);
     }
 
-    for (i, buf) in routing_buffers.iter_mut().enumerate() {
-        if buf.is_empty() {
+    for i in 0..num_workers {
+        if routing_buffers[i].is_empty() {
             continue;
         }
-        let sub_batch = std::mem::take(buf);
+        let sub_batch = std::mem::take(&mut routing_buffers[i]);
+        let sub_arrivals = std::mem::take(&mut arrival_buffers[i]);
         if let Err(e) = worker_senders[i].try_send(WorkerRequest::Packets {
             batch: sub_batch,
-            arrival_ns,
+            arrivals: sub_arrivals,
         }) {
             match e {
                 crossbeam_channel::TrySendError::Full(msg) => {
                     if let WorkerRequest::Packets {
-                        batch: returned, ..
+                        batch: returned,
+                        arrivals: returned_arrivals,
                     } = msg
                     {
                         // Count dropped packets, not drop events: a full-channel
                         // event sheds a whole sub-batch, and the listener's
                         // `forwarded`/`dropped` metrics are packet-denominated.
                         *full_drops += returned.len() as u64;
-                        *buf = returned;
+                        routing_buffers[i] = returned;
+                        arrival_buffers[i] = returned_arrivals;
                     }
                     debug!("Worker {} input channel full, dropping batch", i);
                 }
@@ -458,9 +469,10 @@ fn worker_loop(
         };
 
         match request {
-            WorkerRequest::Packets { batch, arrival_ns } => {
+            WorkerRequest::Packets { batch, arrivals } => {
+                let arrival_ns = arrivals.iter().copied().max().unwrap_or(0);
                 let t0 = if profile_split { wall_ns() } else { 0 };
-                let results = decoder.process_packets_arrival(&batch, arrival_ns);
+                let results = decoder.process_packets_arrival_multi(&batch, &arrivals);
                 if profile_split {
                     let t1 = wall_ns();
                     let rp = if arrival_ns > 0 && t0 > arrival_ns {
@@ -690,7 +702,17 @@ mod tests {
         let mut drops = 0u64;
         let batch: PacketBatch = (0..5).map(|_| Bytes::from(vec![0u8; 10])).collect();
 
-        route_to_workers(&batch, 1, &mut routing_buffers, &senders, &mut drops, 0);
+        let arrivals = vec![0u64; batch.len()];
+        let mut arrival_buffers = vec![Vec::new()];
+        route_to_workers(
+            &batch,
+            &arrivals,
+            1,
+            &mut routing_buffers,
+            &mut arrival_buffers,
+            &senders,
+            &mut drops,
+        );
 
         assert_eq!(drops, 5);
     }

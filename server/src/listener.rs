@@ -292,14 +292,12 @@ fn receiver_loop_single(
     batch_timeout: Duration,
 ) {
     let mut batch: Vec<Bytes> = Vec::with_capacity(batch_size);
+    // Per-packet wall-clock arrivals, parallel to `batch`.
+    let mut arrivals: Vec<u64> = Vec::with_capacity(batch_size);
     let mut routing_buffers: Vec<Vec<Bytes>> = (0..num_workers).map(|_| Vec::new()).collect();
     let mut drops: u64 = 0;
     let mut last_send = std::time::Instant::now();
     let mut batch_start: Option<std::time::Instant> = None;
-    // Wall-clock arrival of the first packet in the current accumulating batch.
-    // Passed to the decoder so it measures wire-to-emit latency, not just its
-    // own processing time. 0 = no packet yet.
-    let mut batch_arrival_ns: u64 = 0;
 
     debug!("Receiver thread started (single recv mode)");
 
@@ -323,23 +321,22 @@ fn receiver_loop_single(
                 // recv wrote `size` bytes into the reserved capacity.
                 unsafe { buffer.set_len(size) };
                 if batch_start.is_none() {
-                    batch_arrival_ns = wall_clock_ns();
                     batch_start = Some(std::time::Instant::now());
                 }
                 batch.push(buffer.freeze());
+                arrivals.push(wall_clock_ns());
 
                 if batch.len() >= batch_size || last_send.elapsed() >= batch_timeout {
                     route_batch(
                         &worker_senders,
                         num_workers,
                         &mut batch,
+                        &mut arrivals,
                         &mut routing_buffers,
                         &mut drops,
                         &metrics,
                         &mut batch_start,
-                        batch_arrival_ns,
                     );
-                    batch_arrival_ns = 0;
                     last_send = std::time::Instant::now();
                 }
             }
@@ -351,13 +348,12 @@ fn receiver_loop_single(
                         &worker_senders,
                         num_workers,
                         &mut batch,
+                        &mut arrivals,
                         &mut routing_buffers,
                         &mut drops,
                         &metrics,
                         &mut batch_start,
-                        batch_arrival_ns,
                     );
-                    batch_arrival_ns = 0;
                     last_send = std::time::Instant::now();
                 }
             }
@@ -374,11 +370,11 @@ fn receiver_loop_single(
             &worker_senders,
             num_workers,
             &mut batch,
+            &mut arrivals,
             &mut routing_buffers,
             &mut drops,
             &metrics,
             &mut batch_start,
-            batch_arrival_ns,
         );
     }
 
@@ -497,11 +493,12 @@ fn receiver_loop_mmsg(
     }; // 1ms
 
     let mut batch: Vec<Bytes> = Vec::with_capacity(batch_size);
+    // Per-packet kernel arrivals, parallel to `batch`.
+    let mut arrivals: Vec<u64> = Vec::with_capacity(batch_size);
     let mut routing_buffers: Vec<Vec<Bytes>> = (0..num_workers).map(|_| Vec::new()).collect();
     let mut drops: u64 = 0;
     let mut last_send = std::time::Instant::now();
     let mut batch_start: Option<std::time::Instant> = None;
-    let mut batch_arrival_ns: u64 = 0;
 
     debug!(
         "Receiver thread started (recvmmsg batch mode, batch_size={})",
@@ -542,13 +539,12 @@ fn receiver_loop_mmsg(
                             &worker_senders,
                             num_workers,
                             &mut batch,
+                            &mut arrivals,
                             &mut routing_buffers,
                             &mut drops,
                             &metrics,
                             &mut batch_start,
-                            batch_arrival_ns,
                         );
-                        batch_arrival_ns = 0;
                         last_send = std::time::Instant::now();
                     }
                 }
@@ -565,15 +561,6 @@ fn receiver_loop_mmsg(
         metrics
             .packets_received
             .fetch_add(received as u64, Ordering::Relaxed);
-
-        // First packet's kernel receive stamp covers the whole batch, matching the
-        // existing per-batch granularity. None on the timeout/error path or when
-        // the option failed; fall back to the post-recv wall clock then.
-        let kernel_arrival_ns = if timestamping {
-            unsafe { scm_timestampns(&msghdrs[0].msg_hdr) }
-        } else {
-            None
-        };
 
         for i in 0..received {
             let size = msghdrs[i].msg_len as usize;
@@ -592,11 +579,19 @@ fn receiver_loop_mmsg(
             unsafe { filled.set_len(size) };
             // Re-point this slot's iovec at the replacement buffer.
             iovecs[i].iov_base = slots[i].chunk_mut().as_mut_ptr() as *mut libc::c_void;
+            // Per-message kernel receive stamp, so a FEC set is stamped with its
+            // completing shred's arrival rather than the batch's first packet
+            // (~100µs stale during a burst). Fall back to post-recv wall clock.
+            let arrival = if timestamping {
+                unsafe { scm_timestampns(&msghdrs[i].msg_hdr) }.unwrap_or_else(wall_clock_ns)
+            } else {
+                wall_clock_ns()
+            };
             if batch_start.is_none() {
-                batch_arrival_ns = kernel_arrival_ns.unwrap_or_else(wall_clock_ns);
                 batch_start = Some(std::time::Instant::now());
             }
             batch.push(filled.freeze());
+            arrivals.push(arrival);
         }
 
         if batch.len() >= batch_size || last_send.elapsed() >= batch_timeout {
@@ -604,13 +599,12 @@ fn receiver_loop_mmsg(
                 &worker_senders,
                 num_workers,
                 &mut batch,
+                &mut arrivals,
                 &mut routing_buffers,
                 &mut drops,
                 &metrics,
                 &mut batch_start,
-                batch_arrival_ns,
             );
-            batch_arrival_ns = 0;
             last_send = std::time::Instant::now();
         }
     }
@@ -620,11 +614,11 @@ fn receiver_loop_mmsg(
             &worker_senders,
             num_workers,
             &mut batch,
+            &mut arrivals,
             &mut routing_buffers,
             &mut drops,
             &metrics,
             &mut batch_start,
-            batch_arrival_ns,
         );
     }
 
@@ -640,11 +634,11 @@ fn route_batch(
     worker_senders: &[Sender<WorkerRequest>],
     num_workers: usize,
     batch: &mut Vec<Bytes>,
+    arrivals: &mut Vec<u64>,
     routing_buffers: &mut [Vec<Bytes>],
     drops: &mut u64,
     metrics: &ListenerMetrics,
     batch_start: &mut Option<std::time::Instant>,
-    arrival_ns: u64,
 ) {
     if batch.is_empty() {
         *batch_start = None;
@@ -659,16 +653,19 @@ fn route_batch(
 
     let capacity = batch.len().max(batch.capacity());
     let packets = std::mem::replace(batch, Vec::with_capacity(capacity));
+    let arr = std::mem::replace(arrivals, Vec::with_capacity(capacity));
     let count = packets.len() as u64;
 
+    let mut arrival_buffers: Vec<Vec<u64>> = (0..num_workers).map(|_| Vec::new()).collect();
     let drops_before = *drops;
     route_to_workers(
         &packets,
+        &arr,
         num_workers,
         routing_buffers,
+        &mut arrival_buffers,
         worker_senders,
         drops,
-        arrival_ns,
     );
 
     if *drops == drops_before {
@@ -694,6 +691,7 @@ mod tests {
         let senders = vec![tx];
         let metrics = ListenerMetrics::new();
         let mut batch: Vec<Bytes> = vec![Bytes::from(vec![7u8; MIN_PACKET_SIZE])];
+        let mut arrivals: Vec<u64> = vec![0];
         let mut routing_buffers = vec![Vec::new()];
         let mut drops = 0u64;
         let mut batch_start = None;
@@ -702,11 +700,11 @@ mod tests {
             &senders,
             1,
             &mut batch,
+            &mut arrivals,
             &mut routing_buffers,
             &mut drops,
             &metrics,
             &mut batch_start,
-            0,
         );
 
         assert_eq!(drops, 1);

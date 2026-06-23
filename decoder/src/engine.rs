@@ -345,7 +345,8 @@ impl ShredDecoder {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        self.process_packets_inner(packets, arrival_ns, true);
+        let arrivals = vec![arrival_ns; packets.len()];
+        self.process_packets_inner(packets, &arrivals, true);
 
         // batch_results are already fully decoded by process_packets_inner.
         let mut results = std::mem::take(&mut self.batch_results);
@@ -393,14 +394,32 @@ impl ShredDecoder {
         packets: &[Bytes],
         arrival_ns: u64,
     ) -> Vec<DecodeResult> {
-        self.process_packets_inner(packets, arrival_ns, true);
+        let arrivals = vec![arrival_ns; packets.len()];
+        self.process_packets_arrival_multi(packets, &arrivals)
+    }
+
+    /// Per-packet arrival variant: `arrivals[i]` is the kernel SO_TIMESTAMPNS of
+    /// `packets[i]`. A FEC set decoded the instant its completing shred lands is
+    /// stamped with THAT shred's arrival — not a 16-deep recvmmsg batch's first
+    /// packet, which is ~100µs stale during a burst (the wire-spread). `arrivals`
+    /// must be the same length as `packets`.
+    pub fn process_packets_arrival_multi(
+        &mut self,
+        packets: &[Bytes],
+        arrivals: &[u64],
+    ) -> Vec<DecodeResult> {
+        self.process_packets_inner(packets, arrivals, true);
+
+        // Recovery-/slot-completed sets decode after the packet loop; stamp them
+        // with the latest arrival in this batch (≈ when the set became decodable).
+        let batch_arrival = arrivals.iter().copied().max().unwrap_or(0);
 
         let mut results = std::mem::take(&mut self.batch_results);
 
         let mut completed_fec = std::mem::take(&mut self.completed_fec_sets);
         if !self.disable_fec_set_path {
             for fec_id in &completed_fec {
-                self.try_decode_fec_set(*fec_id, &mut results, arrival_ns);
+                self.try_decode_fec_set(*fec_id, &mut results, batch_arrival);
             }
         }
         completed_fec.clear();
@@ -411,7 +430,7 @@ impl ShredDecoder {
             if self.fec_decoded_slots.contains(slot) {
                 continue;
             }
-            if let Some(result) = self.try_decode_slot(*slot, arrival_ns) {
+            if let Some(result) = self.try_decode_slot(*slot, batch_arrival) {
                 results.push(result);
             }
         }
@@ -440,7 +459,8 @@ impl ShredDecoder {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        self.process_packets_inner(packets, arrival_ns, false);
+        let arrivals = vec![arrival_ns; packets.len()];
+        self.process_packets_inner(packets, &arrivals, false);
 
         let mut updated = std::mem::take(&mut self.updated_slots);
         let mut results = Vec::new();
@@ -464,19 +484,19 @@ impl ShredDecoder {
     /// `arrival_ns` is the wall-clock nanoseconds at which the earliest packet
     /// arrived — stamped at recv time by the live listener, or at call time by
     /// the replay/bench paths.
-    fn process_packets_inner(&mut self, packets: &[Bytes], arrival_ns: u64, decode_inline: bool) {
+    fn process_packets_inner(&mut self, packets: &[Bytes], arrivals: &[u64], decode_inline: bool) {
         // Defensive: take() at end of previous call already leaves them empty.
         self.updated_slots.clear();
         self.updated_fec_sets.clear();
         self.completed_fec_sets.clear();
 
-        for packet_data in packets {
+        for (packet_data, &arrival) in packets.iter().zip(arrivals) {
             self.metrics.packets_received += 1;
 
             // Pre-extracted TXs from Jito/Helius/Bloxroute gateways arrive in batch format.
             if batch::detect_batch(packet_data).is_some() {
                 if let Some(result) =
-                    batch::parse_batch(packet_data, &mut self.batch_metrics, arrival_ns)
+                    batch::parse_batch(packet_data, &mut self.batch_metrics, arrival)
                 {
                     self.batch_results.push(result);
                 }
@@ -485,7 +505,7 @@ impl ShredDecoder {
 
             match parse_shred(packet_data.clone()) {
                 ParseResult::Data(shred_info) => {
-                    self.process_data_shred_inner(shred_info, arrival_ns);
+                    self.process_data_shred_inner(shred_info, arrival);
                 }
                 ParseResult::CodingShred(raw_data) => {
                     if self.fec_enabled {
@@ -511,7 +531,7 @@ impl ShredDecoder {
                 let completed = std::mem::take(&mut self.completed_fec_sets);
                 let mut out = Vec::new();
                 for fec_id in completed {
-                    self.try_decode_fec_set(fec_id, &mut out, arrival_ns);
+                    self.try_decode_fec_set(fec_id, &mut out, arrival);
                 }
                 self.batch_results.append(&mut out);
             }
