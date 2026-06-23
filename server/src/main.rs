@@ -810,7 +810,7 @@ fn run_profile_decoder(pcap_path: &str, secs: u64) -> anyhow::Result<()> {
 /// full listener→worker→emit pipeline for `duration_secs`, then print recv→emit
 /// latency percentiles and exit. No gRPC, no config file.
 ///
-/// Unlike `--bench-loopback`, this exercises real NIC ingress — DMA, softirq,
+/// Unlike `bench --pcap`, this exercises real NIC ingress — DMA, softirq,
 /// kernel UDP stack, socket buffer — which loopback removes entirely. Use it
 /// on the production Linux host (ideally with core isolation applied — see
 /// docs/latency-tuning.md) to get the real-hardware latency number.

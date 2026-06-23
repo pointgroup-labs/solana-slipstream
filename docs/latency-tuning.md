@@ -8,7 +8,7 @@ host and measure with the built-in loopback bench.
 ## What we already know (measured)
 
 The software pipeline delivers shred→tx in microseconds. On the loopback bench
-(`--bench-loopback`, single shared box):
+(`bench --pcap`, single shared box):
 
 ```
 recv→emit latency: p50 ~70µs  p90 ~135µs  p99 ~300µs  p99.9 mostly sub-ms
@@ -19,10 +19,13 @@ scheduler contention**, not the decoder — proven by the fact that the tail tra
 host load and is absent on idle runs. Everything below targets that tail and the
 real-NIC ingress slice the loopback bench can't see.
 
-Run the bench on the target first to get an un-isolated baseline:
+Run the bench on the target first to get an un-isolated baseline. On the real
+host, bind the shred port for a true kernel-timestamped (`SO_TIMESTAMPNS`)
+measurement; `--pcap` over loopback is for local dev only:
 
 ```bash
-solana_slipstream --bench-loopback /path/shreds.pcap --bench-rate 50000
+solana_slipstream bench --bind 0.0.0.0:20000 --duration 60   # real NIC, accurate
+solana_slipstream bench --pcap /path/shreds.pcap --rate 50000  # loopback (dev)
 ```
 
 ---
@@ -71,7 +74,7 @@ affinity (mirror `pin_worker_to_core`) so recv and decode share a hot core.
 
 ```bash
 # Per-core scheduling latency under load — isolated cores should be flat.
-taskset -c 2 solana_slipstream --bench-loopback shreds.pcap --bench-rate 50000
+taskset -c 2 solana_slipstream bench --bind 0.0.0.0:20000 --duration 60
 ```
 
 Expectation: p99/p99.9 collapse toward p50 (~70µs) once the scheduler stops
@@ -176,9 +179,8 @@ in `server/src/main.rs`.
   the frame can return to the fill ring immediately. Wrapping the UMEM frame in a
   ref-counted `Bytes` (returning it to the fill ring on drop) removes the copy —
   do this only after the basic path works.
-- **Measure with the same harness.** The `--bench-loopback` percentile reporting
-  works identically; point a generator at the NIC (or replay over the wire) and
-  read `recv→emit`.
+- **Measure with the same harness.** `bench --bind` percentile reporting works
+  identically over AF_XDP; read `recv→emit`.
 
 ---
 
