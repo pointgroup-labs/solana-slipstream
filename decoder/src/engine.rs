@@ -113,6 +113,14 @@ fn parse_shred(data: Bytes) -> ParseResult {
     if kind == 0 {
         return ParseResult::InvalidVariant;
     }
+
+    // Copy the shred out of the recv buffer into a right-sized allocation: stored
+    // shreds live in the slot map / FEC set for the lookback window, and slicing the
+    // recv buffer would pin its full ~64KB backing per ~1.2KB shred (RSS + TLB cost
+    // when FEC-set assembly walks the scattered payloads). Batch datagrams are
+    // detected and consumed before parse_shred, so they never reach this copy.
+    let data = Bytes::copy_from_slice(&data);
+
     if kind == 2 {
         return ParseResult::CodingShred(data);
     }
