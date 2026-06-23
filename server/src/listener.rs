@@ -382,10 +382,6 @@ fn receiver_loop_single(
         );
     }
 
-    if drops > 0 {
-        metrics.add_dropped(drops);
-    }
-
     debug!("Receiver thread exiting");
 }
 
@@ -632,18 +628,13 @@ fn receiver_loop_mmsg(
         );
     }
 
-    if drops > 0 {
-        metrics.add_dropped(drops);
-    }
-
     debug!("Receiver thread exiting");
 }
 
-/// Route a flushed batch directly to decoder worker channels by slot partition.
-/// This is the terminal step of the listener hot path — packets go straight to
-/// workers with no intermediate hop. Drops (full worker channel) accumulate in
-/// `drops` and are flushed to metrics on thread exit to avoid per-batch atomic
-/// contention; a transient burst surfaces as a single counter bump.
+/// Terminal step of the listener hot path: packets go straight to workers, no
+/// intermediate hop. A full worker channel sheds a whole sub-batch; its drop
+/// delta flushes to metrics here, not at thread exit, so a still-running
+/// listener surfaces drops. The drop atomic is touched only on that rare path.
 #[allow(clippy::too_many_arguments)]
 fn route_batch(
     worker_senders: &[Sender<WorkerRequest>],
@@ -685,6 +676,7 @@ fn route_batch(
     } else {
         // Some sub-batches were dropped. Forwarded = total − newly dropped.
         let newly_dropped = *drops - drops_before;
+        metrics.add_dropped(newly_dropped);
         metrics.add_forwarded(count.saturating_sub(newly_dropped));
     }
 }
@@ -692,6 +684,34 @@ fn route_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_full_drops_are_visible_in_metrics_immediately() {
+        use crossbeam_channel::bounded;
+        // Zero-capacity channel, receiver alive but not receiving: try_send
+        // returns Full (not Disconnected), so route_to_workers counts a drop.
+        let (tx, _rx) = bounded::<WorkerRequest>(0);
+        let senders = vec![tx];
+        let metrics = ListenerMetrics::new();
+        let mut batch: Vec<Bytes> = vec![Bytes::from(vec![7u8; MIN_PACKET_SIZE])];
+        let mut routing_buffers = vec![Vec::new()];
+        let mut drops = 0u64;
+        let mut batch_start = None;
+
+        route_batch(
+            &senders,
+            1,
+            &mut batch,
+            &mut routing_buffers,
+            &mut drops,
+            &metrics,
+            &mut batch_start,
+            0,
+        );
+
+        assert_eq!(drops, 1);
+        assert_eq!(metrics.snapshot().dropped, 1);
+    }
 
     #[test]
     fn test_config_default() {
