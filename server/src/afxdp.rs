@@ -1,0 +1,381 @@
+//! AF_XDP ingest: one XSK socket per RX queue, each on a core-pinned thread.
+//!
+//! Mirrors the UDP `ShredListener` contract — builds a batch of `Bytes`, stamps
+//! a wall-clock `arrival_ns` once per drained batch, and routes straight to the
+//! decoder workers via `route_to_workers`. Slot partitioning is preserved by RSS
+//! steering a slot's packets to a single queue, so `slot % num_workers` still
+//! lands every shred of a slot on the same worker.
+//!
+//! This module does NOT load the XDP/BPF program or program RSS steering. That is
+//! out-of-band setup (`ip link set dev <if> xdp ...`, `ethtool -X`/`-N`) the
+//! operator performs before launch; `xdpilone` deliberately omits it to stay
+//! libbpf-free. We only own the UMEM, fill/RX rings, and the receive loop.
+
+use std::io;
+use std::ptr::NonNull;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use crossbeam_channel::Sender;
+use log::{debug, error, info, warn};
+
+use xdpilone::xdp::XdpDesc;
+use xdpilone::{BufIdx, IfInfo, Socket, SocketConfig, Umem, UmemConfig};
+
+use crate::listener_metrics::ListenerMetrics;
+use solana_slipstream_decoder::parallel::{WorkerRequest, route_to_workers};
+
+/// Minimum accepted frame size, matching the UDP path's `MIN_PACKET_SIZE`.
+const MIN_FRAME_SIZE: usize = 64;
+
+/// Frames primed into the fill ring per queue. Bounded by `UmemConfig::fill_size`
+/// (default 2048); we prime the full ring so a burst never starves the kernel.
+const FILL_RING_FRAMES: u32 = 2048;
+
+/// Descriptors drained from the RX ring per loop iteration. One `route_to_workers`
+/// call per drained batch, mirroring the UDP `recvmmsg` batch granularity.
+const RX_BATCH: u32 = 64;
+
+/// Idle backoff when the RX ring is empty. AF_XDP has no blocking recv with a
+/// timeout the way a UDP socket does; without an XDP program attached the ring
+/// simply never fills, so we sleep briefly rather than spin a core to 100%.
+const IDLE_SLEEP: Duration = Duration::from_micros(50);
+
+#[inline]
+fn wall_clock_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+fn errno_to_io(label: &str, e: xdpilone::Errno) -> io::Error {
+    io::Error::new(
+        io::Error::from_raw_os_error(e.get_raw()).kind(),
+        format!("{label}: {e}"),
+    )
+}
+
+pub struct AfXdpReceiver {
+    handles: Vec<JoinHandle<()>>,
+    exit: Arc<AtomicBool>,
+}
+
+impl AfXdpReceiver {
+    /// Start one receiver thread per RX queue `[0, num_queues)`. Each thread owns
+    /// an independent XSK socket + UMEM and pins to a distinct core. Packets route
+    /// to `worker_senders[slot % num_workers]`, skipping the dispatcher hop exactly
+    /// as the UDP listener does.
+    ///
+    /// Returns the first per-queue setup error rather than starting a partial set:
+    /// a half-bound NIC is a misconfiguration the operator must see at launch.
+    pub fn new(
+        iface: &str,
+        num_queues: u32,
+        worker_senders: Vec<Sender<WorkerRequest>>,
+        num_workers: usize,
+        exit: Arc<AtomicBool>,
+        metrics: Arc<ListenerMetrics>,
+    ) -> io::Result<Self> {
+        info!(
+            "AF_XDP receiver starting on iface={} queues={} workers={}",
+            iface, num_queues, num_workers
+        );
+
+        let mut handles = Vec::with_capacity(num_queues as usize);
+
+        for queue_id in 0..num_queues {
+            let queue = QueueState::setup(iface, queue_id)?;
+            let worker_senders = worker_senders.clone();
+            let exit = exit.clone();
+            let metrics = metrics.clone();
+
+            let handle = thread::Builder::new()
+                .name(format!("afxdp-rx-{queue_id}"))
+                .spawn(move || {
+                    pin_thread_to_core(queue_id as usize);
+                    receiver_loop(queue, worker_senders, num_workers, exit, metrics);
+                })?;
+
+            handles.push(handle);
+        }
+
+        Ok(Self { handles, exit })
+    }
+
+    pub fn shutdown(self) {
+        info!("Shutting down AF_XDP receiver...");
+        self.exit.store(true, Ordering::SeqCst);
+
+        for (i, handle) in self.handles.into_iter().enumerate() {
+            if let Err(e) = handle.join() {
+                error!("AF_XDP queue {i} thread panicked: {e:?}");
+            }
+        }
+
+        info!("AF_XDP receiver stopped");
+    }
+}
+
+/// Page-aligned UMEM backing store. `xdpilone` requires the area to outlive the
+/// `Umem` and to be page-aligned; a boxed over-aligned struct satisfies both, and
+/// boxing keeps the address stable when the owner moves into the thread.
+#[repr(C, align(4096))]
+struct UmemArea([u8; UMEM_LEN]);
+
+/// 4096-byte frames × 2048 = 8 MiB, matching the UDP path's 8 MiB recv buffer so
+/// the two ingest modes absorb comparable bursts.
+const UMEM_FRAME_SIZE: u64 = 4096;
+const UMEM_FRAME_COUNT: u64 = 2048;
+const UMEM_LEN: usize = (UMEM_FRAME_SIZE * UMEM_FRAME_COUNT) as usize;
+
+/// Owns the UMEM allocation and the ring handles for one RX queue. The `_area`
+/// box must not be dropped before the rings: the kernel holds pointers into it.
+struct QueueState {
+    queue_id: u32,
+    _area: Box<UmemArea>,
+    umem: Umem,
+    device: xdpilone::DeviceQueue,
+    rx: xdpilone::RingRx,
+}
+
+// Safety: `Umem` is `!Send` only because it holds a `NonNull<[u8]>` into the
+// UMEM area. A `QueueState` is owned by exactly one receiver thread, moved in at
+// spawn and never shared or accessed from elsewhere, so transferring ownership
+// across the spawn boundary is sound. This mirrors xdpilone's own
+// `unsafe impl Send` for its single-owner ring types.
+unsafe impl Send for QueueState {}
+
+impl QueueState {
+    fn setup(iface: &str, queue_id: u32) -> io::Result<Self> {
+        let mut area = Box::new(UmemArea([0u8; UMEM_LEN]));
+        let ptr = NonNull::new(area.0.as_mut_ptr()).expect("boxed array is non-null");
+        let mem = NonNull::slice_from_raw_parts(ptr, UMEM_LEN);
+
+        let config = UmemConfig {
+            frame_size: UMEM_FRAME_SIZE as u32,
+            ..UmemConfig::default()
+        };
+
+        // Safety: `area` is page-aligned (repr(align(4096))), exactly `UMEM_LEN`
+        // bytes, and outlives `umem` — it is moved into the returned struct
+        // alongside the rings and dropped only after them.
+        let umem = unsafe { Umem::new(config, mem) }.map_err(|e| errno_to_io("Umem::new", e))?;
+
+        let mut info = IfInfo::invalid();
+        let cname = std::ffi::CString::new(iface).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "iface name has a NUL byte")
+        })?;
+        info.from_name(&cname).map_err(|e| {
+            errno_to_io(
+                &format!("IfInfo::from_name({iface}) — interface does not exist?"),
+                e,
+            )
+        })?;
+        info.set_queue(queue_id);
+
+        let sock =
+            Socket::with_shared(&info, &umem).map_err(|e| errno_to_io("Socket::with_shared", e))?;
+        let device = umem
+            .fq_cq(&sock)
+            .map_err(|e| errno_to_io("Umem::fq_cq", e))?;
+
+        let rxtx = umem
+            .rx_tx(
+                &sock,
+                &SocketConfig {
+                    rx_size: std::num::NonZeroU32::new(FILL_RING_FRAMES),
+                    tx_size: None,
+                    bind_flags: 0,
+                },
+            )
+            .map_err(|e| errno_to_io("Umem::rx_tx", e))?;
+
+        let rx = rxtx.map_rx().map_err(|e| errno_to_io("User::map_rx", e))?;
+
+        umem.bind(&rxtx).map_err(|e| {
+            errno_to_io(
+                &format!(
+                    "Umem::bind(iface={iface}, queue={queue_id}) — needs CAP_NET_RAW/CAP_BPF, \
+                     an XDP program bound to the queue, and a matching RX queue count"
+                ),
+                e,
+            )
+        })?;
+
+        Ok(Self {
+            queue_id,
+            _area: area,
+            umem,
+            device,
+            rx,
+        })
+    }
+}
+
+fn receiver_loop(
+    mut queue: QueueState,
+    worker_senders: Vec<Sender<WorkerRequest>>,
+    num_workers: usize,
+    exit: Arc<AtomicBool>,
+    metrics: Arc<ListenerMetrics>,
+) {
+    let frame_size = UMEM_FRAME_SIZE;
+    let frame_count = queue.umem.len_frames();
+    let prime = FILL_RING_FRAMES.min(frame_count);
+
+    // Prime the fill ring with frame-aligned offsets 0, frame_size, 2·frame_size…
+    // The kernel writes received packets into these frames and hands the offset
+    // back on the RX ring. headroom is 0, so the RX descriptor's `addr` equals
+    // the frame offset for a freshly-filled frame.
+    {
+        let mut fill = queue.device.fill(prime);
+        fill.insert((0..prime as u64).map(|i| i * frame_size));
+        fill.commit();
+    }
+    if queue.device.needs_wakeup() {
+        queue.device.wake();
+    }
+
+    let mut routing_buffers: Vec<Vec<Bytes>> = (0..num_workers).map(|_| Vec::new()).collect();
+    let mut drops: u64 = 0;
+    // Frame offsets drained this iteration, returned to the fill ring after the
+    // copy-out so the kernel can reuse them.
+    let mut recycle: Vec<u64> = Vec::with_capacity(RX_BATCH as usize);
+
+    debug!("AF_XDP queue {} receiver started", queue.queue_id);
+
+    while !exit.load(Ordering::Relaxed) {
+        if queue.rx.available() == 0 {
+            if queue.device.needs_wakeup() {
+                queue.device.wake();
+            }
+            thread::sleep(IDLE_SLEEP);
+            continue;
+        }
+
+        let mut batch: Vec<Bytes> = Vec::with_capacity(RX_BATCH as usize);
+        recycle.clear();
+
+        // arrival_ns stamped once per drained batch, mirroring the UDP path's
+        // per-batch stamp. The within-batch arrival spread is sub-millisecond.
+        let arrival_ns = wall_clock_ns();
+
+        let mut received: u64 = 0;
+        {
+            let mut reader = queue.rx.receive(RX_BATCH);
+            for desc in reader.by_ref() {
+                received += 1;
+                recycle.push(frame_base(desc, frame_size));
+
+                let len = desc.len as usize;
+                if len < MIN_FRAME_SIZE {
+                    continue;
+                }
+
+                // One copy out of the UMEM into an owned `Bytes`. v1 keeps it
+                // simple; a ref-counted UMEM-backed `Bytes` (returning the frame
+                // to the fill ring on drop) would remove this memcpy.
+                let frame = frame_slice(&queue.umem, desc, frame_size);
+                batch.push(Bytes::copy_from_slice(frame));
+            }
+            reader.release();
+        }
+
+        if received > 0 {
+            metrics
+                .packets_received
+                .fetch_add(received, Ordering::Relaxed);
+        }
+
+        // Return drained frames to the fill ring before routing, so the kernel
+        // always has frames to receive into while the workers process this batch.
+        // The `WriteFill` borrows `device` mutably until dropped, so it is scoped
+        // before the wakeup check.
+        if !recycle.is_empty() {
+            {
+                let mut fill = queue.device.fill(recycle.len() as u32);
+                fill.insert(recycle.iter().copied());
+                fill.commit();
+            }
+            if queue.device.needs_wakeup() {
+                queue.device.wake();
+            }
+        }
+
+        if !batch.is_empty() {
+            let count = batch.len() as u64;
+            let drops_before = drops;
+            route_to_workers(
+                &batch,
+                num_workers,
+                &mut routing_buffers,
+                &worker_senders,
+                &mut drops,
+                arrival_ns,
+            );
+            let newly_dropped = drops - drops_before;
+            metrics.add_forwarded(count.saturating_sub(newly_dropped));
+        }
+    }
+
+    if drops > 0 {
+        metrics.add_dropped(drops);
+    }
+
+    debug!("AF_XDP queue {} receiver exiting", queue.queue_id);
+}
+
+/// Frame-aligned base offset of `desc` within the UMEM. With headroom 0 the RX
+/// `addr` is already frame-aligned, but masking is robust to a non-zero headroom
+/// and is what the kernel expects back on the fill ring.
+#[inline]
+fn frame_base(desc: XdpDesc, frame_size: u64) -> u64 {
+    desc.addr - (desc.addr % frame_size)
+}
+
+/// Borrow the received bytes from the UMEM for `desc`.
+///
+/// Safety: `desc` was just read from this queue's RX ring, so `addr` and `len`
+/// reference a region the kernel wrote within our UMEM mapping. The borrow lives
+/// only until the `Bytes::copy_from_slice` that immediately consumes it, well
+/// before the frame is returned to the fill ring.
+#[inline]
+fn frame_slice(umem: &Umem, desc: XdpDesc, frame_size: u64) -> &[u8] {
+    let idx = (desc.addr / frame_size) as u32;
+    let chunk = umem
+        .frame(BufIdx(idx))
+        .expect("RX descriptor offset is within the UMEM by construction");
+    let within = (desc.addr - chunk.offset) as usize;
+    unsafe {
+        let base = chunk.addr.cast::<u8>().as_ptr().add(within);
+        std::slice::from_raw_parts(base, desc.len as usize)
+    }
+}
+
+/// Pin the receiver thread to a single core so the kernel can't migrate it
+/// (cache thrash / NUMA latency). Mirrors `pin_worker_to_core` in the decoder.
+/// Logs a warning on failure (e.g. container without CAP_SYS_NICE) but continues.
+fn pin_thread_to_core(core_id: usize) {
+    use std::mem;
+
+    let cpuset_bytes = mem::size_of::<libc::cpu_set_t>();
+    let mut cpuset: libc::cpu_set_t = unsafe { mem::zeroed() };
+    unsafe {
+        libc::CPU_ZERO(&mut cpuset);
+        libc::CPU_SET(core_id, &mut cpuset);
+    }
+
+    let rc = unsafe { libc::sched_setaffinity(0, cpuset_bytes, &cpuset) };
+    if rc != 0 {
+        warn!(
+            "afxdp-rx: sched_setaffinity(core {core_id}) failed ({}), running unpinned",
+            io::Error::last_os_error()
+        );
+    }
+}

@@ -55,6 +55,40 @@ impl Emitter for NoopEmitter {
     fn emit(&mut self, _result: DecodeResult) {}
 }
 
+/// In-process emitter that forwards each `DecodeResult` to a closure — the
+/// zero-overhead delivery path for an embedded consumer. No proto encode, no
+/// broadcast, no gRPC: the worker calls the handler inline the instant a result
+/// is decoded. Drop-in alternative to a gRPC emitter when the bot shares the
+/// decoder's process.
+///
+/// ```ignore
+/// let emitters = (0..n)
+///     .map(|_| {
+///         Box::new(CallbackEmitter::new(|r: DecodeResult| {
+///             for tx in &r.transactions {
+///                 strategy.on_tx(tx);
+///             }
+///         })) as Box<dyn Emitter>
+///     })
+///     .collect();
+/// let decoder = ParallelDecoder::new(n, buf, exit, emitters);
+/// ```
+pub struct CallbackEmitter<F: FnMut(DecodeResult) + Send + 'static> {
+    on_result: F,
+}
+
+impl<F: FnMut(DecodeResult) + Send + 'static> CallbackEmitter<F> {
+    pub fn new(on_result: F) -> Self {
+        Self { on_result }
+    }
+}
+
+impl<F: FnMut(DecodeResult) + Send + 'static> Emitter for CallbackEmitter<F> {
+    fn emit(&mut self, result: DecodeResult) {
+        (self.on_result)(result);
+    }
+}
+
 enum WorkerMessage {
     /// Boxed because the snapshot is ~280 B and is the rare branch — inline
     /// would bloat every queue slot.
@@ -597,5 +631,28 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert!(collected.lock().unwrap().is_empty());
         decoder.shutdown();
+    }
+
+    #[test]
+    fn callback_emitter_forwards_each_result() {
+        use std::sync::{Arc, Mutex};
+        let seen: Arc<Mutex<Vec<(u64, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let mut emitter = CallbackEmitter::new(move |r: DecodeResult| {
+            sink.lock().unwrap().push((r.slot, r.transactions.len()));
+        });
+
+        emitter.emit(DecodeResult {
+            slot: 7,
+            transactions: Vec::new(),
+            first_seen_ns: 0,
+        });
+        emitter.emit(DecodeResult {
+            slot: 9,
+            transactions: Vec::new(),
+            first_seen_ns: 0,
+        });
+
+        assert_eq!(*seen.lock().unwrap(), vec![(7, 0), (9, 0)]);
     }
 }
