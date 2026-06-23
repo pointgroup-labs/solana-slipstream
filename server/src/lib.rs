@@ -53,9 +53,9 @@ pub mod jito_proto {
 
 pub use config::{Config, JitoSourceConfig, ShredSourceConfig};
 pub use jito_heartbeat::{JitoConfig, JitoHeartbeat};
-pub use server::GrpcServerHandle;
 pub use listener::{ListenerConfig, ShredListener};
 pub use listener_metrics::ListenerMetrics;
+pub use server::GrpcServerHandle;
 
 pub use solana_slipstream_decoder::DecoderConfig;
 pub use solana_slipstream_decoder::metrics::ShredMetrics;
