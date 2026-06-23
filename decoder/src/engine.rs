@@ -51,6 +51,11 @@ const OFFSET_OF_FEC_SET_INDEX: usize = 79;
 
 const MAX_SHRED_PAYLOAD_SIZE: usize = 1228;
 
+/// Largest plausible shred datagram. Solana shreds fit in PACKET_DATA_SIZE
+/// (~1232B); a larger packet reaching `parse_shred` (batch datagrams are
+/// detected earlier) is malformed. Bounds the parse-time copy on the reject path.
+const MAX_SHRED_DATAGRAM_SIZE: usize = 2048;
+
 const AVG_PAYLOAD_SIZE: usize = 1024;
 
 const CLEANUP_BATCH_INTERVAL: u64 = 10;
@@ -111,6 +116,14 @@ fn parse_shred(data: Bytes) -> ParseResult {
     // 0 = invalid, 1 = data, 2 = coding. Same LUT used by `parse_shred_header`.
     let kind = VARIANT_KIND_LUT[variant as usize];
     if kind == 0 {
+        return ParseResult::InvalidVariant;
+    }
+
+    // Reject oversized datagrams before the copy below: a legit shred fits in
+    // ~1232B and batch datagrams are detected earlier, so a large packet here is
+    // malformed. Without this, an untrusted sender could force a 64KB alloc+memcpy
+    // on the reject path (the copy precedes slot/coding-header validation).
+    if data.len() > MAX_SHRED_DATAGRAM_SIZE {
         return ParseResult::InvalidVariant;
     }
 
