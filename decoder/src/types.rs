@@ -32,8 +32,6 @@ pub struct DecodeResult {
     pub transactions: Vec<DecodedTransaction>,
     /// Nanoseconds since Unix epoch when we first saw a shred for this slot.
     pub first_seen_ns: u64,
-    /// Nanoseconds since Unix epoch when we first saw a shred (data or coding)
-    pub fec_first_seen_ns: u64,
 }
 
 /// Raw shred-payload path: returns combined bincode-serialized `Vec<Entry>`
