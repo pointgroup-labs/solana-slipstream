@@ -7,6 +7,27 @@ host and measure with the built-in loopback bench.
 
 ## What we already know (measured)
 
+**On the live Jito feed (production box, batch_size=1):**
+
+```
+recv→emit latency: p50 ~67–85µs   p99 ~210–310µs   (±~20µs run-to-run)
+```
+
+The pipeline is **complete** — zero loss at every layer (kernel UDP `drops=0`,
+listener `forwarded/received=99.99%`, `worker_drops=0`, FEC `success=100%`).
+recv→emit is stamped at `GrpcEmitter::emit` entry (excludes proto/broadcast); use
+`CallbackEmitter` for true in-process end-to-end.
+
+Two latency hypotheses were tested against the live box and **refuted** — do not
+re-attempt: (1) raising `SO_BUSY_POLL` *regresses* without core isolation (the box
+already busy-polls at `net.core.busy_read=50`; a 250µs per-socket budget made it
+p50 67→89µs, p99 →600–986µs — spinning receivers starve the decode workers, so
+busy-poll is a *complement* to dedicated cores, not a standalone lever); (2)
+run-to-completion is not the tail (loopback A/B + review) and loses slot-partitioned
+parallelism.
+
+**Loopback (dev) baseline:**
+
 The software pipeline delivers shred→tx in microseconds. On the loopback bench
 (`bench --pcap`, single shared box):
 
@@ -29,6 +50,26 @@ solana_slipstream bench --pcap /path/shreds.pcap --rate 50000  # loopback (dev)
 ```
 
 ---
+
+## Tier 0 — Reboot-free first, and the validator caveat
+
+**This box also runs an `agave-validator` (pid 1541) beside the arb bot.** So
+"core isolation for slipstream" is a *capacity tradeoff* against the validator, not
+free headroom — and runtime cpuset/RT changes on a live validator carry their own
+risk. Most of the scheduler-contention win needs no reboot:
+
+- **`chrt -f 1` (SCHED_FIFO prio 1)** — slipstream preempts normal (`SCHED_OTHER`)
+  tasks so a landed shred is serviced immediately, but yields to the validator's
+  higher-priority RT threads. Safe *only with busy-poll off* (threads block/yield,
+  can't monopolize a core). Measured: p99 238→207µs, p50 85→77µs — modest,
+  reversible. Make permanent via systemd `CPUSchedulingPolicy=fifo`,
+  `CPUSchedulingPriority=1`.
+- **cgroup `cpuset`** — confine other tasks to a core subset, reserve the rest for
+  slipstream. Captures most of the p99 win, runtime + reversible, but squeezes the
+  validator — measure its effect before keeping it.
+
+Only `nohz_full`/`isolcpus`/`rcu_nocbs` (Tier 1) need a reboot; they add the
+last-mile timer-tick jitter on top of what `chrt`/`cpuset` already remove.
 
 ## Tier 1 — Core isolation (kills the scheduler tail)
 
@@ -186,7 +227,8 @@ in `server/src/main.rs`.
 
 ## Order of operations
 
-1. Tier 1 (core isolation) + re-run the bench. **Most of the tail should vanish here.**
+0. Tier 0 (reboot-free: `chrt -f 1`, then `cpuset`) — modest but free; bank it before any reboot.
+1. Tier 1 (core isolation, **reboot**) + re-run the bench. The last-mile tail.
 2. Tier 2 (NIC/IRQ alignment) + re-measure on real NIC via `recvmmsg`.
 3. Only if you still need lower: Tier 3 (AF_XDP), measured against the same bench.
 
