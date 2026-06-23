@@ -388,23 +388,43 @@ fn wall_ns() -> u64 {
         .unwrap_or(0)
 }
 
-fn log_split(worker_id: usize, recv: &mut Vec<u64>, decode: &mut Vec<u64>) {
-    fn pct(v: &mut [u64], p: f64) -> u64 {
-        if v.is_empty() {
-            return 0;
-        }
-        v.sort_unstable();
-        let i = (((p / 100.0) * (v.len() - 1) as f64).round() as usize).min(v.len() - 1);
-        v[i]
+fn pct(v: &mut [u64], p: f64) -> u64 {
+    if v.is_empty() {
+        return 0;
     }
+    v.sort_unstable();
+    let i = (((p / 100.0) * (v.len() - 1) as f64).round() as usize).min(v.len() - 1);
+    v[i]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_split(
+    worker_id: usize,
+    recv: &mut Vec<u64>,
+    decode: &mut Vec<u64>,
+    recv_emit: &mut Vec<u64>,
+    stale: &mut Vec<u64>,
+    emit: &mut Vec<u64>,
+) {
     let n = recv.len();
-    let (rp50, rp99) = (pct(recv, 50.0), pct(recv, 99.0));
-    let (dc50, dc99) = (pct(decode, 50.0), pct(decode, 99.0));
     log::info!(
-        "SPLIT w{worker_id} n={n} | recv_path p50={rp50}µs p99={rp99}µs | decode p50={dc50}µs p99={dc99}µs"
+        "SPLIT w{worker_id} n={n} | recv_all p50={}µs p99={}µs | decode p50={}µs p99={}µs | recv_emit p50={}µs p99={}µs | stale p50={}µs p99={}µs | emit p50={}µs p99={}µs",
+        pct(recv, 50.0),
+        pct(recv, 99.0),
+        pct(decode, 50.0),
+        pct(decode, 99.0),
+        pct(recv_emit, 50.0),
+        pct(recv_emit, 99.0),
+        pct(stale, 50.0),
+        pct(stale, 99.0),
+        pct(emit, 50.0),
+        pct(emit, 99.0),
     );
     recv.clear();
     decode.clear();
+    recv_emit.clear();
+    stale.clear();
+    emit.clear();
 }
 
 fn worker_loop(
@@ -421,6 +441,9 @@ fn worker_loop(
     let profile_split = std::env::var("SLIPSTREAM_PROFILE_SPLIT").is_ok();
     let mut split_recv: Vec<u64> = Vec::new();
     let mut split_decode: Vec<u64> = Vec::new();
+    let mut split_recv_emit: Vec<u64> = Vec::new();
+    let mut split_stale: Vec<u64> = Vec::new();
+    let mut split_emit: Vec<u64> = Vec::new();
 
     debug!("Decoder worker {} started", worker_id);
 
@@ -440,18 +463,43 @@ fn worker_loop(
                 let results = decoder.process_packets_arrival(&batch, arrival_ns);
                 if profile_split {
                     let t1 = wall_ns();
-                    if arrival_ns > 0 && t0 > arrival_ns && split_recv.len() < 200_000 {
-                        split_recv.push((t0 - arrival_ns) / 1_000);
+                    let rp = if arrival_ns > 0 && t0 > arrival_ns {
+                        (t0 - arrival_ns) / 1_000
+                    } else {
+                        0
+                    };
+                    if split_recv.len() < 200_000 {
+                        split_recv.push(rp);
                     }
                     if split_decode.len() < 200_000 {
                         split_decode.push(t1.saturating_sub(t0) / 1_000);
                     }
+                    if !results.is_empty() && split_recv_emit.len() < 200_000 {
+                        split_recv_emit.push(rp);
+                    }
+                    for r in &results {
+                        if split_stale.len() < 200_000 {
+                            split_stale.push(arrival_ns.saturating_sub(r.first_seen_ns) / 1_000);
+                        }
+                    }
                     if split_recv.len() >= 20_000 {
-                        log_split(worker_id, &mut split_recv, &mut split_decode);
+                        log_split(
+                            worker_id,
+                            &mut split_recv,
+                            &mut split_decode,
+                            &mut split_recv_emit,
+                            &mut split_stale,
+                            &mut split_emit,
+                        );
                     }
                 }
+                let te0 = if profile_split { wall_ns() } else { 0 };
+                let had_results = !results.is_empty();
                 for result in results {
                     emitter.emit(result);
+                }
+                if profile_split && had_results && split_emit.len() < 200_000 {
+                    split_emit.push(wall_ns().saturating_sub(te0) / 1_000);
                 }
             }
             WorkerRequest::MetricsRequest => {
