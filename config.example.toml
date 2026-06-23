@@ -39,11 +39,14 @@ bind_device = "doublezero1"
 # multicast_iface = "10.0.0.1"
 
 
-# Pipeline. Listener fields are defaults for sources that don't override, plus
-# they configure the shared packet channel between listeners and the decoder.
+# Pipeline. Listener fields are defaults for sources that don't override.
+# batch_size/batch_timeout_ms bound how long the listener accumulates packets
+# before flushing to the decoder workers — lower = lower latency, more syscalls.
+# 1 = per-burst flush (route each recvmmsg burst immediately); raise only if
+# syscall/channel overhead outweighs latency at your packet rate.
 [listener]
 channel_size = 10000
-batch_size = 64
+batch_size = 1
 batch_timeout_ms = 1
 
 [decoder]

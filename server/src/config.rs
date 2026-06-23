@@ -200,7 +200,11 @@ fn default_channel_size() -> usize {
     10000
 }
 fn default_batch_size() -> usize {
-    64
+    // Per-burst flush: 1 makes the listener route each `recvmmsg` burst the
+    // moment it drains, instead of pooling packets across syscalls. Pooling to
+    // 32 is a multi-millisecond floor at realistic per-thread rates; for
+    // microsecond delivery the batch must not wait.
+    1
 }
 fn default_batch_timeout() -> u64 {
     1
@@ -343,7 +347,7 @@ mod tests {
         let config = Config::default();
         let lc = config.to_listener_config();
         assert_eq!(lc.num_threads, 4);
-        assert_eq!(lc.batch_size, 64);
+        assert_eq!(lc.batch_size, 1);
     }
 
     #[test]

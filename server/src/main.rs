@@ -29,6 +29,7 @@
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 mod config;
+mod emitter;
 mod filter_registry;
 mod jito_heartbeat;
 mod listener;
@@ -64,13 +65,10 @@ use std::{
 };
 
 use clap::Parser;
-use crossbeam_channel::{Receiver, bounded};
 use log::{error, info, warn};
 use tokio::sync::broadcast;
 
-use solana_slipstream_decoder::{
-    DecodeResult, PacketBatch, ShredDecoder, batch, parallel::ParallelDecoder,
-};
+use solana_slipstream_decoder::{ShredDecoder, batch, parallel::ParallelDecoder};
 
 use crate::{
     config::Config,
@@ -135,6 +133,16 @@ struct Args {
     /// flow through the full-slot decoder. Use to A/B boundary-tx loss vs latency.
     #[arg(long)]
     full_slot_only: bool,
+
+    /// Loopback latency bench: replay a pcap over 127.0.0.1 through the live
+    /// listener→worker→emit pipeline and print recv→emit latency percentiles.
+    #[arg(long)]
+    bench_loopback: Option<String>,
+
+    /// Target send rate (packets/sec) for `--bench-loopback`. Keep below
+    /// saturation to measure steady-state latency rather than queue buildup.
+    #[arg(long, default_value = "50000")]
+    bench_rate: u64,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -151,6 +159,10 @@ fn main() -> anyhow::Result<()> {
 
     if let Some(pcap_path) = &args.replay {
         return run_replay_mode(pcap_path, args.replay_delay_ms, args.full_slot_only);
+    }
+
+    if let Some(pcap_path) = &args.bench_loopback {
+        return run_loopback_bench(pcap_path, args.bench_rate, args.decoder_threads);
     }
 
     let config = if let Some(config_path) = &args.config {
@@ -234,8 +246,25 @@ fn main() -> anyhow::Result<()> {
         filter_registry.clone(),
     );
 
-    // Shared channel for all listeners — packets from all sources go to the same decoder
-    let (packet_sender, packet_receiver) = bounded::<PacketBatch>(config.listener.channel_size);
+    // Worker-direct emit: each decoder worker owns a GrpcEmitter and broadcasts
+    // transactions straight to gRPC subscribers. The packet path is a single hop
+    // (listener → worker → broadcast); there is no listener→main channel and no
+    // result round-trip.
+    let parallel_decoder = ParallelDecoder::new(
+        config.decoder.num_threads,
+        512,
+        exit.clone(),
+        (0..config.decoder.num_threads)
+            .map(|_| {
+                Box::new(crate::emitter::GrpcEmitter::new(
+                    filter_registry.clone(),
+                    tx_sender.clone(),
+                    server_metrics.clone(),
+                )) as Box<dyn solana_slipstream_decoder::parallel::Emitter>
+            })
+            .collect(),
+    );
+    let worker_senders: Vec<_> = parallel_decoder.worker_senders().to_vec();
 
     if has_jito_sources {
         let rt = tokio::runtime::Runtime::new()?;
@@ -250,7 +279,8 @@ fn main() -> anyhow::Result<()> {
 
         let listener = ShredListener::new(
             listener_config,
-            packet_sender.clone(),
+            worker_senders.clone(),
+            config.decoder.num_threads,
             exit.clone(),
             listener_metrics.clone(),
         )?;
@@ -261,21 +291,22 @@ fn main() -> anyhow::Result<()> {
 
     info!("Ready - waiting for shreds...");
 
-    run_main_loop(
-        packet_receiver,
-        tx_sender,
+    let parallel_decoder = run_main_loop(
+        parallel_decoder,
         exit.clone(),
         listener_metrics.clone(),
         server_metrics.clone(),
-        filter_registry,
         Duration::from_secs(config.metrics_interval_secs),
-        config.decoder.num_threads,
     );
 
     info!("Shutting down...");
+    // Listeners first: they hold clones of the worker senders, so workers stay
+    // blocked in recv until every listener thread has dropped its clones. Only
+    // then does parallel_decoder.shutdown() see channel disconnect and join.
     for listener in listeners {
         listener.shutdown();
     }
+    parallel_decoder.shutdown();
     grpc_handle.shutdown();
     info!("Stopped.");
     Ok(())
@@ -466,73 +497,162 @@ fn run_replay_shreds(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Replay a pcap over `127.0.0.1` through the live listener→worker→emit
+/// pipeline and report recv→emit latency percentiles. Measures the software
+/// latency stack (recv stamp, channel, decode, emit) end-to-end; only the
+/// NIC-ingress slice differs from production (loopback has none).
+fn run_loopback_bench(pcap_path: &str, rate_pps: u64, num_workers: usize) -> anyhow::Result<()> {
+    use std::net::{SocketAddr, UdpSocket};
+    use std::time::{Duration, Instant};
+
+    info!("=== LOOPBACK LATENCY BENCH ===");
+    let packets = replay::read_pcap_packets(pcap_path)?;
+    if packets.is_empty() {
+        anyhow::bail!("pcap '{}' yielded no usable packets", pcap_path);
+    }
+    let num_workers = num_workers.max(1);
+    info!(
+        "Loaded {} packets; {} workers; target {} pps",
+        packets.len(),
+        num_workers,
+        rate_pps
+    );
+
+    let exit = Arc::new(AtomicBool::new(false));
+
+    // Each worker owns a latency-recording emitter — no gRPC, no broadcast.
+    let emitters: Vec<Box<dyn solana_slipstream_decoder::parallel::Emitter>> = (0..num_workers)
+        .map(|_| {
+            Box::new(emitter::BenchEmitter::new())
+                as Box<dyn solana_slipstream_decoder::parallel::Emitter>
+        })
+        .collect();
+    let decoder = ParallelDecoder::new(num_workers, 512, exit.clone(), emitters);
+    let worker_senders = decoder.worker_senders().to_vec();
+
+    // Bind the listener to a free loopback port (probe :0, reuse the port).
+    let probe = UdpSocket::bind("127.0.0.1:0")?;
+    let port = probe.local_addr()?.port();
+    drop(probe);
+    let bind_addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("loopback addr");
+
+    let listener_metrics = Arc::new(ListenerMetrics::new());
+    let listener_config = listener::ListenerConfig {
+        bind_addr,
+        num_threads: 1,
+        ..Default::default()
+    };
+    let listener = ShredListener::new(
+        listener_config,
+        worker_senders,
+        num_workers,
+        exit.clone(),
+        listener_metrics.clone(),
+    )?;
+
+    // Let the receiver finish binding before the first packet.
+    std::thread::sleep(Duration::from_millis(150));
+
+    // Paced sender: bursts of 32 spaced to approximate `rate_pps`, so we measure
+    // steady-state latency rather than recv-buffer saturation.
+    let sender = UdpSocket::bind("127.0.0.1:0")?;
+    let burst = 32usize;
+    let burst_interval = Duration::from_nanos(burst as u64 * 1_000_000_000 / rate_pps.max(1));
+    let send_start = Instant::now();
+    let mut sent = 0u64;
+    for chunk in packets.chunks(burst) {
+        let t = Instant::now();
+        for pkt in chunk {
+            if sender.send_to(pkt.as_ref(), bind_addr).is_ok() {
+                sent += 1;
+            }
+        }
+        if let Some(rem) = burst_interval.checked_sub(t.elapsed()) {
+            std::thread::sleep(rem);
+        }
+    }
+    let send_elapsed = send_start.elapsed();
+    info!(
+        "Sent {} packets in {:.2?} ({:.0} pps actual)",
+        sent,
+        send_elapsed,
+        sent as f64 / send_elapsed.as_secs_f64().max(1e-9)
+    );
+
+    // Settle, then collect once: per-run latency samples are few (~one per FEC
+    // set) and well under the tracker's ring, so a single drain captures them.
+    std::thread::sleep(Duration::from_millis(750));
+    let (shred, fec, _slots, _fecsets, _high, mut latency) = decoder.collect_metrics();
+
+    exit.store(true, Ordering::SeqCst);
+    listener.shutdown();
+    decoder.shutdown();
+
+    let snap = listener_metrics.snapshot();
+    let txs = shred.transactions_extracted + shred.fec_set_transactions_extracted;
+    info!("--- results ---");
+    info!(
+        "listener: {} | shreds_added={} txs={} fec_recovered_sets={}",
+        snap.summary(),
+        shred.shreds_added,
+        txs,
+        fec.recovery_successes
+    );
+    if latency.is_empty() {
+        warn!("no recv→emit latency samples (no txs decoded — check pcap/rate)");
+        return Ok(());
+    }
+    latency.sort_unstable();
+    let pct = |p: f64| -> u64 {
+        let idx = ((p / 100.0) * (latency.len() - 1) as f64).round() as usize;
+        latency[idx.min(latency.len() - 1)]
+    };
+    info!(
+        "recv→emit latency (µs): min={} p50={} p90={} p99={} p99.9={} max={} (n={})",
+        latency[0],
+        pct(50.0),
+        pct(90.0),
+        pct(99.0),
+        pct(99.9),
+        latency[latency.len() - 1],
+        latency.len(),
+    );
+
+    Ok(())
+}
+
+/// Metrics-ticker loop. With worker-direct emit, the hot path never passes
+/// through this thread — listeners route to workers, workers broadcast to gRPC.
+/// This loop owns the decoder solely for lifecycle (shutdown) and polls
+/// `collect_metrics` once per `metrics_interval`.
 fn run_main_loop(
-    packet_receiver: Receiver<PacketBatch>,
-    tx_sender: broadcast::Sender<Arc<Transaction>>,
+    parallel_decoder: ParallelDecoder,
     exit: Arc<AtomicBool>,
     listener_metrics: Arc<ListenerMetrics>,
     server_metrics: Arc<ServerMetrics>,
-    filter_registry: Arc<FilterRegistry>,
     metrics_interval: Duration,
-    num_decoder_threads: usize,
-) {
-    let mut parallel_decoder = ParallelDecoder::new(num_decoder_threads, 512, exit.clone());
-    let mut latency_tracker = LatencyTracker::new();
+) -> ParallelDecoder {
     let mut last_report = Instant::now();
-    let timeout = Duration::from_millis(10);
 
     while !exit.load(Ordering::Relaxed) {
-        // Receive packet batch from UDP listeners
-        let batch = match packet_receiver.recv_timeout(timeout) {
-            Ok(batch) => batch,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                let results = parallel_decoder.drain_results();
-                emit_results(results, &tx_sender, &filter_registry, &mut latency_tracker);
-
-                if last_report.elapsed() >= metrics_interval {
-                    report_metrics(
-                        &parallel_decoder,
-                        &listener_metrics,
-                        &server_metrics,
-                        &latency_tracker,
-                    );
-                    last_report = Instant::now();
-                }
-                continue;
-            }
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                warn!("Channel disconnected");
-                break;
-            }
-        };
-
-        parallel_decoder.dispatch(&batch);
-
-        let results = parallel_decoder.drain_results();
-        emit_results(results, &tx_sender, &filter_registry, &mut latency_tracker);
-
-        if last_report.elapsed() >= metrics_interval {
-            report_metrics(
-                &parallel_decoder,
-                &listener_metrics,
-                &server_metrics,
-                &latency_tracker,
-            );
+        let remaining = metrics_interval.saturating_sub(last_report.elapsed());
+        if remaining.is_zero() {
+            report_metrics(&parallel_decoder, &listener_metrics, &server_metrics);
             last_report = Instant::now();
+            continue;
         }
+
+        // Coarse sleep loop so ctrl-C remains responsive. Sleep granularity is
+        // irrelevant here — no packet work happens on this thread.
+        let sleep = remaining.min(Duration::from_millis(100));
+        std::thread::sleep(sleep);
     }
 
-    let results = parallel_decoder.drain_results();
-    emit_results(results, &tx_sender, &filter_registry, &mut latency_tracker);
-    report_metrics(
-        &parallel_decoder,
-        &listener_metrics,
-        &server_metrics,
-        &latency_tracker,
-    );
-
-    parallel_decoder.shutdown();
+    report_metrics(&parallel_decoder, &listener_metrics, &server_metrics);
+    // Returned, not shut down here: the listeners hold clones of the worker
+    // senders, so workers won't see channel disconnect until the listeners stop.
+    // main() shuts listeners down first, then calls parallel_decoder.shutdown().
+    parallel_decoder
 }
 
 async fn spawn_jito_heartbeats(
@@ -612,51 +732,9 @@ async fn spawn_jito_heartbeats(
     Ok(())
 }
 
-/// Convert decode results to proto transactions and send to gRPC broadcast channel.
-/// All fields are already Bytes (zero-copy slices of the payload buffer) — we just
-/// move them into the proto struct. No allocation, no copying on the hot path.
-/// Bytes::clone() is O(1) (Arc increment), so broadcasting to N subscribers is cheap.
-///
-/// `filter_registry.admits()` is the union-filter pre-gate. Txs that no subscriber
-/// wants are dropped here before proto construction — saves the per-tx
-/// `Arc::new(proto)` allocation, the broadcast send, and K subscriber-side
-/// filter iterations.
-fn emit_results(
-    results: Vec<DecodeResult>,
-    tx_sender: &broadcast::Sender<Arc<Transaction>>,
-    filter_registry: &Arc<FilterRegistry>,
-    latency_tracker: &mut LatencyTracker,
-) {
-    for result in results {
-        // Record pipeline latency: first_shred_received → transaction_emitted
-        latency_tracker.record_from_ns(result.first_seen_ns);
-
-        for tx in result.transactions {
-            if !filter_registry.admits(&tx.account_keys) {
-                continue;
-            }
-
-            let proto_tx = Transaction {
-                signature: tx.signature,
-                data: tx.data,
-                slot: result.slot,
-                unverified_match: false,
-                received_at_ns: result.first_seen_ns,
-                account_keys: tx.account_keys,
-            };
-
-            let _ = tx_sender.send(Arc::new(proto_tx));
-        }
-    }
-}
-
-fn report_metrics(
-    decoder: &ParallelDecoder,
-    listener: &ListenerMetrics,
-    server: &ServerMetrics,
-    latency: &LatencyTracker,
-) {
-    let (shred, fec, tracked_slots, tracked_fec_sets, highest_slot) = decoder.collect_metrics();
+fn report_metrics(decoder: &ParallelDecoder, listener: &ListenerMetrics, server: &ServerMetrics) {
+    let (shred, fec, tracked_slots, tracked_fec_sets, highest_slot, latency_samples) =
+        decoder.collect_metrics();
     info!(
         "METRICS | slots={} fec_sets={} highest={} | {} | {} | {} | {} | {}",
         tracked_slots,
@@ -666,7 +744,7 @@ fn report_metrics(
         shred.summary(),
         fec.summary(),
         server.snapshot().summary(),
-        latency.summary(),
+        LatencyTracker::summary_of(&latency_samples, latency_samples.len() as u64),
     );
 
     // Decode-source breakdown: txs that came straight from DATA shreds vs txs
