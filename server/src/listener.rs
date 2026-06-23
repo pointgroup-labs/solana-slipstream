@@ -32,8 +32,9 @@ const UDP_BUFFER_SIZE: usize = 65536;
 /// Minimum accepted packet size. Filters out noise/probes.
 const MIN_PACKET_SIZE: usize = 64;
 
-/// Kernel receive buffer size (8MB) to reduce drops under burst traffic.
-const RECV_BUFFER_SIZE: usize = 8 * 1024 * 1024;
+/// Kernel receive buffer (16MB) to absorb bursts without drops. Matches the
+/// production bot's `SO_RCVBUF`; the box's `rmem_max` already permits it.
+const RECV_BUFFER_SIZE: usize = 16 * 1024 * 1024;
 
 /// Number of packets to receive in a single recvmmsg syscall (Linux only).
 /// Kept moderate (16) because batch packets can be 30-60KB each,
@@ -191,7 +192,6 @@ fn create_reuseport_socket(
     #[cfg(unix)]
     socket.set_reuse_port(true)?;
 
-    // 8MB receive buffer to absorb bursts without kernel drops
     socket.set_recv_buffer_size(RECV_BUFFER_SIZE)?;
 
     // Pin socket to a specific network device (e.g. `doublezero1`) BEFORE bind.
