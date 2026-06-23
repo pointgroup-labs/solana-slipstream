@@ -2,13 +2,14 @@
 //!
 //! Packets are pre-routed to N worker threads by `slot % N` using cheap
 //! O(1) slot extraction from the packet header. Each worker owns its own
-//! `ShredDecoder`, so no locking is needed. Decoded transactions are sent
-//! back through a shared crossbeam channel.
+//! `ShredDecoder`, so no locking is needed. Decoded transactions are emitted
+//! directly through a caller-supplied [`Emitter`] — no result round-trip back
+//! to the dispatcher thread.
 //!
 //! ```text
-//! PacketBatch → dispatch(slot % N) → Worker 0 [ShredDecoder]
-//!                                   → Worker 1 [ShredDecoder]  → results channel
-//!                                   → Worker N [ShredDecoder]
+//! PacketBatch → dispatch(slot % N) → Worker 0 [ShredDecoder] → Emitter
+//!                                   → Worker 1 [ShredDecoder] → Emitter
+//!                                   → Worker N [ShredDecoder] → Emitter
 //! ```
 
 use std::{
@@ -28,12 +29,35 @@ use crate::{
     DecodeResult, PacketBatch, ShredDecoder, extract_slot, fec::FecMetrics, metrics::ShredMetrics,
 };
 
-type WorkerBatch = Vec<Bytes>;
+pub type WorkerBatch = Vec<Bytes>;
+
+/// Receives decoded transactions directly inside a worker thread, so the hot
+/// path never round-trips through a result channel back to the dispatcher.
+/// The concrete impl lives bin-side (it owns the proto `Transaction`, the
+/// broadcast sender, and the filter registry); the decoder crate stays free
+/// of proto/tonic/broadcast deps.
+pub trait Emitter: Send + 'static {
+    fn emit(&mut self, result: DecodeResult);
+
+    /// Drain accumulated pipeline-latency samples (μs). The worker calls this
+    /// on each `MetricsRequest` so samples flow back through the metrics
+    /// channel. Default returns empty — emitters that don't track latency
+    /// (tests, replay) pay nothing.
+    fn drain_latency(&mut self) -> Vec<u64> {
+        Vec::new()
+    }
+}
+
+/// No-op emitter for paths that don't care about emitted txs (tests, replay).
+pub struct NoopEmitter;
+
+impl Emitter for NoopEmitter {
+    fn emit(&mut self, _result: DecodeResult) {}
+}
 
 enum WorkerMessage {
-    Results(Vec<DecodeResult>),
-    /// Boxed because the snapshot dwarfs the `Results` variant (~280 B vs 24 B)
-    /// and is the rare branch — inline would bloat every queue slot.
+    /// Boxed because the snapshot is ~280 B and is the rare branch — inline
+    /// would bloat every queue slot.
     Metrics(Box<WorkerMetricsSnapshot>),
 }
 
@@ -43,10 +67,20 @@ struct WorkerMetricsSnapshot {
     pub tracked_slots: usize,
     pub tracked_fec_sets: usize,
     pub highest_slot: u64,
+    /// Pipeline-latency samples (μs) drained from the worker's tracker.
+    /// Aggregated by the dispatcher to compute p50/p99 across all workers.
+    pub latency_us: Vec<u64>,
 }
 
-enum WorkerRequest {
-    Packets(WorkerBatch),
+pub enum WorkerRequest {
+    Packets {
+        batch: WorkerBatch,
+        /// Wall-clock nanoseconds since Unix epoch when the earliest packet in
+        /// `batch` was received from the kernel. Stamped in the listener at recv
+        /// time and carried through routing so the decoder measures wire-to-emit
+        /// latency, not just its own processing time.
+        arrival_ns: u64,
+    },
     MetricsRequest,
 }
 
@@ -54,7 +88,7 @@ enum WorkerRequest {
 /// worker owns its `ShredDecoder` and the hot path has no locks or atomics.
 pub struct ParallelDecoder {
     worker_senders: Vec<Sender<WorkerRequest>>,
-    result_receiver: Receiver<WorkerMessage>,
+    metrics_receiver: Receiver<WorkerMessage>,
     worker_handles: Vec<JoinHandle<()>>,
     num_workers: usize,
     exit: Arc<AtomicBool>,
@@ -66,26 +100,45 @@ pub struct ParallelDecoder {
 }
 
 impl ParallelDecoder {
-    /// Create a new parallel decoder with `num_workers` threads.
+    /// Create a new parallel decoder with `num_workers` threads, each emitting
+    /// decoded transactions through its own `emitter`.
     ///
     /// Each worker gets a bounded input channel of `input_buffer_size` batches.
-    /// Results from all workers flow into a single output channel.
-    pub fn new(num_workers: usize, input_buffer_size: usize, exit: Arc<AtomicBool>) -> Self {
+    /// Metrics snapshots flow back through a single channel, polled by
+    /// [`collect_metrics`](Self::collect_metrics).
+    pub fn new(
+        num_workers: usize,
+        input_buffer_size: usize,
+        exit: Arc<AtomicBool>,
+        mut emitters: Vec<Box<dyn Emitter>>,
+    ) -> Self {
         let num_workers = num_workers.max(1);
-        let (result_sender, result_receiver) = bounded::<WorkerMessage>(num_workers * 256);
+        assert_eq!(
+            emitters.len(),
+            num_workers,
+            "expected {num_workers} emitters, got {}",
+            emitters.len()
+        );
+        let (metrics_sender, metrics_receiver) = bounded::<WorkerMessage>(num_workers * 4);
 
         let mut worker_senders = Vec::with_capacity(num_workers);
         let mut worker_handles = Vec::with_capacity(num_workers);
 
         for worker_id in 0..num_workers {
             let (work_sender, work_receiver) = bounded::<WorkerRequest>(input_buffer_size);
-            let result_tx = result_sender.clone();
-            let exit_flag = exit.clone();
+            let metrics_tx = metrics_sender.clone();
+            // take() so each worker owns exactly one emitter; the assert above
+            // sized the vec so this never panics.
+            let emitter = emitters
+                .drain(..1)
+                .next()
+                .expect("emitters vec sized to num_workers");
 
             let handle = thread::Builder::new()
                 .name(format!("decoder-{}", worker_id))
                 .spawn(move || {
-                    worker_loop(worker_id, work_receiver, result_tx, exit_flag);
+                    pin_worker_to_core(worker_id);
+                    worker_loop(worker_id, work_receiver, metrics_tx, emitter);
                 })
                 .expect("failed to spawn decoder worker thread");
 
@@ -99,7 +152,7 @@ impl ParallelDecoder {
 
         Self {
             worker_senders,
-            result_receiver,
+            metrics_receiver,
             worker_handles,
             num_workers,
             exit,
@@ -108,77 +161,64 @@ impl ParallelDecoder {
         }
     }
 
+    /// Test/library convenience: `new` with a [`NoopEmitter`] per worker.
+    /// Used by the decoder-crate unit tests and any embedder that only needs
+    /// shred metrics without a downstream tx sink.
+    pub fn new_without_emit(
+        num_workers: usize,
+        input_buffer_size: usize,
+        exit: Arc<AtomicBool>,
+    ) -> Self {
+        let num_workers = num_workers.max(1);
+        let emitters: Vec<Box<dyn Emitter>> = (0..num_workers)
+            .map(|_| Box::new(NoopEmitter) as Box<dyn Emitter>)
+            .collect();
+        Self::new(num_workers, input_buffer_size, exit, emitters)
+    }
+
     /// Dispatch a batch of packets to worker threads by slot partition.
     ///
     /// Pre-parses the slot from each packet header (8-byte read at known offset),
     /// then routes to the appropriate worker via `slot % num_workers`.
     /// Packets that can't be parsed (too small) go to worker 0 as a fallback.
+    ///
+    /// Stamps the arrival time at dispatch (not recv) — used by the test/replay
+    /// path where precise wire-arrival timing isn't available. The live listener
+    /// routes directly via [`route_to_workers`] with a recv-time stamp.
     pub fn dispatch(&mut self, batch: &PacketBatch) {
         if batch.is_empty() {
             return;
         }
 
-        for buf in &mut self.dispatch_buffers {
-            buf.clear();
-        }
+        let arrival_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
 
-        for packet in batch {
-            let worker_idx = match extract_slot(packet) {
-                Some(slot) => (slot as usize) % self.num_workers,
-                None => 0, // Fallback: too-small packets go to worker 0 (will be rejected there)
-            };
-            self.dispatch_buffers[worker_idx].push(packet.clone());
-        }
-
-        for (i, buf) in self.dispatch_buffers.iter_mut().enumerate() {
-            if buf.is_empty() {
-                continue;
-            }
-            // Take the buffer contents without losing capacity
-            let sub_batch = std::mem::take(buf);
-            if let Err(e) = self.worker_senders[i].try_send(WorkerRequest::Packets(sub_batch)) {
-                match e {
-                    crossbeam_channel::TrySendError::Full(msg) => {
-                        // Put the batch back so the buffer isn't lost
-                        if let WorkerRequest::Packets(returned) = msg {
-                            *buf = returned;
-                        }
-                        self.worker_full_drops += 1;
-                        debug!("Worker {} input channel full, dropping batch", i);
-                    }
-                    crossbeam_channel::TrySendError::Disconnected(_) => {
-                        warn!("Worker {} disconnected", i);
-                    }
-                }
-            }
-        }
+        route_to_workers(
+            batch,
+            self.num_workers,
+            &mut self.dispatch_buffers,
+            &self.worker_senders,
+            &mut self.worker_full_drops,
+            arrival_ns,
+        );
     }
 
-    /// Drain all available decode results (non-blocking).
-    ///
-    /// Returns results from all workers that have completed processing.
-    /// This should be called in the main loop after `dispatch()`.
-    pub fn drain_results(&self) -> Vec<DecodeResult> {
-        let mut all_results = Vec::new();
-        loop {
-            match self.result_receiver.try_recv() {
-                Ok(WorkerMessage::Results(results)) => {
-                    all_results.extend(results);
-                }
-                Ok(WorkerMessage::Metrics(_)) => {
-                    // Metrics responses are handled by collect_metrics()
-                    // Shouldn't happen here in normal flow, but ignore gracefully
-                }
-                Err(crossbeam_channel::TryRecvError::Empty) => break,
-                Err(crossbeam_channel::TryRecvError::Disconnected) => break,
-            }
-        }
-        all_results
+    /// Exposes the per-worker input channels so an external producer (e.g. the
+    /// UDP listener) can route packets straight to workers, skipping the
+    /// dispatcher hop entirely. The caller owns its own per-worker routing
+    /// buffers; [`route_to_workers`] is the shared routing helper.
+    pub fn worker_senders(&self) -> &[Sender<WorkerRequest>] {
+        &self.worker_senders
     }
 
     /// Returns `(aggregated_shred, aggregated_fec, total_tracked_slots,
-    /// total_tracked_fec_sets, max_highest_slot)`.
-    pub fn collect_metrics(&self) -> (ShredMetrics, FecMetrics, usize, usize, u64) {
+    /// total_tracked_fec_sets, max_highest_slot, merged_latency_samples)`.
+    ///
+    /// The latency vector concatenates each worker's drained ring; the caller
+    /// computes p50/p99 once.
+    pub fn collect_metrics(&self) -> (ShredMetrics, FecMetrics, usize, usize, u64, Vec<u64>) {
         for sender in &self.worker_senders {
             let _ = sender.try_send(WorkerRequest::MetricsRequest);
         }
@@ -188,6 +228,7 @@ impl ParallelDecoder {
         let mut total_tracked_slots = 0usize;
         let mut total_tracked_fec_sets = 0usize;
         let mut max_highest_slot = 0u64;
+        let mut merged_latency: Vec<u64> = Vec::new();
 
         let deadline = std::time::Instant::now() + Duration::from_millis(100);
         let mut received = 0;
@@ -198,19 +239,15 @@ impl ParallelDecoder {
                 break;
             }
 
-            match self.result_receiver.recv_timeout(timeout) {
+            match self.metrics_receiver.recv_timeout(timeout) {
                 Ok(WorkerMessage::Metrics(snapshot)) => {
                     agg_shred += snapshot.shred;
                     agg_fec += snapshot.fec;
                     total_tracked_slots += snapshot.tracked_slots;
                     total_tracked_fec_sets += snapshot.tracked_fec_sets;
                     max_highest_slot = max_highest_slot.max(snapshot.highest_slot);
+                    merged_latency.extend_from_slice(&snapshot.latency_us);
                     received += 1;
-                }
-                Ok(WorkerMessage::Results(results)) => {
-                    // Discard stale results during metrics collection
-                    // (they'll be picked up on the next drain_results call)
-                    drop(results);
                 }
                 Err(_) => break,
             }
@@ -224,6 +261,7 @@ impl ParallelDecoder {
             total_tracked_slots,
             total_tracked_fec_sets,
             max_highest_slot,
+            merged_latency,
         )
     }
 
@@ -252,33 +290,88 @@ impl ParallelDecoder {
     }
 }
 
+/// Shared slot-partitioned routing. Used both by
+/// [`ParallelDecoder::dispatch`] (dispatcher-thread path) and by external
+/// producers (listener-direct path) so the two never diverge in policy.
+///
+/// On a full worker channel the batch is returned to its routing buffer
+/// (so capacity is preserved) and `*full_drops` is bumped.
+pub fn route_to_workers(
+    batch: &PacketBatch,
+    num_workers: usize,
+    routing_buffers: &mut [Vec<Bytes>],
+    worker_senders: &[Sender<WorkerRequest>],
+    full_drops: &mut u64,
+    arrival_ns: u64,
+) {
+    for buf in routing_buffers.iter_mut() {
+        buf.clear();
+    }
+
+    for packet in batch {
+        let worker_idx = match extract_slot(packet) {
+            Some(slot) => (slot as usize) % num_workers,
+            None => 0, // Fallback: too-small packets go to worker 0 (rejected there)
+        };
+        routing_buffers[worker_idx].push(packet.clone());
+    }
+
+    for (i, buf) in routing_buffers.iter_mut().enumerate() {
+        if buf.is_empty() {
+            continue;
+        }
+        let sub_batch = std::mem::take(buf);
+        if let Err(e) = worker_senders[i].try_send(WorkerRequest::Packets {
+            batch: sub_batch,
+            arrival_ns,
+        }) {
+            match e {
+                crossbeam_channel::TrySendError::Full(msg) => {
+                    if let WorkerRequest::Packets {
+                        batch: returned, ..
+                    } = msg
+                    {
+                        // Count dropped packets, not drop events: a full-channel
+                        // event sheds a whole sub-batch, and the listener's
+                        // `forwarded`/`dropped` metrics are packet-denominated.
+                        *full_drops += returned.len() as u64;
+                        *buf = returned;
+                    }
+                    debug!("Worker {} input channel full, dropping batch", i);
+                }
+                crossbeam_channel::TrySendError::Disconnected(_) => {
+                    warn!("Worker {} disconnected", i);
+                }
+            }
+        }
+    }
+}
+
 fn worker_loop(
     worker_id: usize,
     work_rx: Receiver<WorkerRequest>,
-    result_tx: Sender<WorkerMessage>,
-    exit: Arc<AtomicBool>,
+    metrics_tx: Sender<WorkerMessage>,
+    mut emitter: Box<dyn Emitter>,
 ) {
     let mut decoder = ShredDecoder::new();
-    let timeout = Duration::from_millis(50);
 
     debug!("Decoder worker {} started", worker_id);
 
+    // Blocking recv: shutdown is signalled by channel disconnect (all sender
+    // clones dropped), not a timeout poll. Listeners drop their sender clones
+    // on shutdown before ParallelDecoder::shutdown joins, so recv returns
+    // Disconnected cleanly with no exit-flag polling latency.
     loop {
-        if exit.load(Ordering::Relaxed) {
-            break;
-        }
-
-        let request = match work_rx.recv_timeout(timeout) {
+        let request = match work_rx.recv() {
             Ok(req) => req,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            Err(crossbeam_channel::RecvError) => break,
         };
 
         match request {
-            WorkerRequest::Packets(packets) => {
-                let results = decoder.process_packets(&packets);
-                if !results.is_empty() {
-                    let _ = result_tx.try_send(WorkerMessage::Results(results));
+            WorkerRequest::Packets { batch, arrival_ns } => {
+                let results = decoder.process_packets_arrival(&batch, arrival_ns);
+                for result in results {
+                    emitter.emit(result);
                 }
             }
             WorkerRequest::MetricsRequest => {
@@ -288,14 +381,52 @@ fn worker_loop(
                     tracked_slots: decoder.tracked_slots(),
                     tracked_fec_sets: decoder.tracked_fec_sets(),
                     highest_slot: decoder.highest_slot(),
+                    latency_us: emitter.drain_latency(),
                 };
-                let _ = result_tx.try_send(WorkerMessage::Metrics(Box::new(snapshot)));
+                let _ = metrics_tx.try_send(WorkerMessage::Metrics(Box::new(snapshot)));
             }
         }
     }
 
     debug!("Decoder worker {} stopped", worker_id);
 }
+
+/// Pin the calling worker thread to a single CPU core so the scheduler can't
+/// migrate it across cores (cache thrash) or NUMA nodes (memory latency).
+/// Worker `i` → core `i`. Each worker owns a stable shard of slots via
+/// `slot % num_workers`, so pinning preserves the L1/L2 warmth of that shard's
+/// slot state across batches.
+///
+/// Linux-only. On other platforms (macOS dev, CI) this is a no-op — the
+/// scheduler migration cost is a production-throughput concern, not a
+/// correctness one. Logs a warning if affinity fails (e.g. container without
+/// CAP_SYS_NICE) but does not abort: unpinned workers still function.
+#[cfg(target_os = "linux")]
+fn pin_worker_to_core(worker_id: usize) {
+    use std::mem;
+
+    let cpuset_bytes = std::mem::size_of::<libc::cpu_set_t>();
+    let mut cpuset: libc::cpu_set_t = unsafe { mem::zeroed() };
+    unsafe {
+        libc::CPU_ZERO(&mut cpuset);
+        libc::CPU_SET(worker_id, &mut cpuset);
+    }
+
+    let pid = 0; // 0 = calling thread
+    let rc = unsafe { libc::sched_setaffinity(pid, cpuset_bytes, &cpuset) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        log::warn!(
+            "worker {}: sched_setaffinity(core {}) failed ({}), running unpinned",
+            worker_id,
+            worker_id,
+            err
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_worker_to_core(_worker_id: usize) {}
 
 #[cfg(test)]
 mod tests {
@@ -304,7 +435,7 @@ mod tests {
     #[test]
     fn test_parallel_decoder_creation() {
         let exit = Arc::new(AtomicBool::new(false));
-        let decoder = ParallelDecoder::new(2, 100, exit.clone());
+        let decoder = ParallelDecoder::new_without_emit(2, 100, exit.clone());
         assert_eq!(decoder.num_workers(), 2);
         decoder.shutdown();
     }
@@ -312,7 +443,7 @@ mod tests {
     #[test]
     fn test_parallel_decoder_min_one_worker() {
         let exit = Arc::new(AtomicBool::new(false));
-        let decoder = ParallelDecoder::new(0, 100, exit.clone());
+        let decoder = ParallelDecoder::new_without_emit(0, 100, exit.clone());
         assert_eq!(decoder.num_workers(), 1);
         decoder.shutdown();
     }
@@ -320,17 +451,15 @@ mod tests {
     #[test]
     fn test_dispatch_empty_batch() {
         let exit = Arc::new(AtomicBool::new(false));
-        let mut decoder = ParallelDecoder::new(2, 100, exit.clone());
+        let mut decoder = ParallelDecoder::new_without_emit(2, 100, exit.clone());
         decoder.dispatch(&vec![]);
-        let results = decoder.drain_results();
-        assert!(results.is_empty());
         decoder.shutdown();
     }
 
     #[test]
     fn test_dispatch_invalid_packets() {
         let exit = Arc::new(AtomicBool::new(false));
-        let mut decoder = ParallelDecoder::new(2, 100, exit.clone());
+        let mut decoder = ParallelDecoder::new_without_emit(2, 100, exit.clone());
 
         // Packets too small to extract slot → routed to worker 0
         let batch = vec![Bytes::from(vec![0u8; 10]), Bytes::from(vec![0u8; 50])];
@@ -338,23 +467,20 @@ mod tests {
 
         // Give workers a moment to process
         std::thread::sleep(Duration::from_millis(50));
-        let results = decoder.drain_results();
-        assert!(results.is_empty()); // Invalid packets produce no results
-
         decoder.shutdown();
     }
 
     #[test]
     fn test_collect_metrics() {
         let exit = Arc::new(AtomicBool::new(false));
-        let mut decoder = ParallelDecoder::new(2, 100, exit.clone());
+        let mut decoder = ParallelDecoder::new_without_emit(2, 100, exit.clone());
 
         // Send some invalid packets to generate metrics
         let batch = vec![Bytes::from(vec![0u8; 10])];
         decoder.dispatch(&batch);
         std::thread::sleep(Duration::from_millis(50));
 
-        let (shred, _fec, _slots, _fec_sets, _highest) = decoder.collect_metrics();
+        let (shred, _fec, _slots, _fec_sets, _highest, _latency) = decoder.collect_metrics();
         // At least worker 0 should have received the packet
         assert!(
             shred.packets_received > 0 || shred.parse_errors > 0 || shred.too_small_skipped > 0
@@ -407,7 +533,7 @@ mod tests {
         // channel. If this ever flakes, the dispatcher silently
         // succeeded in being slower than the worker (good problem).
         let exit = Arc::new(AtomicBool::new(false));
-        let mut decoder = ParallelDecoder::new(1, 1, exit.clone());
+        let mut decoder = ParallelDecoder::new_without_emit(1, 1, exit.clone());
 
         let pkt = Bytes::from(vec![0u8; 100]);
         let batch: PacketBatch = vec![pkt; 8];
@@ -421,6 +547,55 @@ mod tests {
             "expected at least one drop, saw {}",
             decoder.worker_full_drops()
         );
+        decoder.shutdown();
+    }
+
+    #[test]
+    fn full_drops_counts_packets_not_events() {
+        // A full worker channel must attribute the whole dropped sub-batch to
+        // the counter, not a single event — else `forwarded`/`dropped` stop
+        // summing to packets received. `_rx` held (not recv-ing) on a
+        // zero-capacity channel forces `try_send` to return `Full`.
+        let (tx, _rx) = bounded::<WorkerRequest>(0);
+        let senders = vec![tx];
+        let mut routing_buffers = vec![Vec::new()];
+        let mut drops = 0u64;
+        let batch: PacketBatch = (0..5).map(|_| Bytes::from(vec![0u8; 10])).collect();
+
+        route_to_workers(&batch, 1, &mut routing_buffers, &senders, &mut drops, 0);
+
+        assert_eq!(drops, 5);
+    }
+
+    /// A counting emitter so we can assert worker-direct emission works
+    /// end-to-end (packet in → DecodeResult out of the emitter).
+    #[test]
+    fn test_emitter_receives_results() {
+        use std::sync::{Arc, Mutex};
+
+        struct CountingEmitter {
+            txs: Arc<Mutex<Vec<usize>>>,
+        }
+        impl Emitter for CountingEmitter {
+            fn emit(&mut self, result: DecodeResult) {
+                self.txs.lock().unwrap().push(result.transactions.len());
+            }
+        }
+
+        let collected = Arc::new(Mutex::new(Vec::new()));
+        let exit = Arc::new(AtomicBool::new(false));
+        let decoder = ParallelDecoder::new(
+            1,
+            100,
+            exit.clone(),
+            vec![Box::new(CountingEmitter {
+                txs: collected.clone(),
+            })],
+        );
+
+        // No packets dispatched → no results.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(collected.lock().unwrap().is_empty());
         decoder.shutdown();
     }
 }

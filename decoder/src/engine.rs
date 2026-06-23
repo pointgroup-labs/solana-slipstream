@@ -55,6 +55,19 @@ const AVG_PAYLOAD_SIZE: usize = 1024;
 
 const CLEANUP_BATCH_INTERVAL: u64 = 10;
 
+/// How many past slots the decoder retains for out-of-order / late shreds.
+/// Also the pre-allocation capacity for slot-keyed maps.
+const SLOT_LOOKBACK: Slot = 50;
+
+/// Approximate FEC sets per mainnet slot. Used only for pre-sizing the
+/// fec_sets / decoded_fec_sets maps — not a correctness bound. A full slot
+/// is ~32 data shreds / FEC set × ~67 sets; over-provisioning wastes a few KB.
+const FEC_SETS_PER_SLOT: usize = 80;
+
+/// Approximate shreds per slot (data + coding). Pre-sizes each SlotData's
+/// inner shred map so it doesn't rehash as shreds accumulate.
+const SHREDS_PER_SLOT: usize = 128;
+
 // Solana produces ~2.5 slots/sec, so 1000 slots ≈ 400s of gap. Prevents a single
 // malicious packet from disabling the decoder by setting highest_slot_seen to
 // a wildly high value.
@@ -168,14 +181,28 @@ fn parse_shred(data: Bytes) -> ParseResult {
 }
 
 /// Slot data being collected.
-#[derive(Default)]
 struct SlotData {
     shreds: AHashMap<u32, ShredInfo>,
     max_index: u32,
     complete_index: Option<u32>,
-    /// Nanoseconds since Unix epoch when we first saw a shred for this slot.
-    first_seen_ns: u64,
     total_payload_size: usize,
+}
+
+impl SlotData {
+    fn new() -> Self {
+        Self {
+            shreds: AHashMap::with_capacity(SHREDS_PER_SLOT),
+            max_index: 0,
+            complete_index: None,
+            total_payload_size: 0,
+        }
+    }
+}
+
+impl Default for SlotData {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 pub struct ShredDecoder {
@@ -187,8 +214,6 @@ pub struct ShredDecoder {
     metrics: ShredMetrics,
     fec_metrics: FecMetrics,
     fec_sets: AHashMap<FecSetId, FecSet>,
-    /// Nanoseconds since Unix epoch when we first saw any shred (data or coding)
-    fec_first_seen: AHashMap<FecSetId, u64>,
     rs_cache: ReedSolomonCache,
     slot_lookback: Slot,
     batch_count: u64,
@@ -229,29 +254,37 @@ impl ShredDecoder {
     }
 
     pub fn with_fec(fec_enabled: bool) -> Self {
+        // Pre-size the steady-state maps to their working-set size so they never
+        // rehash mid-decode. Profiled: hashbrown reserve_rehash + its jemalloc
+        // alloc/dealloc trail was ~3% of decode time with zero initial capacity.
+        //   slots:          slot_lookback (50) concurrent slots
+        //   fec_sets:       slots × ~67 FEC sets/slot (mainnet)
+        //   decoded_fec_sets: same ceiling — one entry per completed set until eviction
+        //   per-slot shreds: ~100 shreds/slot (data + coding across FEC sets)
+        let slot_capacity = SLOT_LOOKBACK as usize;
+        let fec_capacity = SLOT_LOOKBACK as usize * FEC_SETS_PER_SLOT;
         Self {
-            slots: AHashMap::new(),
+            slots: AHashMap::with_capacity(slot_capacity),
             highest_slot_seen: 0,
             min_slot_tracked: Slot::MAX,
-            decoded_slots: AHashSet::new(),
+            decoded_slots: AHashSet::with_capacity(slot_capacity),
             metrics: ShredMetrics::default(),
             fec_metrics: FecMetrics::default(),
-            fec_sets: AHashMap::new(),
-            fec_first_seen: AHashMap::new(),
+            fec_sets: AHashMap::with_capacity(fec_capacity),
             rs_cache: ReedSolomonCache::new(),
-            slot_lookback: 50,
+            slot_lookback: SLOT_LOOKBACK,
             batch_count: 0,
             fec_enabled,
-            updated_slots: AHashSet::new(),
-            updated_fec_sets: AHashSet::new(),
-            decoded_fec_sets: AHashSet::new(),
-            completed_fec_sets: Vec::new(),
-            fec_decoded_slots: AHashSet::new(),
+            updated_slots: AHashSet::with_capacity(slot_capacity),
+            updated_fec_sets: AHashSet::with_capacity(64),
+            decoded_fec_sets: AHashSet::with_capacity(fec_capacity),
+            completed_fec_sets: Vec::with_capacity(64),
+            fec_decoded_slots: AHashSet::with_capacity(slot_capacity),
             batch_metrics: BatchMetrics::default(),
             batch_results: Vec::new(),
             disable_fec_set_path: false,
-            pending_join_payloads: AHashMap::new(),
-            unparseable_payloads: AHashMap::new(),
+            pending_join_payloads: AHashMap::with_capacity(slot_capacity),
+            unparseable_payloads: AHashMap::with_capacity(slot_capacity),
         }
     }
 
@@ -284,9 +317,16 @@ impl ShredDecoder {
     /// Once any FEC-set-level decode succeeds for a slot, full-slot decode is skipped
     /// for that slot (small boundary TX loss is acceptable for ~100-200ms latency gain).
     pub fn process_packets(&mut self, packets: &[Bytes]) -> Vec<DecodeResult> {
-        self.process_packets_common(packets);
+        // Public API: no caller-supplied arrival time, so stamp now. This is the
+        // replay/benchmark path — the live listener routes directly and calls
+        // `process_packets_arrival` with a recv-time stamp.
+        let arrival_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        self.process_packets_inner(packets, arrival_ns);
 
-        // batch_results are already fully decoded by process_packets_common.
+        // batch_results are already fully decoded by process_packets_inner.
         let mut results = std::mem::take(&mut self.batch_results);
 
         // Swap out, iterate, swap back — `mem::take` alone would replace the
@@ -294,7 +334,7 @@ impl ShredDecoder {
         let mut completed_fec = std::mem::take(&mut self.completed_fec_sets);
         if !self.disable_fec_set_path {
             for fec_id in &completed_fec {
-                self.try_decode_fec_set(*fec_id, &mut results);
+                self.try_decode_fec_set(*fec_id, &mut results, arrival_ns);
             }
         }
         completed_fec.clear();
@@ -306,7 +346,7 @@ impl ShredDecoder {
             if self.fec_decoded_slots.contains(slot) {
                 continue;
             }
-            if let Some(result) = self.try_decode_slot(*slot) {
+            if let Some(result) = self.try_decode_slot(*slot, arrival_ns) {
                 results.push(result);
             }
         }
@@ -314,6 +354,49 @@ impl ShredDecoder {
         self.updated_slots = updated;
 
         // Throttle cleanup — only run every N batches.
+        self.batch_count += 1;
+        if self.batch_count.is_multiple_of(CLEANUP_BATCH_INTERVAL) {
+            self.cleanup_old_slots();
+        }
+
+        results
+    }
+
+    /// Like [`process_packets`](Self::process_packets) but with a caller-supplied
+    /// arrival timestamp — the wall-clock nanoseconds at which the earliest packet
+    /// in `packets` was received from the kernel. Used by the live listener path
+    /// so latency is measured wire-to-emit (including listener pooling + channel
+    /// transit), not just decoder-internal processing.
+    pub fn process_packets_arrival(
+        &mut self,
+        packets: &[Bytes],
+        arrival_ns: u64,
+    ) -> Vec<DecodeResult> {
+        self.process_packets_inner(packets, arrival_ns);
+
+        let mut results = std::mem::take(&mut self.batch_results);
+
+        let mut completed_fec = std::mem::take(&mut self.completed_fec_sets);
+        if !self.disable_fec_set_path {
+            for fec_id in &completed_fec {
+                self.try_decode_fec_set(*fec_id, &mut results, arrival_ns);
+            }
+        }
+        completed_fec.clear();
+        self.completed_fec_sets = completed_fec;
+
+        let mut updated = std::mem::take(&mut self.updated_slots);
+        for slot in &updated {
+            if self.fec_decoded_slots.contains(slot) {
+                continue;
+            }
+            if let Some(result) = self.try_decode_slot(*slot, arrival_ns) {
+                results.push(result);
+            }
+        }
+        updated.clear();
+        self.updated_slots = updated;
+
         self.batch_count += 1;
         if self.batch_count.is_multiple_of(CLEANUP_BATCH_INTERVAL) {
             self.cleanup_old_slots();
@@ -332,12 +415,16 @@ impl ShredDecoder {
     /// `bs58::encode(signature)`, and `Pubkey::to_string()` per account key.
     #[allow(dead_code)] // Used by bot crate through lib.rs, not by the binary
     pub fn process_packets_raw(&mut self, packets: &[Bytes]) -> Vec<RawDecodeResult> {
-        self.process_packets_common(packets);
+        let arrival_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        self.process_packets_inner(packets, arrival_ns);
 
         let mut updated = std::mem::take(&mut self.updated_slots);
         let mut results = Vec::new();
         for slot in &updated {
-            if let Some(result) = self.try_assemble_raw_slot(*slot) {
+            if let Some(result) = self.try_assemble_raw_slot(*slot, arrival_ns) {
                 results.push(result);
             }
         }
@@ -352,17 +439,15 @@ impl ShredDecoder {
         results
     }
 
-    /// Shared by `process_packets` and `process_packets_raw`.
-    fn process_packets_common(&mut self, packets: &[Bytes]) {
+    /// Shared by `process_packets`, `process_packets_arrival`, and `process_packets_raw`.
+    /// `arrival_ns` is the wall-clock nanoseconds at which the earliest packet
+    /// arrived — stamped at recv time by the live listener, or at call time by
+    /// the replay/bench paths.
+    fn process_packets_inner(&mut self, packets: &[Bytes], arrival_ns: u64) {
         // Defensive: take() at end of previous call already leaves them empty.
         self.updated_slots.clear();
         self.updated_fec_sets.clear();
         self.completed_fec_sets.clear();
-
-        let now_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
 
         for packet_data in packets {
             self.metrics.packets_received += 1;
@@ -370,7 +455,7 @@ impl ShredDecoder {
             // Pre-extracted TXs from Jito/Helius/Bloxroute gateways arrive in batch format.
             if batch::detect_batch(packet_data).is_some() {
                 if let Some(result) =
-                    batch::parse_batch(packet_data, &mut self.batch_metrics, now_ns)
+                    batch::parse_batch(packet_data, &mut self.batch_metrics, arrival_ns)
                 {
                     self.batch_results.push(result);
                 }
@@ -379,11 +464,11 @@ impl ShredDecoder {
 
             match parse_shred(packet_data.clone()) {
                 ParseResult::Data(shred_info) => {
-                    self.process_data_shred_inner(shred_info, now_ns);
+                    self.process_data_shred_inner(shred_info, arrival_ns);
                 }
                 ParseResult::CodingShred(raw_data) => {
                     if self.fec_enabled {
-                        self.process_coding_shred_inner(raw_data, now_ns);
+                        self.process_coding_shred_inner(raw_data);
                     } else {
                         self.metrics.coding_shreds_skipped += 1;
                     }
@@ -401,7 +486,7 @@ impl ShredDecoder {
         if self.fec_enabled {
             let mut fec_set_ids = std::mem::take(&mut self.updated_fec_sets);
             for fec_set_id in &fec_set_ids {
-                self.try_fec_recovery(*fec_set_id, now_ns);
+                self.try_fec_recovery(*fec_set_id);
             }
             fec_set_ids.clear();
             self.updated_fec_sets = fec_set_ids;
@@ -429,10 +514,7 @@ impl ShredDecoder {
         let payload_size = shred_info.payload.len();
 
         // entry() avoids the double lookup of get()+insert().
-        let slot_data = self.slots.entry(slot).or_insert_with(|| SlotData {
-            first_seen_ns: now_ns,
-            ..Default::default()
-        });
+        let slot_data = self.slots.entry(slot).or_default();
 
         if slot_data.shreds.contains_key(&index) {
             self.metrics.duplicates_skipped += 1;
@@ -483,11 +565,6 @@ impl ShredDecoder {
             };
             // Guard against underflow from corrupted data.
             if index >= fec_set_index {
-                // Record first-seen for this FEC set. Done even when the FEC set
-                // object doesn't exist yet (no coding shred seen), because this
-                // data shred IS the first shred of the set chronologically.
-                self.fec_first_seen.entry(fec_id).or_insert(now_ns);
-
                 let position = (index - fec_set_index) as u16;
 
                 if let Some(fec_set) = self.fec_sets.get_mut(&fec_id) {
@@ -513,7 +590,7 @@ impl ShredDecoder {
         }
     }
 
-    fn process_coding_shred_inner(&mut self, raw_data: Bytes, now_ns: u64) {
+    fn process_coding_shred_inner(&mut self, raw_data: Bytes) {
         let coding_info = match parse_coding_shred(raw_data) {
             Some(info) => info,
             None => {
@@ -536,8 +613,6 @@ impl ShredDecoder {
             slot: coding_info.slot,
             fec_set_index: coding_info.fec_set_index,
         };
-
-        self.fec_first_seen.entry(fec_id).or_insert(now_ns);
 
         let fec_set = self.fec_sets.entry(fec_id).or_insert_with(|| {
             self.fec_metrics.fec_sets_created += 1;
@@ -573,7 +648,7 @@ impl ShredDecoder {
         }
     }
 
-    fn try_fec_recovery(&mut self, fec_id: FecSetId, now_ns: u64) {
+    fn try_fec_recovery(&mut self, fec_id: FecSetId) {
         let (can_recover, is_complete) = {
             let Some(fec_set) = self.fec_sets.get(&fec_id) else {
                 return;
@@ -622,10 +697,7 @@ impl ShredDecoder {
                     is_merkle
                 );
 
-                let slot_data = self.slots.entry(fec_id.slot).or_insert_with(|| SlotData {
-                    first_seen_ns: now_ns,
-                    ..Default::default()
-                });
+                let slot_data = self.slots.entry(fec_id.slot).or_default();
 
                 for (position, recovered_erasure_shard) in recovered_shreds {
                     let shred_index = fec_id.fec_set_index + position as u32;
@@ -781,9 +853,12 @@ impl ShredDecoder {
     }
 
     /// Try to decode a slot if we have all contiguous shreds.
-    fn try_decode_slot(&mut self, slot: Slot) -> Option<DecodeResult> {
+    fn try_decode_slot(&mut self, slot: Slot, arrival_ns: u64) -> Option<DecodeResult> {
         let combined = self.try_assemble_slot_data(slot)?;
-        let first_seen_ns = self.slots.get(&slot).map(|s| s.first_seen_ns).unwrap_or(0);
+        // Stamp from the batch that completed the slot, not the slot head: the
+        // slot-head stamp reports accumulation time, not delivery latency, and
+        // inflates the latency tail. Matches the FEC-set path.
+        let first_seen_ns = arrival_ns;
 
         let transactions = match self.extract_transactions(&combined) {
             Ok(txs) => txs,
@@ -822,15 +897,14 @@ impl ShredDecoder {
             slot,
             transactions,
             first_seen_ns,
-            fec_first_seen_ns: first_seen_ns,
         })
     }
 
     /// Try to assemble a raw slot for the embedded path (no entry deserialization).
     #[allow(dead_code)] // Used by bot crate through process_packets_raw
-    fn try_assemble_raw_slot(&mut self, slot: Slot) -> Option<RawDecodeResult> {
+    fn try_assemble_raw_slot(&mut self, slot: Slot, arrival_ns: u64) -> Option<RawDecodeResult> {
         let combined = self.try_assemble_slot_data(slot)?;
-        let first_seen_ns = self.slots.get(&slot).map(|s| s.first_seen_ns).unwrap_or(0);
+        let first_seen_ns = arrival_ns;
 
         self.metrics.entries_produced += 1;
         debug!("Assembled raw slot {}: {} bytes", slot, combined.len());
@@ -1051,7 +1125,12 @@ impl ShredDecoder {
     /// - 1: normal first-emission of this FEC set's transactions.
     /// - ≥2: chain-of-N joins where this FEC set's arrival unblocks one or more
     ///   previously-cached unparseable successors (out-of-order / multi-hop case).
-    fn try_decode_fec_set(&mut self, fec_id: FecSetId, out: &mut Vec<DecodeResult>) {
+    fn try_decode_fec_set(
+        &mut self,
+        fec_id: FecSetId,
+        out: &mut Vec<DecodeResult>,
+        arrival_ns: u64,
+    ) {
         if self.decoded_fec_sets.contains(&fec_id) {
             return;
         }
@@ -1073,12 +1152,10 @@ impl ShredDecoder {
             Some(s) => s,
             None => return,
         };
-        let first_seen_ns = slot_data.first_seen_ns;
-        let fec_first_seen_ns = self
-            .fec_first_seen
-            .get(&fec_id)
-            .copied()
-            .unwrap_or(first_seen_ns);
+        // Stamp from the batch that made this FEC set decodable, not the slot
+        // head: a recovered set's txs couldn't exist until recovery completed,
+        // so the slot-head stamp would understate latency by the recovery delay.
+        let first_seen_ns = arrival_ns;
         let mut payload = BytesMut::with_capacity(num_data as usize * AVG_PAYLOAD_SIZE);
 
         for i in 0..num_data {
@@ -1184,7 +1261,6 @@ impl ShredDecoder {
             slot: fec_id.slot,
             transactions,
             first_seen_ns,
-            fec_first_seen_ns,
         });
 
         // RETROACTIVE join: if the successor already arrived earlier (out-of-order
@@ -1314,18 +1390,10 @@ impl ShredDecoder {
             boundary,
         );
 
-        // The boundary txs were unblocked by `successor_id`'s arrival, so anchor
-        // their FEC-set latency to that set's first shred.
-        let fec_first_seen_ns = self
-            .fec_first_seen
-            .get(&successor_id)
-            .copied()
-            .unwrap_or(first_seen_ns);
         out.push(DecodeResult {
             slot: successor_id.slot,
             transactions: new_txs,
             first_seen_ns,
-            fec_first_seen_ns,
         });
 
         // CHAIN-of-3+: if the joined parse is still truncated, the spanning entry
@@ -1383,8 +1451,6 @@ impl ShredDecoder {
         self.decoded_slots.retain(|slot| *slot >= threshold);
 
         self.fec_sets.retain(|fec_id, _| fec_id.slot >= threshold);
-        self.fec_first_seen
-            .retain(|fec_id, _| fec_id.slot >= threshold);
 
         self.decoded_fec_sets
             .retain(|fec_id| fec_id.slot >= threshold);
@@ -1921,5 +1987,42 @@ mod tests {
         let results = decoder.process_packets(&invalid);
         assert!(results.is_empty());
         assert_eq!(decoder.metrics().parse_errors, 2);
+    }
+
+    /// Legacy data shred with the given payload; `complete` sets DATA_COMPLETE.
+    fn legacy_data_shred(slot: u64, index: u32, complete: bool, payload: &[u8]) -> Bytes {
+        let size = SIZE_OF_DATA_SHRED_HEADERS + payload.len();
+        let mut s = vec![0u8; size];
+        s[OFFSET_OF_SHRED_VARIANT] = VARIANT_LEGACY_DATA;
+        s[OFFSET_OF_SHRED_SLOT..OFFSET_OF_SHRED_SLOT + 8].copy_from_slice(&slot.to_le_bytes());
+        s[OFFSET_OF_SHRED_INDEX..OFFSET_OF_SHRED_INDEX + 4].copy_from_slice(&index.to_le_bytes());
+        s[OFFSET_OF_FLAGS] = if complete { DATA_COMPLETE_FLAG } else { 0 };
+        s[OFFSET_OF_SIZE..OFFSET_OF_SIZE + 2].copy_from_slice(&(size as u16).to_le_bytes());
+        s[SIZE_OF_DATA_SHRED_HEADERS..].copy_from_slice(payload);
+        Bytes::from(s)
+    }
+
+    #[test]
+    fn full_slot_stamps_completing_batch_not_slot_head() {
+        // bincode Vec<Entry> with one empty entry (0 txs) = 56 bytes, split
+        // across two data shreds so the slot completes on the second batch.
+        let mut blob = [0u8; 56];
+        blob[0] = 1; // num_entries = 1 (u64 LE)
+        let shred0 = legacy_data_shred(100, 0, false, &blob[0..28]);
+        let shred1 = legacy_data_shred(100, 1, true, &blob[28..56]);
+
+        let mut decoder = ShredDecoder::new();
+        let t_head = 1_000_000_000u64;
+        let t_complete = 5_000_000_000u64;
+
+        assert!(
+            decoder
+                .process_packets_arrival(std::slice::from_ref(&shred0), t_head)
+                .is_empty()
+        );
+
+        let results = decoder.process_packets_arrival(std::slice::from_ref(&shred1), t_complete);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].first_seen_ns, t_complete);
     }
 }

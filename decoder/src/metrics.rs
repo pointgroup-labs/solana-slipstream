@@ -49,10 +49,10 @@ pub struct ShredMetrics {
     pub cross_fec_joins_succeeded: u64,
     /// Total txs recovered via cross-FEC-set joining.
     pub cross_fec_joined_txs: u64,
-    /// Batches the dispatcher dropped because the target worker's input
-    /// channel was full. Sustained non-zero values mean a worker can't
-    /// keep up with its slot partition — raise `num_threads` or
-    /// `input_buffer_size`. Silent before this counter existed.
+    /// Packets dropped because the target worker's input channel was full.
+    /// Sustained non-zero values mean a worker can't keep up with its slot
+    /// partition — raise `num_threads` or `input_buffer_size`. Silent before
+    /// this counter existed.
     pub worker_full_drops: u64,
 }
 
