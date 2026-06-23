@@ -22,6 +22,8 @@
 //! - [`SlipstreamServiceClient`] - gRPC client for connecting to the streamer
 
 pub mod config;
+#[allow(dead_code)] // emitter is consumed only from the binary crate
+pub mod emitter;
 #[allow(dead_code)]
 pub mod filter_registry;
 pub mod jito_heartbeat;

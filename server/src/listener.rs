@@ -16,13 +16,13 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
-use crossbeam_channel::{SendTimeoutError, Sender, TrySendError};
-use log::{debug, error, info, trace, warn};
+use bytes::{BufMut, Bytes, BytesMut};
+use crossbeam_channel::Sender;
+use log::{debug, error, info, trace};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::listener_metrics::ListenerMetrics;
-use solana_slipstream_decoder::PacketBatch;
+use solana_slipstream_decoder::parallel::{WorkerRequest, route_to_workers};
 
 /// Receive buffer per datagram: 65536 bytes (max UDP payload + 1).
 /// Gateways send both raw shreds (~1KB) and transaction batch packets
@@ -40,6 +40,17 @@ const RECV_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 /// so the total pre-allocated buffer is 16 × 64KB = 1MB per thread.
 #[cfg(target_os = "linux")]
 const RECVMMSG_BATCH_SIZE: usize = 16;
+
+/// Wall-clock nanoseconds since Unix epoch. Used to stamp packet arrival time
+/// for wire-to-emit latency measurement. Called once per batch (when the first
+/// packet arrives), not per packet — the within-batch arrival spread is sub-ms.
+#[inline]
+fn wall_clock_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone)]
 pub struct ListenerConfig {
@@ -66,8 +77,9 @@ impl Default for ListenerConfig {
             bind_addr: "0.0.0.0:20000".parse().unwrap(),
             num_threads: 4,
             channel_size: 10000,
-            batch_size: 64,
-            batch_timeout: Duration::from_millis(10),
+            // Per-burst flush — see `config::default_batch_size`.
+            batch_size: 1,
+            batch_timeout: Duration::from_millis(1),
             multicast_groups: Vec::new(),
             multicast_iface: None,
             bind_device: None,
@@ -81,9 +93,14 @@ pub struct ShredListener {
 }
 
 impl ShredListener {
+    /// `worker_senders` are the decoder worker input channels; packets route
+    /// straight to `worker_senders[slot % num_workers]`, skipping a
+    /// dispatcher hop. Each receiver thread gets its own clone of the sender
+    /// vector and its own per-worker routing buffers.
     pub fn new(
         config: ListenerConfig,
-        packet_sender: Sender<PacketBatch>,
+        worker_senders: Vec<Sender<WorkerRequest>>,
+        num_workers: usize,
         exit: Arc<AtomicBool>,
         metrics: Arc<ListenerMetrics>,
     ) -> io::Result<Self> {
@@ -105,7 +122,7 @@ impl ShredListener {
                 config.multicast_iface,
                 config.bind_device.as_deref(),
             )?;
-            let sender = packet_sender.clone();
+            let worker_senders = worker_senders.clone();
             let exit = exit.clone();
             let metrics = metrics.clone();
             let batch_size = config.batch_size;
@@ -114,7 +131,15 @@ impl ShredListener {
             let handle = thread::Builder::new()
                 .name(format!("shred-recv-{}", thread_id))
                 .spawn(move || {
-                    receiver_loop(socket, sender, exit, metrics, batch_size, batch_timeout);
+                    receiver_loop(
+                        socket,
+                        worker_senders,
+                        num_workers,
+                        exit,
+                        metrics,
+                        batch_size,
+                        batch_timeout,
+                    );
                 })?;
 
             handles.push(handle);
@@ -224,7 +249,8 @@ fn create_reuseport_socket(
 
 fn receiver_loop(
     socket: UdpSocket,
-    sender: Sender<PacketBatch>,
+    worker_senders: Vec<Sender<WorkerRequest>>,
+    num_workers: usize,
     exit: Arc<AtomicBool>,
     metrics: Arc<ListenerMetrics>,
     batch_size: usize,
@@ -232,30 +258,60 @@ fn receiver_loop(
 ) {
     // Use recvmmsg on Linux for batch syscalls, single recv on other platforms
     #[cfg(target_os = "linux")]
-    receiver_loop_mmsg(socket, sender, exit, metrics, batch_size, batch_timeout);
+    receiver_loop_mmsg(
+        socket,
+        worker_senders,
+        num_workers,
+        exit,
+        metrics,
+        batch_size,
+        batch_timeout,
+    );
 
     #[cfg(not(target_os = "linux"))]
-    receiver_loop_single(socket, sender, exit, metrics, batch_size, batch_timeout);
+    receiver_loop_single(
+        socket,
+        worker_senders,
+        num_workers,
+        exit,
+        metrics,
+        batch_size,
+        batch_timeout,
+    );
 }
 
 /// Receiver loop for the non-Linux fallback (no `recvmmsg`).
 #[cfg(not(target_os = "linux"))]
 fn receiver_loop_single(
     socket: UdpSocket,
-    sender: Sender<PacketBatch>,
+    worker_senders: Vec<Sender<WorkerRequest>>,
+    num_workers: usize,
     exit: Arc<AtomicBool>,
     metrics: Arc<ListenerMetrics>,
     batch_size: usize,
     batch_timeout: Duration,
 ) {
-    let mut buffer = vec![0u8; UDP_BUFFER_SIZE];
     let mut batch: Vec<Bytes> = Vec::with_capacity(batch_size);
+    let mut routing_buffers: Vec<Vec<Bytes>> = (0..num_workers).map(|_| Vec::new()).collect();
+    let mut drops: u64 = 0;
     let mut last_send = std::time::Instant::now();
+    let mut batch_start: Option<std::time::Instant> = None;
+    // Wall-clock arrival of the first packet in the current accumulating batch.
+    // Passed to the decoder so it measures wire-to-emit latency, not just its
+    // own processing time. 0 = no packet yet.
+    let mut batch_arrival_ns: u64 = 0;
 
     debug!("Receiver thread started (single recv mode)");
 
     while !exit.load(Ordering::Relaxed) {
-        match socket.recv(&mut buffer) {
+        // Fresh owned buffer per recv — frozen into Bytes zero-copy after recv
+        // writes into it. Cheaper than copy_from_slice: no memcpy, just an Arc
+        // handoff when the decoder takes the Bytes.
+        let mut buffer = BytesMut::with_capacity(UDP_BUFFER_SIZE);
+        let size = socket.recv(unsafe {
+            std::slice::from_raw_parts_mut(buffer.chunk_mut().as_mut_ptr(), UDP_BUFFER_SIZE)
+        });
+        match size {
             Ok(size) => {
                 metrics.inc_received();
 
@@ -264,10 +320,26 @@ fn receiver_loop_single(
                     continue;
                 }
 
-                batch.push(Bytes::copy_from_slice(&buffer[..size]));
+                // recv wrote `size` bytes into the reserved capacity.
+                unsafe { buffer.set_len(size) };
+                if batch_start.is_none() {
+                    batch_arrival_ns = wall_clock_ns();
+                    batch_start = Some(std::time::Instant::now());
+                }
+                batch.push(buffer.freeze());
 
                 if batch.len() >= batch_size || last_send.elapsed() >= batch_timeout {
-                    send_batch(&sender, &mut batch, &metrics);
+                    route_batch(
+                        &worker_senders,
+                        num_workers,
+                        &mut batch,
+                        &mut routing_buffers,
+                        &mut drops,
+                        &metrics,
+                        &mut batch_start,
+                        batch_arrival_ns,
+                    );
+                    batch_arrival_ns = 0;
                     last_send = std::time::Instant::now();
                 }
             }
@@ -275,7 +347,17 @@ fn receiver_loop_single(
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
                 if !batch.is_empty() && last_send.elapsed() >= batch_timeout {
-                    send_batch(&sender, &mut batch, &metrics);
+                    route_batch(
+                        &worker_senders,
+                        num_workers,
+                        &mut batch,
+                        &mut routing_buffers,
+                        &mut drops,
+                        &metrics,
+                        &mut batch_start,
+                        batch_arrival_ns,
+                    );
+                    batch_arrival_ns = 0;
                     last_send = std::time::Instant::now();
                 }
             }
@@ -288,7 +370,20 @@ fn receiver_loop_single(
     }
 
     if !batch.is_empty() {
-        send_batch(&sender, &mut batch, &metrics);
+        route_batch(
+            &worker_senders,
+            num_workers,
+            &mut batch,
+            &mut routing_buffers,
+            &mut drops,
+            &metrics,
+            &mut batch_start,
+            batch_arrival_ns,
+        );
+    }
+
+    if drops > 0 {
+        metrics.add_dropped(drops);
     }
 
     debug!("Receiver thread exiting");
@@ -301,7 +396,8 @@ fn receiver_loop_single(
 #[cfg(target_os = "linux")]
 fn receiver_loop_mmsg(
     socket: UdpSocket,
-    sender: Sender<PacketBatch>,
+    worker_senders: Vec<Sender<WorkerRequest>>,
+    num_workers: usize,
     exit: Arc<AtomicBool>,
     metrics: Arc<ListenerMetrics>,
     batch_size: usize,
@@ -312,12 +408,17 @@ fn receiver_loop_mmsg(
     let fd = socket.as_raw_fd();
     let mmsg_batch = RECVMMSG_BATCH_SIZE;
 
-    // Pre-allocate contiguous receive buffer: mmsg_batch × UDP_BUFFER_SIZE
-    let mut recv_buf = vec![0u8; mmsg_batch * UDP_BUFFER_SIZE];
+    // Per-slot owned buffers. Each slot is an independent BytesMut so a frozen
+    // Bytes keeps its own allocation alive via Arc — zero-copy from kernel to
+    // decoder. The vec never grows after this reserve, so slot addresses stay
+    // stable for the iovec pointers below.
+    let mut slots: Vec<BytesMut> = (0..mmsg_batch)
+        .map(|_| BytesMut::with_capacity(UDP_BUFFER_SIZE))
+        .collect();
 
     let mut iovecs: Vec<libc::iovec> = (0..mmsg_batch)
         .map(|i| libc::iovec {
-            iov_base: recv_buf[i * UDP_BUFFER_SIZE..].as_mut_ptr() as *mut libc::c_void,
+            iov_base: slots[i].chunk_mut().as_mut_ptr() as *mut libc::c_void,
             iov_len: UDP_BUFFER_SIZE,
         })
         .collect();
@@ -344,7 +445,11 @@ fn receiver_loop_mmsg(
     }; // 1ms
 
     let mut batch: Vec<Bytes> = Vec::with_capacity(batch_size);
+    let mut routing_buffers: Vec<Vec<Bytes>> = (0..num_workers).map(|_| Vec::new()).collect();
+    let mut drops: u64 = 0;
     let mut last_send = std::time::Instant::now();
+    let mut batch_start: Option<std::time::Instant> = None;
+    let mut batch_arrival_ns: u64 = 0;
 
     debug!(
         "Receiver thread started (recvmmsg batch mode, batch_size={})",
@@ -372,7 +477,17 @@ fn receiver_loop_mmsg(
                 | io::ErrorKind::TimedOut
                 | io::ErrorKind::Interrupted => {
                     if !batch.is_empty() && last_send.elapsed() >= batch_timeout {
-                        send_batch(&sender, &mut batch, &metrics);
+                        route_batch(
+                            &worker_senders,
+                            num_workers,
+                            &mut batch,
+                            &mut routing_buffers,
+                            &mut drops,
+                            &metrics,
+                            &mut batch_start,
+                            batch_arrival_ns,
+                        );
+                        batch_arrival_ns = 0;
                         last_send = std::time::Instant::now();
                     }
                 }
@@ -398,70 +513,105 @@ fn receiver_loop_mmsg(
                 continue;
             }
 
-            let offset = i * UDP_BUFFER_SIZE;
-            batch.push(Bytes::copy_from_slice(&recv_buf[offset..offset + size]));
+            // Swap the slot for a fresh buffer, then freeze the received one.
+            // set_len is safe: recvmmsg wrote exactly `size` bytes into the
+            // capacity we reserved, and we hand ownership to Bytes.
+            let mut filled =
+                std::mem::replace(&mut slots[i], BytesMut::with_capacity(UDP_BUFFER_SIZE));
+            debug_assert!(filled.capacity() >= size);
+            unsafe { filled.set_len(size) };
+            // Re-point this slot's iovec at the replacement buffer.
+            iovecs[i].iov_base = slots[i].chunk_mut().as_mut_ptr() as *mut libc::c_void;
+            if batch_start.is_none() {
+                batch_arrival_ns = wall_clock_ns();
+                batch_start = Some(std::time::Instant::now());
+            }
+            batch.push(filled.freeze());
         }
 
         if batch.len() >= batch_size || last_send.elapsed() >= batch_timeout {
-            send_batch(&sender, &mut batch, &metrics);
+            route_batch(
+                &worker_senders,
+                num_workers,
+                &mut batch,
+                &mut routing_buffers,
+                &mut drops,
+                &metrics,
+                &mut batch_start,
+                batch_arrival_ns,
+            );
+            batch_arrival_ns = 0;
             last_send = std::time::Instant::now();
         }
     }
 
     if !batch.is_empty() {
-        send_batch(&sender, &mut batch, &metrics);
+        route_batch(
+            &worker_senders,
+            num_workers,
+            &mut batch,
+            &mut routing_buffers,
+            &mut drops,
+            &metrics,
+            &mut batch_start,
+            batch_arrival_ns,
+        );
+    }
+
+    if drops > 0 {
+        metrics.add_dropped(drops);
     }
 
     debug!("Receiver thread exiting");
 }
 
-/// Maximum time to block waiting for channel space before dropping.
-/// Must be short enough that the kernel's 8MB recv buffer doesn't overflow.
-/// At ~50K packets/sec peak, 8MB ≈ 6500 packets ≈ 130ms of buffer.
-/// A 5ms wait is ~2.5% of that budget — enough to let the decoder catch up
-/// on a transient stall without risking kernel-level drops.
-const SEND_BACKPRESSURE_TIMEOUT: Duration = Duration::from_millis(5);
-
-fn send_batch(sender: &Sender<PacketBatch>, batch: &mut Vec<Bytes>, metrics: &ListenerMetrics) {
+/// Route a flushed batch directly to decoder worker channels by slot partition.
+/// This is the terminal step of the listener hot path — packets go straight to
+/// workers with no intermediate hop. Drops (full worker channel) accumulate in
+/// `drops` and are flushed to metrics on thread exit to avoid per-batch atomic
+/// contention; a transient burst surfaces as a single counter bump.
+#[allow(clippy::too_many_arguments)]
+fn route_batch(
+    worker_senders: &[Sender<WorkerRequest>],
+    num_workers: usize,
+    batch: &mut Vec<Bytes>,
+    routing_buffers: &mut [Vec<Bytes>],
+    drops: &mut u64,
+    metrics: &ListenerMetrics,
+    batch_start: &mut Option<std::time::Instant>,
+    arrival_ns: u64,
+) {
     if batch.is_empty() {
+        *batch_start = None;
         return;
     }
 
-    // Swap with a pre-allocated Vec to preserve capacity across batch cycles.
-    // std::mem::take would reset capacity to 0, causing re-allocation every batch.
+    // Age of the oldest packet in this batch — the pooling delay the decoder's
+    // `first_seen_ns` clock starts too late to see.
+    if let Some(start) = batch_start.take() {
+        metrics.record_batch_age_us(start.elapsed().as_micros() as u64);
+    }
+
     let capacity = batch.len().max(batch.capacity());
     let packets = std::mem::replace(batch, Vec::with_capacity(capacity));
     let count = packets.len() as u64;
 
-    match sender.try_send(packets) {
-        Ok(()) => {
-            metrics.add_forwarded(count);
-        }
-        Err(TrySendError::Full(returned)) => {
-            // Channel full — apply short bounded back-pressure.
-            //
-            // Trade-off: blocking too long overflows the kernel recv buffer (8MB),
-            // causing silent kernel-level drops with no metrics. Blocking too short
-            // drops at application level (we get metrics but lose shreds).
-            //
-            // 5ms is short enough to stay well within the kernel buffer budget
-            // while giving the decoder time to drain on a transient stall.
-            match sender.send_timeout(returned, SEND_BACKPRESSURE_TIMEOUT) {
-                Ok(()) => {
-                    metrics.add_forwarded(count);
-                }
-                Err(SendTimeoutError::Timeout(returned)) => {
-                    metrics.add_dropped(returned.len() as u64);
-                    warn!("Decoder stalled >5ms, dropped {} packets", returned.len());
-                }
-                Err(SendTimeoutError::Disconnected(_)) => {
-                    debug!("Channel disconnected");
-                }
-            }
-        }
-        Err(TrySendError::Disconnected(_)) => {
-            debug!("Channel disconnected");
-        }
+    let drops_before = *drops;
+    route_to_workers(
+        &packets,
+        num_workers,
+        routing_buffers,
+        worker_senders,
+        drops,
+        arrival_ns,
+    );
+
+    if *drops == drops_before {
+        metrics.add_forwarded(count);
+    } else {
+        // Some sub-batches were dropped. Forwarded = total − newly dropped.
+        let newly_dropped = *drops - drops_before;
+        metrics.add_forwarded(count.saturating_sub(newly_dropped));
     }
 }
 
@@ -473,7 +623,7 @@ mod tests {
     fn test_config_default() {
         let config = ListenerConfig::default();
         assert_eq!(config.num_threads, 4);
-        assert_eq!(config.batch_size, 64);
+        assert_eq!(config.batch_size, 1);
     }
 
     #[test]
@@ -484,11 +634,15 @@ mod tests {
             ..Default::default()
         };
 
-        let (sender, _) = crossbeam_channel::bounded(100);
+        let num_workers = 1;
+        let worker_senders: Vec<_> = (0..num_workers)
+            .map(|_| crossbeam_channel::bounded::<WorkerRequest>(100).0)
+            .collect();
         let exit = Arc::new(AtomicBool::new(false));
         let metrics = Arc::new(ListenerMetrics::new());
 
-        let listener = ShredListener::new(config, sender, exit.clone(), metrics);
+        let listener =
+            ShredListener::new(config, worker_senders, num_workers, exit.clone(), metrics);
         assert!(listener.is_ok());
 
         exit.store(true, Ordering::SeqCst);

@@ -10,6 +10,12 @@ pub struct ListenerMetrics {
     pub packets_received: AtomicU64,
     pub packets_forwarded: AtomicU64,
     pub channel_full_drops: AtomicU64,
+    /// Age of the oldest packet in a batch at flush time, summed across all
+    /// flushes. The pre-decoder pooling delay is invisible to the decoder's
+    /// `first_seen_ns` clock, so it is measured here at the source.
+    batch_age_sum_us: AtomicU64,
+    batch_flushes: AtomicU64,
+    batch_age_max_us: AtomicU64,
 }
 
 impl ListenerMetrics {
@@ -29,11 +35,21 @@ impl ListenerMetrics {
         self.channel_full_drops.fetch_add(count, Ordering::Relaxed);
     }
 
+    pub fn record_batch_age_us(&self, age_us: u64) {
+        self.batch_age_sum_us.fetch_add(age_us, Ordering::Relaxed);
+        self.batch_flushes.fetch_add(1, Ordering::Relaxed);
+        self.batch_age_max_us.fetch_max(age_us, Ordering::Relaxed);
+    }
+
     pub fn snapshot(&self) -> ListenerSnapshot {
+        let flushes = self.batch_flushes.load(Ordering::Relaxed);
+        let sum = self.batch_age_sum_us.load(Ordering::Relaxed);
         ListenerSnapshot {
             received: self.packets_received.load(Ordering::Relaxed),
             forwarded: self.packets_forwarded.load(Ordering::Relaxed),
             dropped: self.channel_full_drops.load(Ordering::Relaxed),
+            batch_age_mean_us: sum.checked_div(flushes).unwrap_or(0),
+            batch_age_max_us: self.batch_age_max_us.load(Ordering::Relaxed),
         }
     }
 }
@@ -43,13 +59,19 @@ pub struct ListenerSnapshot {
     pub received: u64,
     pub forwarded: u64,
     pub dropped: u64,
+    pub batch_age_mean_us: u64,
+    pub batch_age_max_us: u64,
 }
 
 impl ListenerSnapshot {
     pub fn summary(&self) -> String {
         format!(
-            "received={} forwarded={} dropped={}",
-            self.received, self.forwarded, self.dropped
+            "received={} forwarded={} dropped={} batch_age_mean={}μs max={}μs",
+            self.received,
+            self.forwarded,
+            self.dropped,
+            self.batch_age_mean_us,
+            self.batch_age_max_us
         )
     }
 }
@@ -70,8 +92,6 @@ pub struct LatencyTracker {
     samples: Vec<u64>,
     /// Current write position in the ring buffer.
     write_pos: usize,
-    /// Total number of samples recorded (may exceed ring size).
-    total_samples: u64,
 }
 
 impl LatencyTracker {
@@ -79,7 +99,6 @@ impl LatencyTracker {
         Self {
             samples: Vec::with_capacity(LATENCY_RING_SIZE),
             write_pos: 0,
-            total_samples: 0,
         }
     }
 
@@ -108,42 +127,70 @@ impl LatencyTracker {
             self.samples[self.write_pos] = latency_us;
         }
         self.write_pos = (self.write_pos + 1) % LATENCY_RING_SIZE;
-        self.total_samples += 1;
     }
 
-    /// Compute percentile from current samples.
-    ///
-    /// Returns `None` if no samples have been recorded.
-    pub fn percentile(&self, pct: f64) -> Option<u64> {
-        if self.samples.is_empty() {
-            return None;
-        }
-
-        let mut sorted = self.samples.clone();
-        sorted.sort_unstable();
-
-        let idx = ((pct / 100.0) * (sorted.len() - 1) as f64).round() as usize;
-        Some(sorted[idx.min(sorted.len() - 1)])
+    /// Drain the sample ring into a fresh `Vec`, resetting the ring to empty.
+    /// Workers call this on each `MetricsRequest` so samples flow back through
+    /// the metrics channel instead of being held behind a lock on the hot path.
+    #[inline]
+    pub fn drain_samples(&mut self) -> Vec<u64> {
+        let out = std::mem::take(&mut self.samples);
+        self.write_pos = 0;
+        out
     }
 
-    /// Get summary string with p50/p99 latencies in microseconds.
-    pub fn summary(&self) -> String {
-        let p50 = self.percentile(50.0).unwrap_or(0);
-        let p99 = self.percentile(99.0).unwrap_or(0);
+    /// Render a p50/p99 summary from a merged set of raw μs samples.
+    /// Used by the metrics loop to aggregate per-worker drains into one view;
+    /// avoids needing a live `LatencyTracker` on the aggregation side.
+    pub fn summary_of(samples: &[u64], total_samples: u64) -> String {
+        let (p50, p99) = match percentiles_sorted(samples) {
+            Some((a, b)) => (a, b),
+            None => (0, 0),
+        };
         format!(
             "latency_p50={}μs p99={}μs samples={}",
-            p50, p99, self.total_samples
+            p50, p99, total_samples
         )
     }
+}
 
-    #[allow(dead_code)] // Public API for external consumers
-    pub fn total_samples(&self) -> u64 {
-        self.total_samples
+/// Sort a copy of `samples` and return (p50, p99). `None` when empty.
+fn percentiles_sorted(samples: &[u64]) -> Option<(u64, u64)> {
+    if samples.is_empty() {
+        return None;
     }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let idx = |pct: f64| -> usize { ((pct / 100.0) * (sorted.len() - 1) as f64).round() as usize };
+    let p50 = sorted[idx(50.0).min(sorted.len() - 1)];
+    let p99 = sorted[idx(99.0).min(sorted.len() - 1)];
+    Some((p50, p99))
 }
 
 impl Default for LatencyTracker {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_age_tracks_mean_and_max() {
+        let m = ListenerMetrics::new();
+        m.record_batch_age_us(100);
+        m.record_batch_age_us(300);
+        let snap = m.snapshot();
+        assert_eq!(snap.batch_age_mean_us, 200);
+        assert_eq!(snap.batch_age_max_us, 300);
+    }
+
+    #[test]
+    fn batch_age_mean_is_zero_with_no_samples() {
+        let snap = ListenerMetrics::new().snapshot();
+        assert_eq!(snap.batch_age_mean_us, 0);
+        assert_eq!(snap.batch_age_max_us, 0);
     }
 }

@@ -76,3 +76,28 @@ impl Emitter for GrpcEmitter {
         self.latency.drain_samples()
     }
 }
+
+/// Latency-only emitter for the loopback bench: records recv→emit latency and
+/// drops the txs. Lets the bench drive the real listener→worker→emit pipeline
+/// and read percentiles via `ParallelDecoder::collect_metrics`, with no gRPC.
+pub(crate) struct BenchEmitter {
+    latency: LatencyTracker,
+}
+
+impl BenchEmitter {
+    pub(crate) fn new() -> Self {
+        Self {
+            latency: LatencyTracker::new(),
+        }
+    }
+}
+
+impl Emitter for BenchEmitter {
+    fn emit(&mut self, result: DecodeResult) {
+        self.latency.record_from_ns(result.first_seen_ns);
+    }
+
+    fn drain_latency(&mut self) -> Vec<u64> {
+        self.latency.drain_samples()
+    }
+}
