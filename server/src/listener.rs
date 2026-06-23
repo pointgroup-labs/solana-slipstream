@@ -389,6 +389,29 @@ fn receiver_loop_single(
     debug!("Receiver thread exiting");
 }
 
+/// Extract the SCM_TIMESTAMPNS kernel receive stamp (CLOCK_REALTIME) from a
+/// received `msghdr`, as nanoseconds since the Unix epoch. `None` when no such
+/// control message is present.
+///
+/// # Safety
+/// `hdr` must point to a `msghdr` populated by a successful `recvmmsg`, with
+/// `msg_control`/`msg_controllen` describing a live, correctly-sized buffer.
+#[cfg(target_os = "linux")]
+unsafe fn scm_timestampns(hdr: *const libc::msghdr) -> Option<u64> {
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(hdr) };
+    while !cmsg.is_null() {
+        if unsafe { (*cmsg).cmsg_level } == libc::SOL_SOCKET
+            && unsafe { (*cmsg).cmsg_type } == libc::SCM_TIMESTAMPNS
+        {
+            let ts =
+                unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const libc::timespec) };
+            return Some(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64);
+        }
+        cmsg = unsafe { libc::CMSG_NXTHDR(hdr, cmsg) };
+    }
+    None
+}
+
 /// Receiver loop using `recvmmsg()` to batch up to 64 packets per syscall (Linux only).
 ///
 /// At 50K pkt/s, this reduces syscalls from 50K/s to ~800/s, saving ~50μs of kernel
@@ -408,6 +431,27 @@ fn receiver_loop_mmsg(
     let fd = socket.as_raw_fd();
     let mmsg_batch = RECVMMSG_BATCH_SIZE;
 
+    // SO_TIMESTAMPNS reports the kernel software receive time as a CLOCK_REALTIME
+    // timespec per packet, so the bench measures from kernel-receive rather than
+    // post-recvmmsg scheduler-wakeup time. CLOCK_REALTIME keeps the same domain as
+    // the emit-side SystemTime::now(), so the `emit − arrival` subtraction stays
+    // valid. On failure we fall back to wall_clock_ns() below.
+    let timestamping = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TIMESTAMPNS,
+            &1i32 as *const i32 as *const libc::c_void,
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        ) == 0
+    };
+    if !timestamping {
+        log::warn!(
+            "SO_TIMESTAMPNS setsockopt failed: {} — falling back to post-recv wall clock",
+            io::Error::last_os_error()
+        );
+    }
+
     // Per-slot owned buffers. Each slot is an independent BytesMut so a frozen
     // Bytes keeps its own allocation alive via Arc — zero-copy from kernel to
     // decoder. The vec never grows after this reserve, so slot addresses stay
@@ -425,6 +469,14 @@ fn receiver_loop_mmsg(
 
     let mut addrs: Vec<libc::sockaddr_storage> = vec![unsafe { std::mem::zeroed() }; mmsg_batch];
 
+    // Per-message control buffer for the SCM_TIMESTAMPNS cmsg. Sized for one
+    // timespec; the kernel never grows it, but it does overwrite msg_controllen
+    // with the bytes actually written, so we reset it before each recvmmsg below.
+    let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::timespec>() as u32) };
+    let mut control_bufs: Vec<Vec<u8>> = (0..mmsg_batch)
+        .map(|_| vec![0u8; cmsg_space as usize])
+        .collect();
+
     let mut msghdrs: Vec<libc::mmsghdr> = (0..mmsg_batch)
         .map(|i| {
             let mut hdr: libc::mmsghdr = unsafe { std::mem::zeroed() };
@@ -434,6 +486,10 @@ fn receiver_loop_mmsg(
                 &mut addrs[i] as *mut libc::sockaddr_storage as *mut libc::c_void;
             hdr.msg_hdr.msg_namelen =
                 std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            if timestamping {
+                hdr.msg_hdr.msg_control = control_bufs[i].as_mut_ptr() as *mut libc::c_void;
+                hdr.msg_hdr.msg_controllen = cmsg_space as _;
+            }
             hdr
         })
         .collect();
@@ -457,6 +513,15 @@ fn receiver_loop_mmsg(
     );
 
     while !exit.load(Ordering::Relaxed) {
+        // Kernel overwrites msg_controllen with the bytes it wrote; restore the
+        // full buffer capacity before reusing these headers or it shrinks to the
+        // prior recv's cmsg length and eventually to zero.
+        if timestamping {
+            for hdr in msghdrs.iter_mut() {
+                hdr.msg_hdr.msg_controllen = cmsg_space as _;
+            }
+        }
+
         // recvmmsg: receive up to mmsg_batch packets in one syscall
         // MSG_WAITFORONE: block until at least one message, then return immediately
         // with as many as are available (up to mmsg_batch)
@@ -505,6 +570,15 @@ fn receiver_loop_mmsg(
             .packets_received
             .fetch_add(received as u64, Ordering::Relaxed);
 
+        // First packet's kernel receive stamp covers the whole batch, matching the
+        // existing per-batch granularity. None on the timeout/error path or when
+        // the option failed; fall back to the post-recv wall clock then.
+        let kernel_arrival_ns = if timestamping {
+            unsafe { scm_timestampns(&msghdrs[0].msg_hdr) }
+        } else {
+            None
+        };
+
         for i in 0..received {
             let size = msghdrs[i].msg_len as usize;
 
@@ -523,7 +597,7 @@ fn receiver_loop_mmsg(
             // Re-point this slot's iovec at the replacement buffer.
             iovecs[i].iov_base = slots[i].chunk_mut().as_mut_ptr() as *mut libc::c_void;
             if batch_start.is_none() {
-                batch_arrival_ns = wall_clock_ns();
+                batch_arrival_ns = kernel_arrival_ns.unwrap_or_else(wall_clock_ns);
                 batch_start = Some(std::time::Instant::now());
             }
             batch.push(filled.freeze());
