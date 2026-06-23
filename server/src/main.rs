@@ -137,22 +137,6 @@ struct Args {
     #[arg(long)]
     full_slot_only: bool,
 
-    /// Loopback latency bench: replay a pcap over 127.0.0.1 through the live
-    /// listener→worker→emit pipeline and print recv→emit latency percentiles.
-    #[arg(long)]
-    bench_loopback: Option<String>,
-
-    /// Target send rate (packets/sec) for `--bench-loopback`. Keep below
-    /// saturation to measure steady-state latency rather than queue buildup.
-    #[arg(long, default_value = "50000")]
-    bench_rate: u64,
-
-    /// Run the loopback bench in run-to-completion mode: the receiver thread
-    /// decodes inline (no worker channel, no parking) so the A/B isolates the
-    /// cross-thread handoff's tail-latency cost.
-    #[arg(long)]
-    bench_rtc: bool,
-
     /// Profile the decoder core: replay the pcap through
     /// `process_packets_arrival` in a tight loop for `--profile-secs` seconds,
     /// single-threaded, no listener/channel/gRPC. Feed to `cargo flamegraph`
@@ -174,6 +158,45 @@ struct Args {
     #[cfg(all(target_os = "linux", feature = "afxdp"))]
     #[arg(long, default_value = "4")]
     afxdp_queues: u32,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// Receive shreds and measure recv→emit latency (no gRPC, latency only).
+    Bench(BenchArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct BenchArgs {
+    /// Bind a real shred source (NIC) and measure for `--duration` seconds. On
+    /// Linux the receive timestamp is taken in the kernel (SO_TIMESTAMPNS), so
+    /// the measurement excludes scheduler-wakeup noise. This is the real number.
+    #[arg(long)]
+    bind: Option<String>,
+
+    /// Seconds to run in `--bind` (live) mode.
+    #[arg(long, default_value = "60")]
+    duration: u64,
+
+    /// Replay a pcap over loopback instead of binding — synthetic load for local
+    /// A/B, not a real-hardware number (loopback has no NIC ingress).
+    #[arg(long, conflicts_with = "bind")]
+    pcap: Option<String>,
+
+    /// Send rate (packets/sec) for `--pcap` loopback mode.
+    #[arg(long, default_value = "50000")]
+    rate: u64,
+
+    /// Run-to-completion mode for `--pcap`: decode inline, no worker channel.
+    #[arg(long)]
+    rtc: bool,
+
+    /// Decoder worker threads.
+    #[arg(long, default_value = "4")]
+    threads: usize,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -188,15 +211,21 @@ fn main() -> anyhow::Result<()> {
         .format_timestamp_millis()
         .init();
 
-    if let Some(pcap_path) = &args.replay {
-        return run_replay_mode(pcap_path, args.replay_delay_ms, args.full_slot_only);
+    if let Some(Command::Bench(b)) = &args.command {
+        if let Some(addr) = &b.bind {
+            return run_bench_live(addr, b.duration, b.threads);
+        }
+        if let Some(pcap) = &b.pcap {
+            if b.rtc {
+                return run_loopback_bench_rtc(pcap, b.rate);
+            }
+            return run_loopback_bench(pcap, b.rate, b.threads);
+        }
+        anyhow::bail!("bench: pass --bind <addr> (live) or --pcap <file> (synthetic)");
     }
 
-    if let Some(pcap_path) = &args.bench_loopback {
-        if args.bench_rtc {
-            return run_loopback_bench_rtc(pcap_path, args.bench_rate);
-        }
-        return run_loopback_bench(pcap_path, args.bench_rate, args.decoder_threads);
+    if let Some(pcap_path) = &args.replay {
+        return run_replay_mode(pcap_path, args.replay_delay_ms, args.full_slot_only);
     }
 
     if let Some(pcap_path) = &args.profile_decoder {
@@ -774,6 +803,122 @@ fn run_profile_decoder(pcap_path: &str, secs: u64) -> anyhow::Result<()> {
         total_txs,
         Duration::from_secs(secs)
     );
+    Ok(())
+}
+
+/// Live latency bench: bind a real shred source (NIC, not loopback), run the
+/// full listener→worker→emit pipeline for `duration_secs`, then print recv→emit
+/// latency percentiles and exit. No gRPC, no config file.
+///
+/// Unlike `--bench-loopback`, this exercises real NIC ingress — DMA, softirq,
+/// kernel UDP stack, socket buffer — which loopback removes entirely. Use it
+/// on the production Linux host (ideally with core isolation applied — see
+/// docs/latency-tuning.md) to get the real-hardware latency number.
+///
+/// Latency is collected in two-second windows via `collect_metrics` (which
+/// drains each worker's `BenchEmitter`), accumulated into one sorted vector,
+/// and reported as percentiles at exit.
+fn run_bench_live(bind_addr: &str, duration_secs: u64, num_workers: usize) -> anyhow::Result<()> {
+    use crate::listener::{ListenerConfig, ShredListener};
+    use std::time::{Duration, Instant};
+
+    let bind_addr: SocketAddr = bind_addr.parse()?;
+    let num_workers = num_workers.max(1);
+    let duration = Duration::from_secs(duration_secs);
+
+    info!("=== LIVE LATENCY BENCH ===");
+    info!("  bind:     {bind_addr}");
+    info!("  workers:  {num_workers}");
+    info!("  duration: {duration_secs}s");
+    info!("  (no gRPC — latency only)");
+    info!("Waiting for shreds...");
+
+    let exit = Arc::new(AtomicBool::new(false));
+    let exit_clone = exit.clone();
+    ctrlc::set_handler(move || {
+        warn!("Interrupt — reporting early");
+        exit_clone.store(true, Ordering::SeqCst);
+    })?;
+
+    let listener_metrics = Arc::new(ListenerMetrics::new());
+
+    let parallel_decoder = ParallelDecoder::new(
+        num_workers,
+        512,
+        exit.clone(),
+        (0..num_workers)
+            .map(|_| {
+                Box::new(emitter::BenchEmitter::new())
+                    as Box<dyn solana_slipstream_decoder::parallel::Emitter>
+            })
+            .collect(),
+    );
+    let worker_senders: Vec<_> = parallel_decoder.worker_senders().to_vec();
+
+    let config = ListenerConfig {
+        bind_addr,
+        num_threads: 2,
+        channel_size: 0, // unused — listener routes directly to workers
+        batch_size: 32,
+        batch_timeout: Duration::from_millis(1),
+        multicast_groups: Vec::new(),
+        multicast_iface: None,
+        bind_device: None,
+    };
+
+    let listener = ShredListener::new(
+        config,
+        worker_senders,
+        num_workers,
+        exit.clone(),
+        listener_metrics.clone(),
+    )?;
+
+    // Run for the requested duration, draining latency every 2s so the
+    // per-worker rings (capped at 4096 samples) don't overflow on a high-tx
+    // slot. The samples accumulate into one vector for the final report.
+    let start = Instant::now();
+    let drain_interval = Duration::from_secs(2);
+    let mut all_latency: Vec<u64> = Vec::new();
+    let mut next_drain = start + drain_interval;
+
+    while !exit.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= start + duration {
+            break;
+        }
+
+        if now >= next_drain {
+            let (_, _, _, _, _, latency) = parallel_decoder.collect_metrics();
+            all_latency.extend(latency);
+            next_drain = now + drain_interval;
+        }
+
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Final drain to capture anything since the last window.
+    let (_, _, _, _, _, latency) = parallel_decoder.collect_metrics();
+    all_latency.extend(latency);
+
+    exit.store(true, Ordering::SeqCst);
+    listener.shutdown();
+    parallel_decoder.shutdown();
+
+    let elapsed = start.elapsed();
+    let snap = listener_metrics.snapshot();
+
+    info!("=== LIVE BENCH RESULTS ({:.1}s) ===", elapsed.as_secs_f64());
+    info!(
+        "packets: received={} forwarded={} dropped={}",
+        snap.received, snap.forwarded, snap.dropped
+    );
+    info!(
+        "batch_age: mean={}µs max={}µs",
+        snap.batch_age_mean_us, snap.batch_age_max_us
+    );
+    report_bench_latency("live", all_latency);
+
     Ok(())
 }
 
