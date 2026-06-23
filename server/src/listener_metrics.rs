@@ -23,6 +23,9 @@ impl ListenerMetrics {
         Self::default()
     }
 
+    // Only the non-Linux `receiver_loop_single` calls this; the recvmmsg and
+    // AF_XDP paths bump `packets_received` directly, leaving it dead on Linux.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub fn inc_received(&self) {
         self.packets_received.fetch_add(1, Ordering::Relaxed);
     }
