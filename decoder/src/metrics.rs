@@ -100,7 +100,7 @@ impl ShredMetrics {
         };
 
         format!(
-            "packets={} shreds={} entries={} txs={} decode_rate={:.1}% deser_err={} missing={} fec_set_txs={} worker_drops={}",
+            "packets={} shreds={} entries={} txs={} decode_rate={:.1}% deser_err={} missing={} old_skip={} fec_set_txs={} worker_drops={}",
             self.packets_received,
             self.shreds_added,
             self.entries_produced,
@@ -108,6 +108,7 @@ impl ShredMetrics {
             decode_success_rate,
             self.deserialize_errors,
             self.slot_decode_missing_shreds,
+            self.old_slots_skipped,
             self.fec_set_transactions_extracted,
             self.worker_full_drops,
         )
