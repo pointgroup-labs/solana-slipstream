@@ -115,6 +115,148 @@ enum ParseResult {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum PrefixParserState {
+    ChunkLen,
+    EntryHeader { entries_left: u64 },
+    Tx { entries_left: u64, txs_left: u64 },
+}
+
+#[derive(Debug)]
+struct PrefixParser {
+    buffer: BytesMut,
+    pos: usize,
+    state: PrefixParserState,
+    failed: bool,
+}
+
+impl PrefixParser {
+    fn new() -> Self {
+        Self {
+            buffer: BytesMut::new(),
+            pos: 0,
+            state: PrefixParserState::ChunkLen,
+            failed: false,
+        }
+    }
+
+    fn append(&mut self, payload: &[u8]) {
+        if !payload.is_empty() {
+            self.buffer.extend_from_slice(payload);
+        }
+    }
+
+    fn parse_available(&mut self) -> Vec<DecodedTransaction> {
+        let mut out = Vec::new();
+        if self.failed {
+            return out;
+        }
+
+        loop {
+            match self.state {
+                PrefixParserState::ChunkLen => {
+                    if self.buffer.len().saturating_sub(self.pos) < 8 {
+                        break;
+                    }
+                    let num_entries =
+                        u64::from_le_bytes(self.buffer[self.pos..self.pos + 8].try_into().unwrap());
+                    if num_entries > 1024 {
+                        self.failed = true;
+                        break;
+                    }
+                    self.pos += 8;
+                    if num_entries == 0 {
+                        continue;
+                    }
+                    self.state = PrefixParserState::EntryHeader {
+                        entries_left: num_entries,
+                    };
+                }
+                PrefixParserState::EntryHeader { entries_left } => {
+                    if entries_left == 0 {
+                        self.state = PrefixParserState::ChunkLen;
+                        continue;
+                    }
+                    if self.buffer.len().saturating_sub(self.pos) < 48 {
+                        break;
+                    }
+                    // Entry: num_hashes u64, hash [u8; 32], transactions Vec<Tx>.
+                    let num_txs_pos = self.pos + 8 + 32;
+                    let num_txs = u64::from_le_bytes(
+                        self.buffer[num_txs_pos..num_txs_pos + 8]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    if num_txs > 4096 {
+                        self.failed = true;
+                        break;
+                    }
+                    self.pos += 48;
+                    self.state = PrefixParserState::Tx {
+                        entries_left,
+                        txs_left: num_txs,
+                    };
+                }
+                PrefixParserState::Tx {
+                    entries_left,
+                    txs_left,
+                } => {
+                    if txs_left == 0 {
+                        self.state = PrefixParserState::EntryHeader {
+                            entries_left: entries_left - 1,
+                        };
+                        continue;
+                    }
+
+                    let tx_start = self.pos;
+                    let mut tx_end = tx_start;
+                    match parse_transaction_copied(&self.buffer, &mut tx_end) {
+                        TxParseResult::Complete {
+                            signature,
+                            account_keys,
+                        } => {
+                            let data = Bytes::copy_from_slice(&self.buffer[tx_start..tx_end]);
+                            out.push(DecodedTransaction {
+                                data,
+                                signature,
+                                account_keys,
+                            });
+                            self.pos = tx_end;
+                            self.state = PrefixParserState::Tx {
+                                entries_left,
+                                txs_left: txs_left - 1,
+                            };
+                        }
+                        TxParseResult::Incomplete => break,
+                        TxParseResult::Invalid => {
+                            self.failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.pos > 0 {
+            let _ = self.buffer.split_to(self.pos);
+            self.pos = 0;
+        }
+        out
+    }
+}
+
+impl Default for PrefixParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Default)]
+struct PrefixProgress {
+    shreds: u32,
+    parser: PrefixParser,
+}
+
+#[derive(Debug, Clone, Copy)]
 enum ShredStorage {
     /// Caller-owned `Bytes` may be a small slice of a much larger receive slab.
     /// Copy before storing it in decoder/FEC maps so retained shreds do not pin
@@ -290,14 +432,14 @@ pub struct ShredDecoder {
     /// predecessor retroactively join an already-seen successor (UDP out-of-order
     /// case). Cleared on slot eviction.
     unparseable_payloads: AHashMap<FecSetId, Bytes>,
-    /// Per-FEC-set speculative-emit progress: (contiguous data-shred prefix length
-    /// already processed, byte offset already emitted). Experimental and opt-in.
-    speculative_emitted: AHashMap<FecSetId, (u32, usize)>,
-    /// Per-slot prefix-emit progress for the contiguous data-shred run from index 0
-    /// (spans FEC sets): (prefix length, byte offset already emitted). Unlike
-    /// `speculative_emitted` it needs no coding shred, so it salvages txs from a
-    /// partially-received slot that never completes or recovers. Experimental, opt-in.
-    slot_prefix_emitted: AHashMap<Slot, (u32, usize)>,
+    /// Per-FEC-set speculative parser state. It appends newly-contiguous shred
+    /// payload bytes and resumes parsing from the last incomplete boundary, so
+    /// opt-in speculation is O(new bytes) instead of re-scanning the prefix.
+    speculative_emitted: AHashMap<FecSetId, PrefixProgress>,
+    /// Per-slot prefix parser state for the contiguous data-shred run from index 0
+    /// (spans FEC sets). Unlike `speculative_emitted` it needs no coding shred, so
+    /// it salvages txs from a partially-received slot that never completes.
+    slot_prefix_emitted: AHashMap<Slot, PrefixProgress>,
     /// Signatures emitted speculatively, per slot. Every other decode path (FEC-set,
     /// cross-FEC join, full-slot) skips these, so a speculatively-emitted tx is never
     /// re-emitted no matter which path later decodes the set. Evicted with the slot.
@@ -706,7 +848,7 @@ impl ShredDecoder {
                         let prev_slot_prefix_len = self
                             .slot_prefix_emitted
                             .get(&slot)
-                            .map(|(len, _)| *len)
+                            .map(|progress| progress.shreds)
                             .unwrap_or(0);
                         let slot_prefix_len = if index == prev_slot_prefix_len {
                             self.try_slot_prefix_emit(slot, arrival, &mut inline_results)
@@ -717,7 +859,7 @@ impl ShredDecoder {
                             let prev_fec_prefix_len = self
                                 .speculative_emitted
                                 .get(&fec_id)
-                                .map(|(len, _)| *len)
+                                .map(|progress| progress.shreds)
                                 .unwrap_or(0);
                             if fec_id
                                 .fec_set_index
@@ -1449,17 +1591,17 @@ impl ShredDecoder {
         if !self.fec_sets.contains_key(&fec_id) {
             return;
         }
-        let (prev_len, prev_offset) = self
+        let prev_len = self
             .speculative_emitted
             .get(&fec_id)
-            .copied()
-            .unwrap_or((0, 0));
+            .map(|progress| progress.shreds)
+            .unwrap_or(0);
 
         let slot_data = match self.slots.get(&fec_id.slot) {
             Some(s) => s,
             None => return,
         };
-        let mut prefix_len = 0u32;
+        let mut prefix_len = prev_len;
         while slot_data
             .shreds
             .contains_key(&(fec_id.fec_set_index + prefix_len))
@@ -1470,26 +1612,24 @@ impl ShredDecoder {
             return; // no new contiguous shred → nothing to re-parse
         }
 
-        let mut payload = BytesMut::with_capacity(prefix_len as usize * AVG_PAYLOAD_SIZE);
-        for i in 0..prefix_len {
-            match slot_data.shreds.get(&(fec_id.fec_set_index + i)) {
-                Some(shred) => payload.extend_from_slice(&shred.payload),
-                None => return,
-            }
+        let payloads: Vec<Bytes> = (prev_len..prefix_len)
+            .filter_map(|i| {
+                slot_data
+                    .shreds
+                    .get(&(fec_id.fec_set_index + i))
+                    .map(|shred| shred.payload.clone())
+            })
+            .collect();
+        if payloads.len() != (prefix_len - prev_len) as usize {
+            return;
         }
-        let payload = payload.freeze();
 
-        let (txs, ends, _truncated) = self.extract_transactions_with_offsets(&payload);
-        let mut new_txs = Vec::new();
-        let mut new_offset = prev_offset;
-        for (tx, end) in txs.into_iter().zip(ends) {
-            if end > prev_offset {
-                new_offset = end;
-                new_txs.push(tx);
-            }
+        let progress = self.speculative_emitted.entry(fec_id).or_default();
+        for payload in payloads {
+            progress.parser.append(&payload);
         }
-        self.speculative_emitted
-            .insert(fec_id, (prefix_len, new_offset));
+        progress.shreds = prefix_len;
+        let new_txs = progress.parser.parse_available();
         let new_txs = self.skip_speculative(fec_id.slot, new_txs);
         if new_txs.is_empty() {
             return;
@@ -1522,17 +1662,17 @@ impl ShredDecoder {
         if self.decoded_slots.contains(&slot) {
             return 0;
         }
-        let (prev_len, prev_offset) = self
+        let prev_len = self
             .slot_prefix_emitted
             .get(&slot)
-            .copied()
-            .unwrap_or((0, 0));
+            .map(|progress| progress.shreds)
+            .unwrap_or(0);
 
         let slot_data = match self.slots.get(&slot) {
             Some(s) => s,
             None => return 0,
         };
-        let mut prefix_len = 0u32;
+        let mut prefix_len = prev_len;
         while slot_data.shreds.contains_key(&prefix_len) {
             prefix_len += 1;
         }
@@ -1540,26 +1680,19 @@ impl ShredDecoder {
             return prefix_len; // no new contiguous shred from index 0 → nothing to re-parse
         }
 
-        let mut payload = BytesMut::with_capacity(prefix_len as usize * AVG_PAYLOAD_SIZE);
-        for i in 0..prefix_len {
-            match slot_data.shreds.get(&i) {
-                Some(shred) => payload.extend_from_slice(&shred.payload),
-                None => return prefix_len,
-            }
+        let payloads: Vec<Bytes> = (prev_len..prefix_len)
+            .filter_map(|i| slot_data.shreds.get(&i).map(|shred| shred.payload.clone()))
+            .collect();
+        if payloads.len() != (prefix_len - prev_len) as usize {
+            return prefix_len;
         }
-        let payload = payload.freeze();
 
-        let (txs, ends, _truncated) = self.extract_transactions_with_offsets(&payload);
-        let mut new_txs = Vec::new();
-        let mut new_offset = prev_offset;
-        for (tx, end) in txs.into_iter().zip(ends) {
-            if end > prev_offset {
-                new_offset = end;
-                new_txs.push(tx);
-            }
+        let progress = self.slot_prefix_emitted.entry(slot).or_default();
+        for payload in payloads {
+            progress.parser.append(&payload);
         }
-        self.slot_prefix_emitted
-            .insert(slot, (prefix_len, new_offset));
+        progress.shreds = prefix_len;
+        let new_txs = progress.parser.parse_available();
         let new_txs = self.skip_speculative(slot, new_txs);
         if new_txs.is_empty() {
             return prefix_len;
@@ -2149,6 +2282,179 @@ fn read_short_vec_len(data: &[u8], pos: &mut usize) -> Result<usize, String> {
         shift += 7;
     }
     Err("short_vec length overflow".to_string())
+}
+
+enum PartialParse<T> {
+    Complete(T),
+    Incomplete,
+    Invalid,
+}
+
+enum TxParseResult {
+    Complete {
+        signature: Bytes,
+        account_keys: Vec<Bytes>,
+    },
+    Incomplete,
+    Invalid,
+}
+
+#[inline(always)]
+fn read_short_vec_len_partial(data: &[u8], pos: &mut usize) -> PartialParse<usize> {
+    let mut len: usize = 0;
+    let mut shift: u32 = 0;
+    for _ in 0..3 {
+        if *pos >= data.len() {
+            return PartialParse::Incomplete;
+        }
+        let byte = data[*pos] as usize;
+        *pos += 1;
+        len |= (byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return PartialParse::Complete(len);
+        }
+        shift += 7;
+    }
+    PartialParse::Invalid
+}
+
+#[inline(always)]
+fn skip_bytes_partial(data: &[u8], pos: &mut usize, count: usize) -> PartialParse<()> {
+    if *pos + count > data.len() {
+        return PartialParse::Incomplete;
+    }
+    *pos += count;
+    PartialParse::Complete(())
+}
+
+fn parse_transaction_copied(data: &[u8], pos: &mut usize) -> TxParseResult {
+    let mut p = *pos;
+
+    let num_sigs = match read_short_vec_len_partial(data, &mut p) {
+        PartialParse::Complete(n) if n > 0 && n <= 256 => n,
+        PartialParse::Complete(_) | PartialParse::Invalid => return TxParseResult::Invalid,
+        PartialParse::Incomplete => return TxParseResult::Incomplete,
+    };
+
+    if p + 64 > data.len() {
+        return TxParseResult::Incomplete;
+    }
+    let signature = Bytes::copy_from_slice(&data[p..p + 64]);
+    match skip_bytes_partial(data, &mut p, num_sigs * 64) {
+        PartialParse::Complete(()) => {}
+        PartialParse::Incomplete => return TxParseResult::Incomplete,
+        PartialParse::Invalid => return TxParseResult::Invalid,
+    }
+
+    if p >= data.len() {
+        return TxParseResult::Incomplete;
+    }
+    let is_v0 = data[p] & 0x80 != 0;
+    if is_v0 {
+        p += 1;
+    }
+
+    match skip_bytes_partial(data, &mut p, 3) {
+        PartialParse::Complete(()) => {}
+        PartialParse::Incomplete => return TxParseResult::Incomplete,
+        PartialParse::Invalid => return TxParseResult::Invalid,
+    }
+
+    let num_keys = match read_short_vec_len_partial(data, &mut p) {
+        PartialParse::Complete(n) if n <= 256 => n,
+        PartialParse::Complete(_) | PartialParse::Invalid => return TxParseResult::Invalid,
+        PartialParse::Incomplete => return TxParseResult::Incomplete,
+    };
+    let keys_size = num_keys * 32;
+    if p + keys_size > data.len() {
+        return TxParseResult::Incomplete;
+    }
+    let mut account_keys = Vec::with_capacity(num_keys);
+    for i in 0..num_keys {
+        let start = p + i * 32;
+        account_keys.push(Bytes::copy_from_slice(&data[start..start + 32]));
+    }
+    p += keys_size;
+
+    match skip_bytes_partial(data, &mut p, 32) {
+        PartialParse::Complete(()) => {}
+        PartialParse::Incomplete => return TxParseResult::Incomplete,
+        PartialParse::Invalid => return TxParseResult::Invalid,
+    }
+
+    let num_instructions = match read_short_vec_len_partial(data, &mut p) {
+        PartialParse::Complete(n) if n <= 1024 => n,
+        PartialParse::Complete(_) | PartialParse::Invalid => return TxParseResult::Invalid,
+        PartialParse::Incomplete => return TxParseResult::Incomplete,
+    };
+    for _ in 0..num_instructions {
+        match skip_bytes_partial(data, &mut p, 1) {
+            PartialParse::Complete(()) => {}
+            PartialParse::Incomplete => return TxParseResult::Incomplete,
+            PartialParse::Invalid => return TxParseResult::Invalid,
+        }
+        let num_accounts = match read_short_vec_len_partial(data, &mut p) {
+            PartialParse::Complete(n) => n,
+            PartialParse::Invalid => return TxParseResult::Invalid,
+            PartialParse::Incomplete => return TxParseResult::Incomplete,
+        };
+        match skip_bytes_partial(data, &mut p, num_accounts) {
+            PartialParse::Complete(()) => {}
+            PartialParse::Incomplete => return TxParseResult::Incomplete,
+            PartialParse::Invalid => return TxParseResult::Invalid,
+        }
+        let ix_data_len = match read_short_vec_len_partial(data, &mut p) {
+            PartialParse::Complete(n) => n,
+            PartialParse::Invalid => return TxParseResult::Invalid,
+            PartialParse::Incomplete => return TxParseResult::Incomplete,
+        };
+        match skip_bytes_partial(data, &mut p, ix_data_len) {
+            PartialParse::Complete(()) => {}
+            PartialParse::Incomplete => return TxParseResult::Incomplete,
+            PartialParse::Invalid => return TxParseResult::Invalid,
+        }
+    }
+
+    if is_v0 {
+        let num_lookups = match read_short_vec_len_partial(data, &mut p) {
+            PartialParse::Complete(n) if n <= 256 => n,
+            PartialParse::Complete(_) | PartialParse::Invalid => return TxParseResult::Invalid,
+            PartialParse::Incomplete => return TxParseResult::Incomplete,
+        };
+        for _ in 0..num_lookups {
+            match skip_bytes_partial(data, &mut p, 32) {
+                PartialParse::Complete(()) => {}
+                PartialParse::Incomplete => return TxParseResult::Incomplete,
+                PartialParse::Invalid => return TxParseResult::Invalid,
+            }
+            let num_writable = match read_short_vec_len_partial(data, &mut p) {
+                PartialParse::Complete(n) => n,
+                PartialParse::Invalid => return TxParseResult::Invalid,
+                PartialParse::Incomplete => return TxParseResult::Incomplete,
+            };
+            match skip_bytes_partial(data, &mut p, num_writable) {
+                PartialParse::Complete(()) => {}
+                PartialParse::Incomplete => return TxParseResult::Incomplete,
+                PartialParse::Invalid => return TxParseResult::Invalid,
+            }
+            let num_readonly = match read_short_vec_len_partial(data, &mut p) {
+                PartialParse::Complete(n) => n,
+                PartialParse::Invalid => return TxParseResult::Invalid,
+                PartialParse::Incomplete => return TxParseResult::Incomplete,
+            };
+            match skip_bytes_partial(data, &mut p, num_readonly) {
+                PartialParse::Complete(()) => {}
+                PartialParse::Incomplete => return TxParseResult::Incomplete,
+                PartialParse::Invalid => return TxParseResult::Invalid,
+            }
+        }
+    }
+
+    *pos = p;
+    TxParseResult::Complete {
+        signature,
+        account_keys,
+    }
 }
 
 #[inline(always)]
