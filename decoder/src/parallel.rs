@@ -131,6 +131,10 @@ pub struct ParallelDecoder {
     exit: Arc<AtomicBool>,
     /// Reused across dispatches to avoid per-call Vec allocation.
     dispatch_buffers: Vec<Vec<Bytes>>,
+    /// Reused alongside `dispatch_buffers` for per-packet arrival timestamps.
+    dispatch_arrival_buffers: Vec<Vec<u64>>,
+    /// Reused by `dispatch` when one synthetic arrival stamp applies to a batch.
+    dispatch_arrivals: Vec<u64>,
     /// Batches dropped because a worker channel was full. Folded into
     /// the aggregated `ShredMetrics` on `collect_metrics`.
     worker_full_drops: u64,
@@ -186,6 +190,7 @@ impl ParallelDecoder {
         info!("ParallelDecoder started with {} workers", num_workers);
 
         let dispatch_buffers = (0..num_workers).map(|_| Vec::new()).collect();
+        let dispatch_arrival_buffers = (0..num_workers).map(|_| Vec::new()).collect();
 
         Self {
             worker_senders,
@@ -194,6 +199,8 @@ impl ParallelDecoder {
             num_workers,
             exit,
             dispatch_buffers,
+            dispatch_arrival_buffers,
+            dispatch_arrivals: Vec::new(),
             worker_full_drops: 0,
         }
     }
@@ -232,15 +239,14 @@ impl ParallelDecoder {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
 
-        let arrivals = vec![arrival_ns; batch.len()];
-        let mut arrival_buffers: Vec<Vec<u64>> =
-            (0..self.num_workers).map(|_| Vec::new()).collect();
+        self.dispatch_arrivals.clear();
+        self.dispatch_arrivals.resize(batch.len(), arrival_ns);
         route_to_workers(
             batch,
-            &arrivals,
+            &self.dispatch_arrivals,
             self.num_workers,
             &mut self.dispatch_buffers,
-            &mut arrival_buffers,
+            &mut self.dispatch_arrival_buffers,
             &self.worker_senders,
             &mut self.worker_full_drops,
         );
@@ -346,6 +352,8 @@ pub fn route_to_workers(
     worker_senders: &[Sender<WorkerRequest>],
     full_drops: &mut u64,
 ) {
+    debug_assert_eq!(batch.len(), arrivals.len());
+
     // One vDSO clock read per drained batch: marks the recvmmsg→userspace
     // boundary so the worker can split kernel wait from the channel hop.
     let route_ns = wall_ns();
