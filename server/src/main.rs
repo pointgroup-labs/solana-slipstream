@@ -746,7 +746,7 @@ fn run_loopback_bench(pcap_path: &str, rate_pps: u64, num_workers: usize) -> any
     // Settle, then collect once: per-run latency samples are few (~one per FEC
     // set) and well under the tracker's ring, so a single drain captures them.
     std::thread::sleep(Duration::from_millis(750));
-    let (shred, fec, _slots, _fecsets, _high, latency) = decoder.collect_metrics();
+    let (shred, fec, _slots, _fecsets, _high, latency, _slot_stats) = decoder.collect_metrics();
 
     exit.store(true, Ordering::SeqCst);
     listener.shutdown();
@@ -932,7 +932,7 @@ fn run_bench_live(bind_addr: &str, duration_secs: u64, num_workers: usize) -> an
         }
 
         if now >= next_drain {
-            let (_, _, _, _, _, latency) = parallel_decoder.collect_metrics();
+            let (_, _, _, _, _, latency, _) = parallel_decoder.collect_metrics();
             all_latency.extend(latency);
             next_drain = now + drain_interval;
         }
@@ -941,7 +941,7 @@ fn run_bench_live(bind_addr: &str, duration_secs: u64, num_workers: usize) -> an
     }
 
     // Final drain to capture anything since the last window.
-    let (_, _, _, _, _, latency) = parallel_decoder.collect_metrics();
+    let (_, _, _, _, _, latency, _) = parallel_decoder.collect_metrics();
     all_latency.extend(latency);
 
     exit.store(true, Ordering::SeqCst);
@@ -1171,7 +1171,7 @@ fn report_metrics(
     server: &ServerMetrics,
     race: Option<&ShredRaceTracker>,
 ) {
-    let (shred, fec, tracked_slots, tracked_fec_sets, highest_slot, latency_samples) =
+    let (shred, fec, tracked_slots, tracked_fec_sets, highest_slot, latency_samples, slot_stats) =
         decoder.collect_metrics();
     info!(
         "METRICS | slots={} fec_sets={} highest={} | {} | {} | {} | {} | {}",
@@ -1191,6 +1191,33 @@ fn report_metrics(
         "DECODE_SOURCE | data_shreds={} fec_recovery={}",
         shred.txs_from_data_shreds, shred.txs_from_fec_recovery,
     );
+
+    let log_all_slot_txs = env_flag("SLIPSTREAM_LOG_ALL_SLOT_TXS");
+    for slot in slot_stats {
+        let diagnostic = slot.decoded_txs == 0
+            || slot.empty_results > 0
+            || slot.fec_set_unparseable > 0
+            || slot.fec_set_truncated > 0;
+        if !log_all_slot_txs && !diagnostic {
+            continue;
+        }
+        info!(
+            "SLOT_TXS | slot={} decoded_txs={} results={} empty_results={} data_shreds_seen={} coding_shreds_seen={} fec_sets_seen={} fec_set_attempts={} fec_set_successes={} fec_unparseable={} fec_truncated={} full_slot_results={} cross_fec_results={}",
+            slot.slot,
+            slot.decoded_txs,
+            slot.decode_results,
+            slot.empty_results,
+            slot.data_shreds_seen,
+            slot.coding_shreds_seen,
+            slot.fec_sets_seen,
+            slot.fec_set_attempts,
+            slot.fec_set_successes,
+            slot.fec_set_unparseable,
+            slot.fec_set_truncated,
+            slot.full_slot_results,
+            slot.cross_fec_results,
+        );
+    }
 
     if let Some(race) = race {
         let snap = race.snapshot();

@@ -15,7 +15,7 @@ use super::types::{DecodeResult, DecodedTransaction, RawDecodeResult};
 use crate::{
     batch::{self, BatchMetrics},
     fec::{FecMetrics, FecSet, FecSetId, ReedSolomonCache, parse_coding_shred},
-    metrics::ShredMetrics,
+    metrics::{ShredMetrics, SlotDecodeStats},
 };
 
 // Shred header constants (from Solana protocol)
@@ -294,6 +294,8 @@ pub struct ShredDecoder {
     /// cross-FEC join, full-slot) skips these, so a speculatively-emitted tx is never
     /// re-emitted no matter which path later decodes the set. Evicted with the slot.
     emitted_sigs: AHashMap<Slot, AHashSet<Bytes>>,
+    slot_decode_stats: AHashMap<Slot, SlotDecodeStats>,
+    slot_fec_sets_seen: AHashMap<Slot, AHashSet<u32>>,
     /// Speculative per-tx emit is experimental and disabled by default. Enable only
     /// with `SLIPSTREAM_SPECULATIVE=1` after replay proves `dup_sigs=0` and no tx
     /// count inflation. `SLIPSTREAM_NO_SPECULATIVE=1` remains a hard kill switch.
@@ -339,6 +341,8 @@ impl ShredDecoder {
             unparseable_payloads: AHashMap::with_capacity(slot_capacity),
             speculative_emitted: AHashMap::with_capacity(fec_capacity),
             emitted_sigs: AHashMap::with_capacity(slot_capacity),
+            slot_decode_stats: AHashMap::with_capacity(slot_capacity),
+            slot_fec_sets_seen: AHashMap::with_capacity(slot_capacity),
             disable_speculative: std::env::var("SLIPSTREAM_NO_SPECULATIVE").is_ok()
                 || std::env::var("SLIPSTREAM_SPECULATIVE").is_err(),
         }
@@ -357,6 +361,43 @@ impl ShredDecoder {
 
     pub fn fec_metrics(&self) -> &FecMetrics {
         &self.fec_metrics
+    }
+
+    pub fn drain_slot_decode_stats(&mut self) -> Vec<SlotDecodeStats> {
+        self.slot_fec_sets_seen.clear();
+        self.slot_decode_stats
+            .drain()
+            .map(|(_, stats)| stats)
+            .collect()
+    }
+
+    fn slot_stats_mut(&mut self, slot: Slot) -> &mut SlotDecodeStats {
+        self.slot_decode_stats
+            .entry(slot)
+            .or_insert(SlotDecodeStats {
+                slot,
+                ..SlotDecodeStats::default()
+            })
+    }
+
+    fn record_decode_result(&mut self, slot: Slot, txs: usize) {
+        let stats = self.slot_stats_mut(slot);
+        stats.decoded_txs += txs as u64;
+        stats.decode_results += 1;
+        if txs == 0 {
+            stats.empty_results += 1;
+        }
+    }
+
+    fn record_fec_set_seen(&mut self, slot: Slot, fec_set_index: u32) {
+        let inserted = self
+            .slot_fec_sets_seen
+            .entry(slot)
+            .or_default()
+            .insert(fec_set_index);
+        if inserted {
+            self.slot_stats_mut(slot).fec_sets_seen += 1;
+        }
     }
 
     #[allow(dead_code)] // Public API for metrics consumers
@@ -564,6 +605,7 @@ impl ShredDecoder {
                 if let Some(result) =
                     batch::parse_batch(packet_data, &mut self.batch_metrics, arrival)
                 {
+                    self.record_decode_result(result.slot, result.transactions.len());
                     self.batch_results.push(result);
                 }
                 continue;
@@ -648,13 +690,19 @@ impl ShredDecoder {
         let fec_set_index = shred_info.fec_set_index;
         let payload_size = shred_info.payload.len();
 
-        // entry() avoids the double lookup of get()+insert().
-        let slot_data = self.slots.entry(slot).or_default();
-
-        if slot_data.shreds.contains_key(&index) {
+        if self
+            .slots
+            .get(&slot)
+            .is_some_and(|slot_data| slot_data.shreds.contains_key(&index))
+        {
             self.metrics.duplicates_skipped += 1;
             return;
         }
+
+        self.slot_stats_mut(slot).data_shreds_seen += 1;
+        self.record_fec_set_seen(slot, fec_set_index);
+
+        let slot_data = self.slots.entry(slot).or_default();
 
         let is_new_slot = slot_data.shreds.is_empty();
 
@@ -748,6 +796,9 @@ impl ShredDecoder {
             slot: coding_info.slot,
             fec_set_index: coding_info.fec_set_index,
         };
+
+        self.slot_stats_mut(coding_info.slot).coding_shreds_seen += 1;
+        self.record_fec_set_seen(coding_info.slot, coding_info.fec_set_index);
 
         let fec_set = self.fec_sets.entry(fec_id).or_insert_with(|| {
             self.fec_metrics.fec_sets_created += 1;
@@ -1020,6 +1071,7 @@ impl ShredDecoder {
         self.metrics.entries_produced += 1;
         self.metrics.transactions_extracted += transactions.len() as u64;
         self.metrics.legacy_full_slot_decodes += 1;
+        self.slot_stats_mut(slot).full_slot_results += 1;
 
         debug!(
             "Decoded slot {}: {} txs (legacy full-slot path)",
@@ -1034,6 +1086,7 @@ impl ShredDecoder {
             // Every tx was already delivered speculatively — nothing new to emit.
             return None;
         }
+        self.record_decode_result(slot, transactions.len());
         Some(DecodeResult {
             slot,
             transactions,
@@ -1323,6 +1376,7 @@ impl ShredDecoder {
         for tx in &new_txs {
             seen.insert(tx.signature.clone());
         }
+        self.record_decode_result(fec_id.slot, new_txs.len());
         out.push(DecodeResult {
             slot: fec_id.slot,
             transactions: new_txs,
@@ -1366,6 +1420,7 @@ impl ShredDecoder {
         let used_fec_recovery = fec_set.was_recovered();
 
         self.metrics.fec_set_decode_attempts += 1;
+        self.slot_stats_mut(fec_id.slot).fec_set_attempts += 1;
 
         let slot_data = match self.slots.get(&fec_id.slot) {
             Some(s) => s,
@@ -1413,6 +1468,7 @@ impl ShredDecoder {
 
             if truncated {
                 self.metrics.fec_set_decode_unparseable += 1;
+                self.slot_stats_mut(fec_id.slot).fec_set_unparseable += 1;
                 if self.metrics.fec_set_decode_unparseable <= 10 {
                     let first16: Vec<u8> = payload.iter().take(16).copied().collect();
                     let num_entries_u64 = if payload.len() >= 8 {
@@ -1439,6 +1495,7 @@ impl ShredDecoder {
         // Normal extraction path.
         if truncated {
             self.metrics.fec_set_decode_truncations += 1;
+            self.slot_stats_mut(fec_id.slot).fec_set_truncated += 1;
             if self.metrics.fec_set_decode_truncations <= 10 {
                 debug!(
                     "FEC-set truncated slot={} fec_set={} num_data={} extracted_txs={}",
@@ -1460,6 +1517,7 @@ impl ShredDecoder {
         self.decoded_fec_sets.insert(fec_id);
         self.fec_decoded_slots.insert(fec_id.slot);
         self.metrics.fec_set_decode_successes += 1;
+        self.slot_stats_mut(fec_id.slot).fec_set_successes += 1;
         self.metrics.fec_set_transactions_extracted += transactions.len() as u64;
         if used_fec_recovery {
             self.metrics.txs_from_fec_recovery += transactions.len() as u64;
@@ -1479,6 +1537,7 @@ impl ShredDecoder {
         // already emitted speculatively for this slot.
         let emit_txs = self.skip_speculative(fec_id.slot, transactions);
         if !emit_txs.is_empty() {
+            self.record_decode_result(fec_id.slot, emit_txs.len());
             out.push(DecodeResult {
                 slot: fec_id.slot,
                 transactions: emit_txs,
@@ -1606,6 +1665,8 @@ impl ShredDecoder {
         }
         self.decoded_fec_sets.insert(successor_id);
         self.fec_decoded_slots.insert(successor_id.slot);
+        self.slot_stats_mut(successor_id.slot).cross_fec_results += 1;
+        self.record_decode_result(successor_id.slot, new_txs.len());
 
         debug!(
             "Cross-FEC join slot {} fec_set {}: +{} txs from {}-byte splice",

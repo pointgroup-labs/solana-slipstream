@@ -21,12 +21,16 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashMap;
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use log::{debug, info, warn};
+use solana_sdk::clock::Slot;
 
 use crate::{
-    DecodeResult, PacketBatch, ShredDecoder, extract_slot, fec::FecMetrics, metrics::ShredMetrics,
+    DecodeResult, PacketBatch, ShredDecoder, extract_slot,
+    fec::FecMetrics,
+    metrics::{ShredMetrics, SlotDecodeStats},
 };
 
 pub type WorkerBatch = Vec<Bytes>;
@@ -104,6 +108,8 @@ struct WorkerMetricsSnapshot {
     /// Pipeline-latency samples (μs) drained from the worker's tracker.
     /// Aggregated by the dispatcher to compute p50/p99 across all workers.
     pub latency_us: Vec<u64>,
+    /// Per-slot decode output drained since the previous metrics request.
+    pub slot_decode_stats: Vec<SlotDecodeStats>,
 }
 
 pub enum WorkerRequest {
@@ -276,11 +282,22 @@ impl ParallelDecoder {
     }
 
     /// Returns `(aggregated_shred, aggregated_fec, total_tracked_slots,
-    /// total_tracked_fec_sets, max_highest_slot, merged_latency_samples)`.
+    /// total_tracked_fec_sets, max_highest_slot, merged_latency_samples,
+    /// per_slot_decode_stats_since_last_collect)`.
     ///
     /// The latency vector concatenates each worker's drained ring; the caller
     /// computes p50/p99 once.
-    pub fn collect_metrics(&self) -> (ShredMetrics, FecMetrics, usize, usize, u64, Vec<u64>) {
+    pub fn collect_metrics(
+        &self,
+    ) -> (
+        ShredMetrics,
+        FecMetrics,
+        usize,
+        usize,
+        u64,
+        Vec<u64>,
+        Vec<SlotDecodeStats>,
+    ) {
         for sender in &self.worker_senders {
             let _ = sender.try_send(WorkerRequest::MetricsRequest);
         }
@@ -291,6 +308,7 @@ impl ParallelDecoder {
         let mut total_tracked_fec_sets = 0usize;
         let mut max_highest_slot = 0u64;
         let mut merged_latency: Vec<u64> = Vec::new();
+        let mut slot_decode_stats: AHashMap<Slot, SlotDecodeStats> = AHashMap::new();
 
         let deadline = std::time::Instant::now() + Duration::from_millis(100);
         let mut received = 0;
@@ -309,6 +327,18 @@ impl ParallelDecoder {
                     total_tracked_fec_sets += snapshot.tracked_fec_sets;
                     max_highest_slot = max_highest_slot.max(snapshot.highest_slot);
                     merged_latency.extend_from_slice(&snapshot.latency_us);
+                    for slot_stat in snapshot.slot_decode_stats {
+                        let entry =
+                            slot_decode_stats
+                                .entry(slot_stat.slot)
+                                .or_insert(SlotDecodeStats {
+                                    slot: slot_stat.slot,
+                                    decoded_txs: 0,
+                                    decode_results: 0,
+                                    ..SlotDecodeStats::default()
+                                });
+                        entry.add_assign(slot_stat);
+                    }
                     received += 1;
                 }
                 Err(_) => break,
@@ -316,6 +346,8 @@ impl ParallelDecoder {
         }
 
         agg_shred.worker_full_drops += self.worker_full_drops;
+        let mut slot_decode_stats: Vec<_> = slot_decode_stats.into_values().collect();
+        slot_decode_stats.sort_unstable_by_key(|s| s.slot);
 
         (
             agg_shred,
@@ -324,6 +356,7 @@ impl ParallelDecoder {
             total_tracked_fec_sets,
             max_highest_slot,
             merged_latency,
+            slot_decode_stats,
         )
     }
 
@@ -603,6 +636,7 @@ fn worker_loop(
                     tracked_fec_sets: decoder.tracked_fec_sets(),
                     highest_slot: decoder.highest_slot(),
                     latency_us: emitter.drain_latency(),
+                    slot_decode_stats: decoder.drain_slot_decode_stats(),
                 };
                 let _ = metrics_tx.try_send(WorkerMessage::Metrics(Box::new(snapshot)));
             }
@@ -723,7 +757,8 @@ mod tests {
         decoder.dispatch(&batch);
         std::thread::sleep(Duration::from_millis(50));
 
-        let (shred, _fec, _slots, _fec_sets, _highest, _latency) = decoder.collect_metrics();
+        let (shred, _fec, _slots, _fec_sets, _highest, _latency, _slot_stats) =
+            decoder.collect_metrics();
         // At least worker 0 should have received the packet
         assert!(
             shred.packets_received > 0 || shred.parse_errors > 0 || shred.too_small_skipped > 0

@@ -1,5 +1,41 @@
 //! Metrics tracking for the shred decoder.
 
+use solana_sdk::clock::Slot;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlotDecodeStats {
+    pub slot: Slot,
+    pub decoded_txs: u64,
+    pub decode_results: u64,
+    pub empty_results: u64,
+    pub data_shreds_seen: u64,
+    pub coding_shreds_seen: u64,
+    pub fec_sets_seen: u64,
+    pub fec_set_attempts: u64,
+    pub fec_set_successes: u64,
+    pub fec_set_unparseable: u64,
+    pub fec_set_truncated: u64,
+    pub full_slot_results: u64,
+    pub cross_fec_results: u64,
+}
+
+impl SlotDecodeStats {
+    pub fn add_assign(&mut self, rhs: Self) {
+        self.decoded_txs += rhs.decoded_txs;
+        self.decode_results += rhs.decode_results;
+        self.empty_results += rhs.empty_results;
+        self.data_shreds_seen += rhs.data_shreds_seen;
+        self.coding_shreds_seen += rhs.coding_shreds_seen;
+        self.fec_sets_seen += rhs.fec_sets_seen;
+        self.fec_set_attempts += rhs.fec_set_attempts;
+        self.fec_set_successes += rhs.fec_set_successes;
+        self.fec_set_unparseable += rhs.fec_set_unparseable;
+        self.fec_set_truncated += rhs.fec_set_truncated;
+        self.full_slot_results += rhs.full_slot_results;
+        self.cross_fec_results += rhs.cross_fec_results;
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ShredMetrics {
     pub packets_received: u64,
