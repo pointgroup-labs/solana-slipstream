@@ -267,6 +267,14 @@ pub struct ShredDecoder {
     /// predecessor retroactively join an already-seen successor (UDP out-of-order
     /// case). Cleared on slot eviction.
     unparseable_payloads: AHashMap<FecSetId, Bytes>,
+    /// Per-FEC-set speculative-emit progress: (contiguous data-shred prefix length
+    /// already processed, byte offset already emitted) — lets prefix txs emit before
+    /// the completing shred lands without re-emitting as the prefix grows. Evicted.
+    speculative_emitted: AHashMap<FecSetId, (u32, usize)>,
+    /// Signatures emitted speculatively, per slot. Every other decode path (FEC-set,
+    /// cross-FEC join, full-slot) skips these, so a speculatively-emitted tx is never
+    /// re-emitted no matter which path later decodes the set. Evicted with the slot.
+    emitted_sigs: AHashMap<Slot, AHashSet<Bytes>>,
 }
 
 impl ShredDecoder {
@@ -306,6 +314,8 @@ impl ShredDecoder {
             disable_fec_set_path: false,
             pending_join_payloads: AHashMap::with_capacity(slot_capacity),
             unparseable_payloads: AHashMap::with_capacity(slot_capacity),
+            speculative_emitted: AHashMap::with_capacity(fec_capacity),
+            emitted_sigs: AHashMap::with_capacity(slot_capacity),
         }
     }
 
@@ -505,7 +515,20 @@ impl ShredDecoder {
 
             match parse_shred(packet_data.clone()) {
                 ParseResult::Data(shred_info) => {
+                    let spec_fec = if decode_inline && !self.disable_fec_set_path {
+                        Some(FecSetId {
+                            slot: shred_info.slot,
+                            fec_set_index: shred_info.fec_set_index,
+                        })
+                    } else {
+                        None
+                    };
                     self.process_data_shred_inner(shred_info, arrival);
+                    if let Some(fec_id) = spec_fec {
+                        let mut spec_out = Vec::new();
+                        self.try_speculative_emit(fec_id, arrival, &mut spec_out);
+                        self.batch_results.append(&mut spec_out);
+                    }
                 }
                 ParseResult::CodingShred(raw_data) => {
                     if self.fec_enabled {
@@ -947,6 +970,12 @@ impl ShredDecoder {
         );
 
         self.decoded_slots.insert(slot);
+        let had_txs = !transactions.is_empty();
+        let transactions = self.skip_speculative(slot, transactions);
+        if had_txs && transactions.is_empty() {
+            // Every tx was already delivered speculatively — nothing new to emit.
+            return None;
+        }
         Some(DecodeResult {
             slot,
             transactions,
@@ -1089,25 +1118,11 @@ impl ShredDecoder {
         Ok(transactions)
     }
 
-    /// Best-effort transaction extraction from a FEC set's payload.
-    ///
-    /// Unlike `extract_transactions()`, this returns all complete transactions parsed
-    /// so far when it hits a truncation or parse error. This is critical for FEC-set-level
-    /// decoding where entry boundaries span across FEC sets — the last entry in a FEC set
-    /// is typically truncated mid-serialization.
-    ///
-    /// Returns `(transactions, truncated)` — `truncated == true` means parsing stopped
-    /// early due to a malformed/short buffer (caller should bump
-    /// `fec_set_decode_truncations`).
-    fn extract_transactions_best_effort(&self, data: &Bytes) -> (Vec<DecodedTransaction>, bool) {
-        let (txs, _ends, truncated) = self.extract_transactions_with_offsets(data);
-        (txs, truncated)
-    }
-
-    /// Same as `extract_transactions_best_effort` but also returns each tx's
-    /// end-position in `data`. Used by the cross-FEC-set joining path to
-    /// distinguish txs lying entirely in the predecessor (already emitted) from
-    /// txs that cross the boundary into the successor.
+    /// Best-effort tx extraction from a FEC-set payload, with each tx's end
+    /// position in `data`. Returns all complete txs parsed before a truncation or
+    /// parse error (entry boundaries span FEC sets, so the last entry is typically
+    /// truncated mid-serialization); `truncated == true` signals that. The end
+    /// positions drive cross-FEC joining and speculative-emit dedup.
     fn extract_transactions_with_offsets(
         &self,
         data: &Bytes,
@@ -1163,6 +1178,100 @@ impl ShredDecoder {
         }
 
         (transactions, tx_ends, false)
+    }
+
+    /// Drop txs already emitted speculatively for `slot`, so no later path re-emits
+    /// them. Path-agnostic dedup keyed on signature (handles every decode path).
+    fn skip_speculative(
+        &self,
+        slot: Slot,
+        txs: Vec<DecodedTransaction>,
+    ) -> Vec<DecodedTransaction> {
+        match self.emitted_sigs.get(&slot) {
+            Some(seen) if !seen.is_empty() => txs
+                .into_iter()
+                .filter(|tx| !seen.contains(&tx.signature))
+                .collect(),
+            _ => txs,
+        }
+    }
+
+    /// Speculatively emit a FEC set's transactions from its contiguous data-shred
+    /// prefix, before the completing shred arrives — so early txs don't wait behind
+    /// a burst-backlogged tail shred. Re-parses the prefix from the start only when
+    /// it grows (bounded by shred count), emits txs past the last-emitted byte
+    /// offset, and records progress so the full decode dedups against it. The
+    /// boundary straddler tx is never emitted here (the parser truncates at the
+    /// prefix end); it is recovered by the full decode / cross-FEC join.
+    fn try_speculative_emit(
+        &mut self,
+        fec_id: FecSetId,
+        arrival_ns: u64,
+        out: &mut Vec<DecodeResult>,
+    ) {
+        if self.decoded_fec_sets.contains(&fec_id) || self.decoded_slots.contains(&fec_id.slot) {
+            return;
+        }
+        // Only speculate on sets a coding shred has defined (a `FecSet` exists):
+        // those complete via the FEC-set path, which dedups against us. Sets with
+        // no coding shred flow through the full-slot fallback (which does NOT
+        // dedup), so speculating on them would double-emit the prefix txs.
+        if !self.fec_sets.contains_key(&fec_id) {
+            return;
+        }
+        let (prev_len, prev_offset) = self
+            .speculative_emitted
+            .get(&fec_id)
+            .copied()
+            .unwrap_or((0, 0));
+
+        let slot_data = match self.slots.get(&fec_id.slot) {
+            Some(s) => s,
+            None => return,
+        };
+        let mut prefix_len = 0u32;
+        while slot_data
+            .shreds
+            .contains_key(&(fec_id.fec_set_index + prefix_len))
+        {
+            prefix_len += 1;
+        }
+        if prefix_len <= prev_len {
+            return; // no new contiguous shred → nothing to re-parse
+        }
+
+        let mut payload = BytesMut::with_capacity(prefix_len as usize * AVG_PAYLOAD_SIZE);
+        for i in 0..prefix_len {
+            match slot_data.shreds.get(&(fec_id.fec_set_index + i)) {
+                Some(shred) => payload.extend_from_slice(&shred.payload),
+                None => return,
+            }
+        }
+        let payload = payload.freeze();
+
+        let (txs, ends, _truncated) = self.extract_transactions_with_offsets(&payload);
+        let mut new_txs = Vec::new();
+        let mut new_offset = prev_offset;
+        for (tx, end) in txs.into_iter().zip(ends) {
+            if end > prev_offset {
+                new_offset = end;
+                new_txs.push(tx);
+            }
+        }
+        self.speculative_emitted
+            .insert(fec_id, (prefix_len, new_offset));
+        if new_txs.is_empty() {
+            return;
+        }
+        let seen = self.emitted_sigs.entry(fec_id.slot).or_default();
+        for tx in &new_txs {
+            seen.insert(tx.signature.clone());
+        }
+        out.push(DecodeResult {
+            slot: fec_id.slot,
+            transactions: new_txs,
+            first_seen_ns: arrival_ns,
+        });
     }
 
     /// Try to decode a single FEC set as soon as all its data shreds are present.
@@ -1222,7 +1331,7 @@ impl ShredDecoder {
 
         let payload = payload.freeze();
 
-        let (transactions, truncated) = self.extract_transactions_best_effort(&payload);
+        let (transactions, _tx_ends, truncated) = self.extract_transactions_with_offsets(&payload);
 
         if transactions.is_empty() {
             // Try forward join: a predecessor truncated and stashed for us.
@@ -1310,12 +1419,16 @@ impl ShredDecoder {
         );
 
         // Push the primary result FIRST so downstream sees this slot's txs in
-        // arrival order; only then attempt the retroactive cross-FEC join.
-        out.push(DecodeResult {
-            slot: fec_id.slot,
-            transactions,
-            first_seen_ns,
-        });
+        // arrival order; only then attempt the retroactive cross-FEC join. Skip txs
+        // already emitted speculatively for this slot.
+        let emit_txs = self.skip_speculative(fec_id.slot, transactions);
+        if !emit_txs.is_empty() {
+            out.push(DecodeResult {
+                slot: fec_id.slot,
+                transactions: emit_txs,
+                first_seen_ns,
+            });
+        }
 
         // RETROACTIVE join: if the successor already arrived earlier (out-of-order
         // case) and is sitting in `unparseable_payloads`, run the join now and emit.
@@ -1382,6 +1495,8 @@ impl ShredDecoder {
                 new_txs.push(tx);
             }
         }
+        // Drop successor prefix txs already emitted speculatively for this slot.
+        let new_txs = self.skip_speculative(successor_id.slot, new_txs);
 
         if new_txs.is_empty() {
             // No boundary tx was extracted at THIS hop. But if the joined
@@ -1513,6 +1628,9 @@ impl ShredDecoder {
             .retain(|fec_id, _| fec_id.slot >= threshold);
         self.unparseable_payloads
             .retain(|fec_id, _| fec_id.slot >= threshold);
+        self.speculative_emitted
+            .retain(|fec_id, _| fec_id.slot >= threshold);
+        self.emitted_sigs.retain(|slot, _| *slot >= threshold);
 
         self.min_slot_tracked = self.slots.keys().copied().min().unwrap_or(Slot::MAX);
 
