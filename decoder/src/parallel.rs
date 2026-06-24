@@ -428,10 +428,11 @@ fn log_split(
     recv_emit: &mut Vec<u64>,
     stale: &mut Vec<u64>,
     emit: &mut Vec<u64>,
+    total: &mut Vec<u64>,
 ) {
     let n = recv.len();
     log::info!(
-        "SPLIT w{worker_id} n={n} | recv_all p50={}µs p99={}µs | kernel p50={}µs p99={}µs | chan p50={}µs p99={}µs | decode p50={}µs p99={}µs | recv_emit p50={}µs p99={}µs | stale p50={}µs p99={}µs | emit p50={}µs p99={}µs",
+        "SPLIT w{worker_id} n={n} | recv_all p50={}µs p99={}µs | kernel p50={}µs p99={}µs | chan p50={}µs p99={}µs | decode p50={}µs p99={}µs | recv_emit p50={}µs p99={}µs | stale p50={}µs p99={}µs | emit p50={}µs p99={}µs | total p50={}µs p99={}µs",
         pct(recv, 50.0),
         pct(recv, 99.0),
         pct(kernel, 50.0),
@@ -446,6 +447,8 @@ fn log_split(
         pct(stale, 99.0),
         pct(emit, 50.0),
         pct(emit, 99.0),
+        pct(total, 50.0),
+        pct(total, 99.0),
     );
     recv.clear();
     kernel.clear();
@@ -454,6 +457,7 @@ fn log_split(
     recv_emit.clear();
     stale.clear();
     emit.clear();
+    total.clear();
 }
 
 fn worker_loop(
@@ -475,6 +479,10 @@ fn worker_loop(
     let mut split_recv_emit: Vec<u64> = Vec::new();
     let mut split_stale: Vec<u64> = Vec::new();
     let mut split_emit: Vec<u64> = Vec::new();
+    // Per-result first_seen→emit, stamped in-worker — identical formula to the
+    // GrpcEmitter `latency` metric, so it tells us whether the headline latency
+    // is real worker-side time or a downstream metric artifact.
+    let mut split_total: Vec<u64> = Vec::new();
 
     debug!("Decoder worker {} started", worker_id);
 
@@ -534,12 +542,20 @@ fn worker_loop(
                             &mut split_recv_emit,
                             &mut split_stale,
                             &mut split_emit,
+                            &mut split_total,
                         );
                     }
                 }
                 let te0 = if profile_split { wall_ns() } else { 0 };
                 let had_results = !results.is_empty();
                 for result in results {
+                    if profile_split && split_total.len() < 200_000 {
+                        let fs = result.first_seen_ns;
+                        let now = wall_ns();
+                        if fs > 0 && now > fs {
+                            split_total.push((now - fs) / 1_000);
+                        }
+                    }
                     emitter.emit(result);
                 }
                 if profile_split && had_results && split_emit.len() < 200_000 {
@@ -577,11 +593,12 @@ fn worker_loop(
 fn pin_worker_to_core(worker_id: usize) {
     use std::mem;
 
+    let core = worker_core(worker_id);
     let cpuset_bytes = std::mem::size_of::<libc::cpu_set_t>();
     let mut cpuset: libc::cpu_set_t = unsafe { mem::zeroed() };
     unsafe {
         libc::CPU_ZERO(&mut cpuset);
-        libc::CPU_SET(worker_id, &mut cpuset);
+        libc::CPU_SET(core, &mut cpuset);
     }
 
     let pid = 0; // 0 = calling thread
@@ -591,9 +608,30 @@ fn pin_worker_to_core(worker_id: usize) {
         log::warn!(
             "worker {}: sched_setaffinity(core {}) failed ({}), running unpinned",
             worker_id,
-            worker_id,
+            core,
             err
         );
+    }
+}
+
+/// Worker→core map. `SLIPSTREAM_WORKER_CORES=28,29,30,31` pins worker `i` to the
+/// `i`-th listed core (round-robin past the end) so an operator can steer the
+/// decode pool onto isolated cores without recompiling; unset keeps the identity
+/// map (worker `i` → core `i`).
+#[cfg(target_os = "linux")]
+fn worker_core(worker_id: usize) -> usize {
+    match std::env::var("SLIPSTREAM_WORKER_CORES") {
+        Ok(spec) => {
+            let cores: Vec<usize> = spec
+                .split(',')
+                .filter_map(|t| t.trim().parse().ok())
+                .collect();
+            cores
+                .get(worker_id % cores.len().max(1))
+                .copied()
+                .unwrap_or(worker_id)
+        }
+        Err(_) => worker_id,
     }
 }
 
