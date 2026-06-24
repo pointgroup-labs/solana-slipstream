@@ -8,6 +8,7 @@ Built for trading bots, MEV searchers, and indexers that can't wait for RPC conf
 
 - **Earlier than RPC.** You see transactions while they're still being assembled into a block, not after the block lands.
 - **Source-agnostic.** Jito Block Engine (authenticated ShredStream), Bloxroute / Helius BDN (passive UDP), DoubleZero multicast — or any mix in parallel. All sources share one decoder, so duplicate shreds from a faster path improve completion.
+- **Optional source racing.** Set `SLIPSTREAM_RACE_SOURCES=1` to first-arrival dedup duplicate shreds across multiple sources and log per-source win/duplicate/mismatch stats.
 - **Recovery built in.** Reed-Solomon erasure recovery fills missing data shreds from coding shreds; cross-FEC-set joining recovers transactions that span FEC boundaries.
 - **Two decode paths in parallel.** A low-latency path emits transactions as soon as a single FEC set completes; a full-slot fallback catches stragglers. You don't have to choose.
 - **Zero-copy hot path.** Signatures, payloads, and account keys are `Bytes` slices of the original UDP buffer all the way to the gRPC wire. Fan-out to N subscribers costs N `Arc::clone`s.
@@ -32,6 +33,7 @@ Listeners are independent (one socket each, one thread pool each) but funnel int
 |-----------------------------|--------------------------------------------------------|
 | `solana-slipstream-proto`   | gRPC contract + Jito auth/shredstream proto definitions |
 | `solana-slipstream-decoder` | Pure shred → transaction pipeline. No I/O, no network. |
+| `solana-slipstream-ingest`  | Reusable UDP/AF_XDP shred ingest + source racing for embedded bots. See [`ingest/README.md`](ingest/README.md). |
 | `solana-slipstream`         | Binary: listeners, decoder runtime, gRPC server, pcap replay |
 
 The decoder is consumable as a standalone library. It has no dependency on `tonic`, `prost`, `reqwest`, or any socket type — feed it `&[u8]` slices, get back `DecodeResult`s. Useful for embedding in other tools or for unit-testing against pcap fixtures.
@@ -190,6 +192,7 @@ No end-to-end latency number is quoted here. Wall-clock NIC-to-subscriber latenc
 ```
 proto/      protobuf definitions (slipstream + Jito services)
 decoder/    shred parsing, FEC recovery, transaction extraction
+ingest/     reusable UDP/AF_XDP listeners and source racing
 server/     binary: listeners, gRPC server, Jito heartbeat, pcap replay
 docs/       design notes and specs
 ```
