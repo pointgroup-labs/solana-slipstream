@@ -117,8 +117,10 @@ complete or partially parse a FEC set. If two providers send the same shred, the
 first copy is forwarded and later copies are dropped before the decoder.
 
 Racing is opt-in because it adds a per-shred header parse, sharded map lookup, and
-packet fingerprint. Leave it off unless your listeners receive duplicate shreds
-from equivalent sources.
+packet fingerprint. The default fingerprint hashes packet edges plus length for
+lower CPU; use `ShredRaceTracker::new_with_full_fingerprint(..., true)` only for
+audit runs that need full-packet mismatch diagnostics. Leave racing off unless
+your listeners receive duplicate shreds from equivalent sources.
 
 ```rust
 use std::sync::{
@@ -219,7 +221,8 @@ Race metrics:
 - `first`: this source won first arrival for that many shreds.
 - `duplicate`: this source delivered a shred already seen from another source.
 - `mismatch`: same `(slot, kind, index)` arrived with different bytes. This
-  should stay zero.
+  should stay zero. In the default low-latency mode this is edge-fingerprint
+  based; enable full fingerprinting for deep mismatch audits.
 - `dup_mean` / `dup_max`: how late duplicate copies arrived versus the winner.
 
 In the server binary, racing is enabled only when both conditions are true:
@@ -231,6 +234,21 @@ SLIPSTREAM_RACE_SOURCES=1 ./target/release/solana_slipstream -c config.toml
 and the config contains more than one `[[shred_sources]]` entry.
 
 ## Multicast and Device Binding
+
+Passive validator fan-in is just another raw UDP listener when validators send
+plain shred datagrams to your host:
+
+```rust
+let cfg = ListenerConfig {
+    bind_addr: "0.0.0.0:7733".parse()?,
+    num_threads: 2,
+    raw_shreds_only: true,
+    ..ListenerConfig::default()
+};
+```
+
+Do not use that path for QUIC-encrypted traffic. QUIC still uses UDP, but the
+payload is not a shred until a QUIC endpoint terminates the session.
 
 For DoubleZero-style multicast or interface-pinned ingest:
 
@@ -282,4 +300,6 @@ queue steering are still operator setup.
 3. Pass `decoder.worker_senders().to_vec()` into each listener.
 4. For duplicate sources, share one `Arc<ShredRaceTracker>` and assign stable
    `source_id` values.
-5. Watch `ListenerMetrics` for drops and `RaceSnapshot` for source quality.
+5. Set `raw_shreds_only=true` only for feeds that never send gateway transaction
+   batches; this skips batch-format detection in routing and decode.
+6. Watch `ListenerMetrics` for drops and `RaceSnapshot` for source quality.

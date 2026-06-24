@@ -2,6 +2,8 @@
 # UDP listener; all feed the same decoder, so adding sources buys redundancy.
 # Remove any block you don't need.
 
+# Periodic metrics interval. Set to 0 for lowest-latency production runs where
+# decoder workers should never receive metrics requests.
 metrics_interval_secs = 10
 
 
@@ -10,6 +12,7 @@ metrics_interval_secs = 10
 name = "jito"
 bind_addr = "0.0.0.0:20000"
 num_threads = 4
+raw_shreds_only = true
 
   # Keypair must be allowlisted by Jito.
   # Generate with: solana-keygen new -o jito_auth_keypair.json
@@ -26,14 +29,27 @@ num_threads = 4
 name = "bloxroute"
 bind_addr = "0.0.0.0:20001"
 num_threads = 2
+# raw_shreds_only = true  # enable only if this feed never sends tx batches
+
+
+# Validator fan-in — passive raw UDP shreds from one or more validators.
+# Leave this out if port 7733 is actually QUIC; this listener does not terminate
+# QUIC and expects each UDP payload to already be a raw shred.
+[[shred_sources]]
+name = "validators-7733"
+bind_addr = "0.0.0.0:7733"
+num_threads = 2
+raw_shreds_only = true
 
 
 # DoubleZero edge multicast. Needs the doublezero1 tunnel up and CAP_NET_RAW
-# (or root) for bind_device.
+# (or root) for bind_device. Use a separate port unless this is the only source
+# bound to 7733 on the host.
 [[shred_sources]]
 name = "doublezero-leader"
-bind_addr = "0.0.0.0:7733"
+bind_addr = "0.0.0.0:7734"
 num_threads = 2
+raw_shreds_only = true
 multicast_groups = ["233.84.178.1", "233.84.178.12", "233.84.178.13", "233.84.178.14"]
 bind_device = "doublezero1"
 # multicast_iface = "10.0.0.1"
@@ -48,9 +64,19 @@ bind_device = "doublezero1"
 channel_size = 10000
 batch_size = 1
 batch_timeout_ms = 1
+# Default for sources without per-source raw_shreds_only. Set true only when
+# every listener packet is a raw shred, never a gateway transaction batch.
+raw_shreds_only = false
 
 [decoder]
 num_threads = 4
+# Retain late/out-of-order shreds for this many past slots (valid: 1..=512).
+# Increase when replay of the same capture beats live output, which indicates
+# live cleanup is too eager.
+slot_lookback = 50
+# Cleanup scan cadence in decoder batches (valid: 1..=10000). Higher retains
+# state longer in batch-count terms; lower frees memory sooner.
+cleanup_batch_interval = 10
 
 
 [server]

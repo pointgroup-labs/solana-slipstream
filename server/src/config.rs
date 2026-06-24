@@ -8,7 +8,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use solana_slipstream_decoder::DecoderConfig;
+use solana_slipstream_decoder::{
+    DEFAULT_CLEANUP_BATCH_INTERVAL, DEFAULT_SLOT_LOOKBACK, DecoderConfig,
+    MAX_CLEANUP_BATCH_INTERVAL, MAX_SLOT_LOOKBACK,
+};
 
 use crate::listener::ListenerConfig;
 use crate::server::ServerConfig;
@@ -64,6 +67,11 @@ pub struct ShredSourceConfig {
     /// E.g. `"doublezero1"` to pin the socket to the DZ GRE tunnel.
     #[serde(default)]
     pub bind_device: Option<String>,
+
+    /// Source guarantees raw shred packets only. Skips gateway batch detection
+    /// in routing and decode for lower per-packet CPU.
+    #[serde(default)]
+    pub raw_shreds_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,7 +116,13 @@ impl Default for Config {
 impl Config {
     pub fn from_file(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        Ok(toml::from_str(&content)?)
+        let config = toml::from_str(&content)?;
+        Self::validate(&config)?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.decoder.validate()
     }
 
     /// Returns configured `shred_sources`, or a single legacy source from
@@ -125,6 +139,7 @@ impl Config {
                 multicast_groups: Vec::new(),
                 multicast_iface: None,
                 bind_device: None,
+                raw_shreds_only: Some(self.listener.raw_shreds_only),
             }]
         }
     }
@@ -139,6 +154,9 @@ impl Config {
             multicast_groups: source.multicast_groups.clone(),
             multicast_iface: source.multicast_iface,
             bind_device: source.bind_device.clone(),
+            raw_shreds_only: source
+                .raw_shreds_only
+                .unwrap_or(self.listener.raw_shreds_only),
             source_id: 0,
             race: None,
         }
@@ -155,6 +173,7 @@ impl Config {
             multicast_groups: Vec::new(),
             multicast_iface: None,
             bind_device: None,
+            raw_shreds_only: self.listener.raw_shreds_only,
             source_id: 0,
             race: None,
         }
@@ -192,6 +211,11 @@ pub struct ListenerConfigFile {
 
     #[serde(default = "default_batch_timeout")]
     pub batch_timeout_ms: u64,
+
+    /// Set true only when every listener packet is a raw shred, never a gateway
+    /// transaction batch. Can be overridden per `[[shred_sources]]`.
+    #[serde(default)]
+    pub raw_shreds_only: bool,
 }
 
 fn default_listen_addr() -> SocketAddr {
@@ -222,6 +246,7 @@ impl Default for ListenerConfigFile {
             channel_size: default_channel_size(),
             batch_size: default_batch_size(),
             batch_timeout_ms: default_batch_timeout(),
+            raw_shreds_only: false,
         }
     }
 }
@@ -231,17 +256,51 @@ pub struct DecoderConfigFile {
     /// Packets are partitioned by slot across these threads.
     #[serde(default = "default_decoder_threads")]
     pub num_threads: usize,
+
+    /// Past slots retained for late/out-of-order shreds before cleanup evicts state.
+    #[serde(default = "default_decoder_slot_lookback")]
+    pub slot_lookback: u64,
+
+    /// Run cleanup every N decoder batches. Higher values retain late shreds longer
+    /// in batch-count terms, at the cost of more resident slot/FEC state.
+    #[serde(default = "default_decoder_cleanup_batch_interval")]
+    pub cleanup_batch_interval: u64,
 }
 
 fn default_decoder_threads() -> usize {
     4
+}
+fn default_decoder_slot_lookback() -> u64 {
+    DEFAULT_SLOT_LOOKBACK
+}
+fn default_decoder_cleanup_batch_interval() -> u64 {
+    DEFAULT_CLEANUP_BATCH_INTERVAL
 }
 
 impl Default for DecoderConfigFile {
     fn default() -> Self {
         Self {
             num_threads: default_decoder_threads(),
+            slot_lookback: default_decoder_slot_lookback(),
+            cleanup_batch_interval: default_decoder_cleanup_batch_interval(),
         }
+    }
+}
+
+impl DecoderConfigFile {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.num_threads > 0, "decoder.num_threads must be > 0");
+        anyhow::ensure!(
+            (1..=MAX_SLOT_LOOKBACK).contains(&self.slot_lookback),
+            "decoder.slot_lookback must be between 1 and {}",
+            MAX_SLOT_LOOKBACK,
+        );
+        anyhow::ensure!(
+            (1..=MAX_CLEANUP_BATCH_INTERVAL).contains(&self.cleanup_batch_interval),
+            "decoder.cleanup_batch_interval must be between 1 and {}",
+            MAX_CLEANUP_BATCH_INTERVAL,
+        );
+        Ok(())
     }
 }
 
@@ -310,6 +369,7 @@ pub fn generate_example_config() -> String {
                 multicast_groups: Vec::new(),
                 multicast_iface: None,
                 bind_device: None,
+                raw_shreds_only: Some(true),
             },
             ShredSourceConfig {
                 name: Some("bloxroute".to_string()),
@@ -319,6 +379,7 @@ pub fn generate_example_config() -> String {
                 multicast_groups: Vec::new(),
                 multicast_iface: None,
                 bind_device: None,
+                raw_shreds_only: None,
             },
             ShredSourceConfig {
                 name: Some("doublezero-leader".to_string()),
@@ -328,6 +389,7 @@ pub fn generate_example_config() -> String {
                 multicast_groups: vec!["233.84.178.1".parse().unwrap()],
                 multicast_iface: None,
                 bind_device: Some("doublezero1".to_string()),
+                raw_shreds_only: Some(true),
             },
         ],
         ..Default::default()
@@ -369,6 +431,7 @@ mod tests {
             [listener]
             bind_addr = "0.0.0.0:21000"
             num_threads = 8
+            raw_shreds_only = true
 
             [server]
             bind_addr = "0.0.0.0:50052"
@@ -381,8 +444,47 @@ mod tests {
         assert_eq!(config.metrics_interval_secs, 30);
         assert_eq!(config.listener.bind_addr.port(), 21000);
         assert_eq!(config.listener.num_threads, 8);
+        assert!(config.listener.raw_shreds_only);
         assert_eq!(config.server.bind_addr.port(), 50052);
         assert!(config.server.auth_token.is_none());
+    }
+
+    #[test]
+    fn test_parse_decoder_retention_config() {
+        let toml_str = r#"
+            [decoder]
+            num_threads = 6
+            slot_lookback = 100
+            cleanup_batch_interval = 20
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.decoder.num_threads, 6);
+        assert_eq!(config.decoder.slot_lookback, 100);
+        assert_eq!(config.decoder.cleanup_batch_interval, 20);
+    }
+
+    #[test]
+    fn test_metrics_interval_zero_is_valid() {
+        let toml_str = r#"
+            metrics_interval_secs = 0
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.metrics_interval_secs, 0);
+    }
+
+    #[test]
+    fn test_rejects_oversized_decoder_retention() {
+        let toml_str = r#"
+            [decoder]
+            slot_lookback = 1000000000
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -480,6 +582,7 @@ mod tests {
                 multicast_groups: Vec::new(),
                 multicast_iface: None,
                 bind_device: None,
+                raw_shreds_only: None,
             }],
             ..Default::default()
         };

@@ -28,7 +28,8 @@ use log::{debug, info, warn};
 use solana_sdk::clock::Slot;
 
 use crate::{
-    DecodeResult, PacketBatch, ShredDecoder, extract_slot,
+    DEFAULT_CLEANUP_BATCH_INTERVAL, DEFAULT_SLOT_LOOKBACK, DecodeResult, PacketBatch, ShredDecoder,
+    extract_slot,
     fec::FecMetrics,
     metrics::{ShredMetrics, SlotDecodeStats},
 };
@@ -127,6 +128,9 @@ pub enum WorkerRequest {
         /// so the worker can skip the decoder's defensive copy out of a possible
         /// 64KB receive slab.
         compact: bool,
+        /// True when the producer guarantees every packet is a raw shred, allowing
+        /// the worker to skip gateway batch-format detection.
+        shred_only: bool,
     },
     MetricsRequest,
 }
@@ -137,6 +141,22 @@ pub struct WorkerRouting<'a> {
     pub worker_senders: &'a [Sender<WorkerRequest>],
     pub full_drops: &'a mut u64,
     pub compact: bool,
+    pub shred_only: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DecoderRetentionConfig {
+    pub slot_lookback: Slot,
+    pub cleanup_batch_interval: u64,
+}
+
+impl Default for DecoderRetentionConfig {
+    fn default() -> Self {
+        Self {
+            slot_lookback: DEFAULT_SLOT_LOOKBACK,
+            cleanup_batch_interval: DEFAULT_CLEANUP_BATCH_INTERVAL,
+        }
+    }
 }
 
 /// Distributes shred packets across N workers by `slot % num_workers`, so each
@@ -169,7 +189,23 @@ impl ParallelDecoder {
         num_workers: usize,
         input_buffer_size: usize,
         exit: Arc<AtomicBool>,
+        emitters: Vec<Box<dyn Emitter>>,
+    ) -> Self {
+        Self::new_with_retention(
+            num_workers,
+            input_buffer_size,
+            exit,
+            emitters,
+            DecoderRetentionConfig::default(),
+        )
+    }
+
+    pub fn new_with_retention(
+        num_workers: usize,
+        input_buffer_size: usize,
+        exit: Arc<AtomicBool>,
         mut emitters: Vec<Box<dyn Emitter>>,
+        retention: DecoderRetentionConfig,
     ) -> Self {
         let num_workers = num_workers.max(1);
         assert_eq!(
@@ -197,7 +233,7 @@ impl ParallelDecoder {
                 .name(format!("decoder-{}", worker_id))
                 .spawn(move || {
                     pin_worker_to_core(worker_id);
-                    worker_loop(worker_id, work_receiver, metrics_tx, emitter);
+                    worker_loop(worker_id, work_receiver, metrics_tx, emitter, retention);
                 })
                 .expect("failed to spawn decoder worker thread");
 
@@ -269,6 +305,7 @@ impl ParallelDecoder {
                 worker_senders: &self.worker_senders,
                 full_drops: &mut self.worker_full_drops,
                 compact: false,
+                shred_only: false,
             },
         );
     }
@@ -335,6 +372,8 @@ impl ParallelDecoder {
                                     slot: slot_stat.slot,
                                     decoded_txs: 0,
                                     decode_results: 0,
+                                    slot_prefix_results: 0,
+                                    speculative_results: 0,
                                     ..SlotDecodeStats::default()
                                 });
                         entry.add_assign(slot_stat);
@@ -404,6 +443,7 @@ pub fn route_to_workers(
         worker_senders,
         full_drops,
         compact,
+        shred_only,
     } = routing;
 
     // One vDSO clock read per drained batch: marks the recvmmsg→userspace
@@ -418,7 +458,11 @@ pub fn route_to_workers(
     }
 
     for (packet, &arrival) in batch.iter().zip(arrivals) {
-        let worker_idx = match extract_slot(packet) {
+        let worker_idx = match if shred_only {
+            crate::extract_slot_shred_only(packet)
+        } else {
+            extract_slot(packet)
+        } {
             Some(slot) => (slot as usize) % num_workers,
             None => 0, // Fallback: too-small packets go to worker 0 (rejected there)
         };
@@ -437,6 +481,7 @@ pub fn route_to_workers(
             arrivals: sub_arrivals,
             route_ns,
             compact,
+            shred_only,
         }) {
             match e {
                 crossbeam_channel::TrySendError::Full(msg) => {
@@ -526,8 +571,10 @@ fn worker_loop(
     work_rx: Receiver<WorkerRequest>,
     metrics_tx: Sender<WorkerMessage>,
     mut emitter: Box<dyn Emitter>,
+    retention: DecoderRetentionConfig,
 ) {
-    let mut decoder = ShredDecoder::new();
+    let mut decoder =
+        ShredDecoder::with_retention(retention.slot_lookback, retention.cleanup_batch_interval);
 
     // Opt-in latency-split diagnostic (SLIPSTREAM_PROFILE_SPLIT=1): per-batch
     // recv-path (arrival→worker-dequeue) vs decode (process_packets_arrival), so
@@ -563,11 +610,16 @@ fn worker_loop(
                 arrivals,
                 route_ns,
                 compact,
+                shred_only,
             } => {
                 let arrival_ns = arrivals.iter().copied().max().unwrap_or(0);
                 let t0 = if profile_split { wall_ns() } else { 0 };
-                let results = if compact {
+                let results = if compact && shred_only {
+                    decoder.process_compact_shreds_arrival_multi(&batch, &arrivals)
+                } else if compact {
                     decoder.process_compact_packets_arrival_multi(&batch, &arrivals)
+                } else if shred_only {
+                    decoder.process_shreds_arrival_multi(&batch, &arrivals)
                 } else {
                     decoder.process_packets_arrival_multi(&batch, &arrivals)
                 };
@@ -852,6 +904,7 @@ mod tests {
                 worker_senders: &senders,
                 full_drops: &mut drops,
                 compact: false,
+                shred_only: false,
             },
         );
 

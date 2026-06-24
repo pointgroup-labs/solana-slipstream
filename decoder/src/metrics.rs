@@ -15,6 +15,8 @@ pub struct SlotDecodeStats {
     pub fec_set_successes: u64,
     pub fec_set_unparseable: u64,
     pub fec_set_truncated: u64,
+    pub slot_prefix_results: u64,
+    pub speculative_results: u64,
     pub full_slot_results: u64,
     pub cross_fec_results: u64,
 }
@@ -31,6 +33,8 @@ impl SlotDecodeStats {
         self.fec_set_successes += rhs.fec_set_successes;
         self.fec_set_unparseable += rhs.fec_set_unparseable;
         self.fec_set_truncated += rhs.fec_set_truncated;
+        self.slot_prefix_results += rhs.slot_prefix_results;
+        self.speculative_results += rhs.speculative_results;
         self.full_slot_results += rhs.full_slot_results;
         self.cross_fec_results += rhs.cross_fec_results;
     }

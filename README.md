@@ -97,10 +97,21 @@ name      = "bloxroute"
 bind_addr = "0.0.0.0:20001"
 num_threads = 2
 
-# DoubleZero edge multicast
+# Validator fan-in — passive raw UDP shreds from one or more validators.
+# Do not use this block for QUIC-encrypted traffic; the listener expects each
+# UDP payload to already be a shred.
+[[shred_sources]]
+name      = "validators-7733"
+bind_addr = "0.0.0.0:7733"
+num_threads = 2
+raw_shreds_only = true
+
+# DoubleZero edge multicast. Use a separate port unless this is the only
+# listener bound to 7733 on the host.
 [[shred_sources]]
 name             = "doublezero-leader"
-bind_addr        = "0.0.0.0:7733"
+bind_addr        = "0.0.0.0:7734"
+raw_shreds_only  = true
 multicast_groups = ["233.84.178.1"]
 bind_device      = "doublezero1"      # SO_BINDTODEVICE — pins the socket to the DZ tunnel
 
@@ -117,8 +128,13 @@ See [`config.example.toml`](config.example.toml) for the annotated full surface,
 Defaults favor correctness and predictable latency:
 
 - `batch_size = 1` flushes each receive burst to decoder workers immediately. Raise it only if syscall/channel overhead is more important than microsecond delivery.
+- `metrics_interval_secs = 0` or `SLIPSTREAM_DISABLE_METRICS=1` disables periodic metrics collection entirely, so decoder workers do not receive metrics requests during lowest-latency production runs.
+- `decoder.slot_lookback` and `decoder.cleanup_batch_interval` control how long live decode retains slot/FEC state for late shreds. If replay of the same capture extracts more txs than live, increase retention first. Valid ranges are `1..=512` slots and `1..=10000` batches. Env overrides: `DECODER_SLOT_LOOKBACK`, `DECODER_CLEANUP_BATCH_INTERVAL`.
+- `SLOT_TXS` diagnostic lines include `slot_prefix_results` and `speculative_results`; those counters identify the pre-FEC fast paths that emitted txs before a complete/recovered FEC set was available.
 - `SLIPSTREAM_SPECULATIVE=1` enables speculative per-transaction emit before a FEC set completes. Keep it opt-in and validate with replay/live A/B; `SLIPSTREAM_NO_SPECULATIVE=1` is the hard kill switch.
 - `SLIPSTREAM_RACE_SOURCES=1` enables first-arrival dedup across multiple equivalent shred sources. Leave it off for a single source or non-duplicate feeds; racing adds header parse, sharded-map lookup, and packet fingerprint work per shred.
+- `SLIPSTREAM_RACE_FULL_FINGERPRINT=1` makes race mismatch diagnostics hash the full packet. Leave it off for lowest latency; the default hashes packet edges and length, which is enough to catch common source disagreement with less CPU.
+- `raw_shreds_only = true` per source, or `RAW_SHREDS_ONLY=1` globally, skips gateway batch-format detection in routing/decode. Use only for raw-shred feeds such as Jito ShredStream, passive validator UDP, or DoubleZero; leave it off for feeds that may send pre-extracted transaction batches or QUIC frames.
 - `--features afxdp` builds Linux AF_XDP ingest. Treat it as a tail/backlog tool until measurement proves the kernel socket path is your bottleneck; it does not remove FEC byte-arrival wait.
 
 The standalone server is convenient for remote subscribers. For the fastest bot integration, embed `solana-slipstream-ingest` + `solana-slipstream-decoder` and emit directly through `CallbackEmitter`; see [`ingest/README.md`](ingest/README.md).

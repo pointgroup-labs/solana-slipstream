@@ -78,7 +78,10 @@ use clap::Parser;
 use log::{error, info, warn};
 use tokio::sync::broadcast;
 
-use solana_slipstream_decoder::{ShredDecoder, batch, parallel::ParallelDecoder};
+use solana_slipstream_decoder::{
+    ShredDecoder, batch,
+    parallel::{DecoderRetentionConfig, ParallelDecoder},
+};
 use solana_slipstream_ingest::ShredRaceTracker;
 
 use crate::{
@@ -112,6 +115,18 @@ struct Args {
     #[arg(long, default_value = "4", env = "NUM_DECODER_THREADS")]
     decoder_threads: usize,
 
+    /// Decoder slot retention window for late/out-of-order shreds.
+    #[arg(long, env = "DECODER_SLOT_LOOKBACK")]
+    decoder_slot_lookback: Option<u64>,
+
+    /// Run decoder cleanup every N packet batches.
+    #[arg(long, env = "DECODER_CLEANUP_BATCH_INTERVAL")]
+    decoder_cleanup_batch_interval: Option<u64>,
+
+    /// Treat listener packets as raw shreds only; skips gateway batch detection.
+    #[arg(long)]
+    raw_shreds_only: bool,
+
     /// API token for client authentication (required for production)
     #[arg(long, env = "TX_STREAMER_AUTH_TOKEN")]
     auth_token: Option<String>,
@@ -120,8 +135,8 @@ struct Args {
     #[arg(long, short = 'c')]
     config: Option<String>,
 
-    /// Metrics interval in seconds
-    #[arg(long, default_value = "10")]
+    /// Metrics interval in seconds. Set 0 to disable periodic metrics.
+    #[arg(long, default_value = "10", env = "METRICS_INTERVAL_SECS")]
     metrics_interval: u64,
 
     /// Log level
@@ -240,7 +255,7 @@ fn main() -> anyhow::Result<()> {
         return run_profile_decoder(pcap_path, args.profile_secs);
     }
 
-    let config = if let Some(config_path) = &args.config {
+    let mut config = if let Some(config_path) = &args.config {
         info!("Loading config from: {}", config_path);
         let mut config = Config::from_file(config_path)?;
         // CLI auth_token overrides config file
@@ -257,6 +272,7 @@ fn main() -> anyhow::Result<()> {
             },
             decoder: config::DecoderConfigFile {
                 num_threads: args.decoder_threads,
+                ..Default::default()
             },
             server: config::ServerConfigFile {
                 bind_addr: args.grpc_addr,
@@ -267,6 +283,22 @@ fn main() -> anyhow::Result<()> {
             ..Default::default()
         }
     };
+
+    if let Some(slot_lookback) = args.decoder_slot_lookback {
+        config.decoder.slot_lookback = slot_lookback;
+    }
+    if let Some(cleanup_batch_interval) = args.decoder_cleanup_batch_interval {
+        config.decoder.cleanup_batch_interval = cleanup_batch_interval;
+    }
+    if args.raw_shreds_only || env_flag("RAW_SHREDS_ONLY") {
+        config.listener.raw_shreds_only = true;
+        for source in &mut config.shred_sources {
+            if source.raw_shreds_only.is_none() {
+                source.raw_shreds_only = Some(true);
+            }
+        }
+    }
+    config.validate()?;
 
     print_banner();
     info!("Starting slipstream...");
@@ -279,21 +311,42 @@ fn main() -> anyhow::Result<()> {
             "DISABLED"
         }
     );
-    info!("  Decoder:  {} threads", config.decoder.num_threads);
+    info!(
+        "  Decoder:  {} threads, slot_lookback={}, cleanup_batch_interval={}",
+        config.decoder.num_threads,
+        config.decoder.slot_lookback,
+        config.decoder.cleanup_batch_interval,
+    );
 
     let shred_sources = config.get_shred_sources();
     info!("  Sources:  {} shred source(s)", shred_sources.len());
-    for source in &shred_sources {
-        let name = source.name.as_deref().unwrap_or("unnamed");
+    let race_source_names: Vec<String> = shred_sources
+        .iter()
+        .enumerate()
+        .map(|(source_id, source)| {
+            source
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("source-{source_id}"))
+        })
+        .collect();
+    for (source_id, source) in shred_sources.iter().enumerate() {
+        let name = race_source_names
+            .get(source_id)
+            .map(String::as_str)
+            .unwrap_or("unknown");
         let threads = source.num_threads.unwrap_or(config.listener.num_threads);
         let mode = if source.jito.is_some() {
             "jito"
         } else {
             "passive"
         };
+        let raw_shreds_only = source
+            .raw_shreds_only
+            .unwrap_or(config.listener.raw_shreds_only);
         info!(
-            "    - {} @ {} ({} threads, {})",
-            name, source.bind_addr, threads, mode
+            "    - src{} {} @ {} ({} threads, {}, raw_shreds_only={})",
+            source_id, name, source.bind_addr, threads, mode, raw_shreds_only
         );
     }
 
@@ -325,7 +378,11 @@ fn main() -> anyhow::Result<()> {
     // transactions straight to gRPC subscribers. The packet path is a single hop
     // (listener → worker → broadcast); there is no listener→main channel and no
     // result round-trip.
-    let parallel_decoder = ParallelDecoder::new(
+    let retention = DecoderRetentionConfig {
+        slot_lookback: config.decoder.slot_lookback,
+        cleanup_batch_interval: config.decoder.cleanup_batch_interval,
+    };
+    let parallel_decoder = ParallelDecoder::new_with_retention(
         config.decoder.num_threads,
         512,
         exit.clone(),
@@ -338,15 +395,32 @@ fn main() -> anyhow::Result<()> {
                 )) as Box<dyn solana_slipstream_decoder::parallel::Emitter>
             })
             .collect(),
+        retention,
     );
     let worker_senders: Vec<_> = parallel_decoder.worker_senders().to_vec();
     let race_sources = env_flag("SLIPSTREAM_RACE_SOURCES");
     let race_tracker = if race_sources && shred_sources.len() > 1 {
+        let full_fingerprint = env_flag("SLIPSTREAM_RACE_FULL_FINGERPRINT");
         info!(
-            "Shred source racing enabled for {} sources (first-arrival dedup)",
-            shred_sources.len()
+            "Shred source racing enabled for {} sources (first-arrival dedup, full_fingerprint={})",
+            shred_sources.len(),
+            full_fingerprint,
         );
-        Some(Arc::new(ShredRaceTracker::new(shred_sources.len(), 64)))
+        for (source_id, source) in shred_sources.iter().enumerate() {
+            let name = race_source_names
+                .get(source_id)
+                .map(String::as_str)
+                .unwrap_or("unknown");
+            info!(
+                "RACE_SOURCE | src{} name={} bind={}",
+                source_id, name, source.bind_addr
+            );
+        }
+        Some(Arc::new(ShredRaceTracker::new_with_full_fingerprint(
+            shred_sources.len(),
+            64,
+            full_fingerprint,
+        )))
     } else if shred_sources.len() > 1 {
         info!(
             "Shred source racing disabled; set SLIPSTREAM_RACE_SOURCES=1 to first-arrival dedup {} sources",
@@ -411,13 +485,22 @@ fn main() -> anyhow::Result<()> {
 
     info!("Ready - waiting for shreds...");
 
+    let metrics_interval =
+        if config.metrics_interval_secs == 0 || env_flag("SLIPSTREAM_DISABLE_METRICS") {
+            info!("Metrics collection disabled");
+            None
+        } else {
+            Some(Duration::from_secs(config.metrics_interval_secs))
+        };
+
     let parallel_decoder = run_main_loop(
         parallel_decoder,
         exit.clone(),
         listener_metrics.clone(),
         server_metrics.clone(),
         race_tracker.clone(),
-        Duration::from_secs(config.metrics_interval_secs),
+        race_source_names,
+        metrics_interval,
     );
 
     info!("Shutting down...");
@@ -905,6 +988,7 @@ fn run_bench_live(bind_addr: &str, duration_secs: u64, num_workers: usize) -> an
         multicast_groups: Vec::new(),
         multicast_iface: None,
         bind_device: None,
+        raw_shreds_only: false,
         source_id: 0,
         race: None,
     };
@@ -1045,16 +1129,25 @@ fn run_loopback_bench_rtc(pcap_path: &str, rate_pps: u64) -> anyhow::Result<()> 
 
 /// Metrics-ticker loop. With worker-direct emit, the hot path never passes
 /// through this thread — listeners route to workers, workers broadcast to gRPC.
-/// This loop owns the decoder solely for lifecycle (shutdown) and polls
-/// `collect_metrics` once per `metrics_interval`.
+/// This loop owns the decoder solely for lifecycle (shutdown). When metrics are
+/// enabled it polls `collect_metrics` once per interval; when disabled it never
+/// sends metrics requests to decoder workers.
 fn run_main_loop(
     parallel_decoder: ParallelDecoder,
     exit: Arc<AtomicBool>,
     listener_metrics: Arc<ListenerMetrics>,
     server_metrics: Arc<ServerMetrics>,
     race_tracker: Option<Arc<ShredRaceTracker>>,
-    metrics_interval: Duration,
+    race_source_names: Vec<String>,
+    metrics_interval: Option<Duration>,
 ) -> ParallelDecoder {
+    let Some(metrics_interval) = metrics_interval else {
+        while !exit.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        return parallel_decoder;
+    };
+
     let mut last_report = Instant::now();
 
     while !exit.load(Ordering::Relaxed) {
@@ -1065,6 +1158,7 @@ fn run_main_loop(
                 &listener_metrics,
                 &server_metrics,
                 race_tracker.as_deref(),
+                &race_source_names,
             );
             last_report = Instant::now();
             continue;
@@ -1081,6 +1175,7 @@ fn run_main_loop(
         &listener_metrics,
         &server_metrics,
         race_tracker.as_deref(),
+        &race_source_names,
     );
     // Returned, not shut down here: the listeners hold clones of the worker
     // senders, so workers won't see channel disconnect until the listeners stop.
@@ -1170,6 +1265,7 @@ fn report_metrics(
     listener: &ListenerMetrics,
     server: &ServerMetrics,
     race: Option<&ShredRaceTracker>,
+    race_source_names: &[String],
 ) {
     let (shred, fec, tracked_slots, tracked_fec_sets, highest_slot, latency_samples, slot_stats) =
         decoder.collect_metrics();
@@ -1202,7 +1298,7 @@ fn report_metrics(
             continue;
         }
         info!(
-            "SLOT_TXS | slot={} decoded_txs={} results={} empty_results={} data_shreds_seen={} coding_shreds_seen={} fec_sets_seen={} fec_set_attempts={} fec_set_successes={} fec_unparseable={} fec_truncated={} full_slot_results={} cross_fec_results={}",
+            "SLOT_TXS | slot={} decoded_txs={} results={} empty_results={} data_shreds_seen={} coding_shreds_seen={} fec_sets_seen={} fec_set_attempts={} fec_set_successes={} fec_unparseable={} fec_truncated={} slot_prefix_results={} speculative_results={} full_slot_results={} cross_fec_results={}",
             slot.slot,
             slot.decoded_txs,
             slot.decode_results,
@@ -1214,6 +1310,8 @@ fn report_metrics(
             slot.fec_set_successes,
             slot.fec_set_unparseable,
             slot.fec_set_truncated,
+            slot.slot_prefix_results,
+            slot.speculative_results,
             slot.full_slot_results,
             slot.cross_fec_results,
         );
@@ -1228,8 +1326,12 @@ fn report_metrics(
             }
             let _ = write!(
                 sources,
-                "src{} first={} dup={} mismatch={} dup_mean={}us dup_max={}us",
+                "src{}({}) first={} dup={} mismatch={} dup_mean={}us dup_max={}us",
                 source.source_id,
+                race_source_names
+                    .get(source.source_id)
+                    .map(String::as_str)
+                    .unwrap_or("unknown"),
                 source.first,
                 source.duplicate,
                 source.mismatch,

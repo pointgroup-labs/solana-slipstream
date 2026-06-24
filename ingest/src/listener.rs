@@ -96,6 +96,9 @@ pub struct ListenerConfig {
     /// `SO_BINDTODEVICE` device name (Linux). Requires CAP_NET_RAW or root.
     /// Use this to pin the socket to e.g. `doublezero0`/`doublezero1`.
     pub bind_device: Option<String>,
+    /// True when this listener receives only raw shreds. Skips gateway batch
+    /// detection in worker routing and decode.
+    pub raw_shreds_only: bool,
     /// Source index for optional multi-source racing metrics.
     pub source_id: usize,
     /// Optional shared first-arrival deduper. Share one tracker across listeners
@@ -115,6 +118,7 @@ impl Default for ListenerConfig {
             multicast_groups: Vec::new(),
             multicast_iface: None,
             bind_device: None,
+            raw_shreds_only: false,
             source_id: 0,
             race: None,
         }
@@ -131,6 +135,7 @@ struct ReceiverSettings {
     batch_size: usize,
     batch_timeout: Duration,
     source_id: usize,
+    raw_shreds_only: bool,
     race: Option<Arc<ShredRaceTracker>>,
 }
 
@@ -171,6 +176,7 @@ impl ShredListener {
                 batch_size: config.batch_size,
                 batch_timeout: config.batch_timeout,
                 source_id: config.source_id,
+                raw_shreds_only: config.raw_shreds_only,
                 race: config.race.clone(),
             };
 
@@ -375,6 +381,7 @@ fn receiver_loop_single(
                         &mut drops,
                         &metrics,
                         &mut batch_start,
+                        settings.raw_shreds_only,
                     );
                     last_send = std::time::Instant::now();
                 }
@@ -393,6 +400,7 @@ fn receiver_loop_single(
                         &mut drops,
                         &metrics,
                         &mut batch_start,
+                        settings.raw_shreds_only,
                     );
                     last_send = std::time::Instant::now();
                 }
@@ -416,6 +424,7 @@ fn receiver_loop_single(
             &mut drops,
             &metrics,
             &mut batch_start,
+            settings.raw_shreds_only,
         );
     }
 
@@ -587,6 +596,7 @@ fn receiver_loop_mmsg(
                             &mut drops,
                             &metrics,
                             &mut batch_start,
+                            settings.raw_shreds_only,
                         );
                         last_send = std::time::Instant::now();
                     }
@@ -651,6 +661,7 @@ fn receiver_loop_mmsg(
                 &mut drops,
                 &metrics,
                 &mut batch_start,
+                settings.raw_shreds_only,
             );
             last_send = std::time::Instant::now();
         }
@@ -667,6 +678,7 @@ fn receiver_loop_mmsg(
             &mut drops,
             &metrics,
             &mut batch_start,
+            settings.raw_shreds_only,
         );
     }
 
@@ -688,6 +700,7 @@ fn route_batch(
     drops: &mut u64,
     metrics: &ListenerMetrics,
     batch_start: &mut Option<std::time::Instant>,
+    raw_shreds_only: bool,
 ) {
     if batch.is_empty() {
         *batch_start = None;
@@ -716,6 +729,7 @@ fn route_batch(
             worker_senders,
             full_drops: drops,
             compact: true,
+            shred_only: raw_shreds_only,
         },
     );
 
@@ -758,6 +772,7 @@ mod tests {
             &mut drops,
             &metrics,
             &mut batch_start,
+            false,
         );
 
         assert_eq!(drops, 1);

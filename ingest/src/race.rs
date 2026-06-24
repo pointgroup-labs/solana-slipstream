@@ -18,6 +18,7 @@ struct ShredRaceKey {
     slot: u64,
     kind: u8,
     index: u32,
+    position: u16,
 }
 
 impl ShredRaceKey {
@@ -27,18 +28,29 @@ impl ShredRaceKey {
                 slot,
                 kind: 1,
                 index,
+                position: 0,
             }),
-            ParsedShredHeader::Coding { slot, index, .. } => Some(Self {
+            ParsedShredHeader::Coding {
+                slot,
+                fec_set_index,
+                position,
+                ..
+            } => Some(Self {
                 slot,
                 kind: 2,
-                index,
+                index: fec_set_index,
+                position,
             }),
         }
     }
 
     #[inline]
     fn shard(self) -> usize {
-        ((self.slot as usize) ^ (self.index as usize) ^ ((self.kind as usize) << 4)) & (SHARDS - 1)
+        ((self.slot as usize)
+            ^ (self.index as usize)
+            ^ (self.position as usize)
+            ^ ((self.kind as usize) << 4))
+            & (SHARDS - 1)
     }
 }
 
@@ -50,9 +62,15 @@ struct PacketFingerprint {
 
 impl PacketFingerprint {
     #[inline]
-    fn new(packet: &[u8]) -> Self {
+    fn new(packet: &[u8], full_packet_hash: bool) -> Self {
         let mut hasher = AHasher::default();
-        packet.hash(&mut hasher);
+        if full_packet_hash || packet.len() <= 192 {
+            packet.hash(&mut hasher);
+        } else {
+            packet[..96].hash(&mut hasher);
+            packet.len().hash(&mut hasher);
+            packet[packet.len() - 96..].hash(&mut hasher);
+        }
         Self {
             len: packet.len(),
             hash: hasher.finish(),
@@ -105,10 +123,19 @@ pub struct ShredRaceTracker {
     stats: Vec<SourceRaceStats>,
     highest_slot: AtomicU64,
     slot_retention: u64,
+    full_packet_hash: bool,
 }
 
 impl ShredRaceTracker {
     pub fn new(num_sources: usize, slot_retention: u64) -> Self {
+        Self::new_with_full_fingerprint(num_sources, slot_retention, false)
+    }
+
+    pub fn new_with_full_fingerprint(
+        num_sources: usize,
+        slot_retention: u64,
+        full_packet_hash: bool,
+    ) -> Self {
         let shards = (0..SHARDS)
             .map(|_| Mutex::new(RaceShard::default()))
             .collect();
@@ -120,6 +147,7 @@ impl ShredRaceTracker {
             stats,
             highest_slot: AtomicU64::new(0),
             slot_retention: slot_retention.max(1),
+            full_packet_hash,
         }
     }
 
@@ -131,7 +159,7 @@ impl ShredRaceTracker {
             return true;
         };
         let source_id = source_id.min(self.stats.len().saturating_sub(1));
-        let fingerprint = PacketFingerprint::new(packet);
+        let fingerprint = PacketFingerprint::new(packet, self.full_packet_hash);
 
         let prev_highest = self.highest_slot.fetch_max(key.slot, Ordering::Relaxed);
         let highest = prev_highest.max(key.slot);
@@ -240,6 +268,18 @@ mod tests {
         p
     }
 
+    fn coding_packet(slot: u64, fec_set_index: u32, position: u16) -> Vec<u8> {
+        let mut p = vec![0u8; 89];
+        p[64] = 0x5A;
+        p[65..73].copy_from_slice(&slot.to_le_bytes());
+        p[73..77].copy_from_slice(&(fec_set_index + 32).to_le_bytes());
+        p[77..81].copy_from_slice(&fec_set_index.to_le_bytes());
+        p[83..85].copy_from_slice(&32u16.to_le_bytes());
+        p[85..87].copy_from_slice(&32u16.to_le_bytes());
+        p[87..89].copy_from_slice(&position.to_le_bytes());
+        p
+    }
+
     #[test]
     fn first_source_wins_and_later_copy_is_dropped() {
         let race = ShredRaceTracker::new(2, 32);
@@ -260,6 +300,34 @@ mod tests {
         let p = packet(10, 7);
         let mut different = p.clone();
         different[87] = 1;
+
+        assert!(race.should_forward(0, &p, 1_000));
+        assert!(!race.should_forward(1, &different, 2_000));
+
+        let snap = race.snapshot();
+        assert_eq!(snap.sources[1].duplicate, 1);
+        assert_eq!(snap.sources[1].mismatch, 1);
+    }
+
+    #[test]
+    fn coding_position_is_part_of_identity() {
+        let race = ShredRaceTracker::new(1, 32);
+        assert!(race.should_forward(0, &coding_packet(10, 32, 0), 1_000));
+        assert!(race.should_forward(0, &coding_packet(10, 32, 1), 2_000));
+
+        let snap = race.snapshot();
+        assert_eq!(snap.sources[0].first, 2);
+        assert_eq!(snap.sources[0].duplicate, 0);
+        assert_eq!(snap.sources[0].mismatch, 0);
+    }
+
+    #[test]
+    fn full_fingerprint_counts_middle_payload_mismatch() {
+        let race = ShredRaceTracker::new_with_full_fingerprint(2, 32, true);
+        let mut p = packet(10, 7);
+        p.resize(512, 0);
+        let mut different = p.clone();
+        different[256] = 1;
 
         assert!(race.should_forward(0, &p, 1_000));
         assert!(!race.should_forward(1, &different, 2_000));

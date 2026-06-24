@@ -14,8 +14,9 @@ pub mod parallel;
 mod types;
 
 pub use engine::{
-    ParsedShredHeader, ShredDecoder, extract_slot, extract_slot_shred_only, parse_shred_header,
-    parse_transaction_fast,
+    DEFAULT_CLEANUP_BATCH_INTERVAL, DEFAULT_SLOT_LOOKBACK, MAX_CLEANUP_BATCH_INTERVAL,
+    MAX_SLOT_LOOKBACK, ParsedShredHeader, ShredDecoder, extract_slot, extract_slot_shred_only,
+    parse_shred_header, parse_transaction_fast,
 };
 pub use types::{DecodeResult, DecodedTransaction, RawDecodeResult};
 

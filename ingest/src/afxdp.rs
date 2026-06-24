@@ -337,6 +337,7 @@ fn receiver_loop(
                     worker_senders: &worker_senders,
                     full_drops: &mut drops,
                     compact: true,
+                    shred_only: true,
                 },
             );
             let newly_dropped = drops - drops_before;
