@@ -255,6 +255,8 @@ fn receiver_loop(
     }
 
     let mut routing_buffers: Vec<Vec<Bytes>> = (0..num_workers).map(|_| Vec::new()).collect();
+    let mut arrival_buffers: Vec<Vec<u64>> = (0..num_workers).map(|_| Vec::new()).collect();
+    let mut arrivals: Vec<u64> = Vec::with_capacity(RX_BATCH as usize);
     let mut drops: u64 = 0;
     // Frame offsets drained this iteration, returned to the fill ring after the
     // copy-out so the kernel can reuse them.
@@ -323,8 +325,8 @@ fn receiver_loop(
         if !batch.is_empty() {
             let count = batch.len() as u64;
             let drops_before = drops;
-            let arrivals = vec![arrival_ns; batch.len()];
-            let mut arrival_buffers: Vec<Vec<u64>> = (0..num_workers).map(|_| Vec::new()).collect();
+            arrivals.clear();
+            arrivals.resize(batch.len(), arrival_ns);
             route_to_workers(
                 &batch,
                 &arrivals,
