@@ -1,17 +1,17 @@
 # Solana Slipstream
 
-**Pre-confirmation Solana transactions over gRPC.** Slipstream reconstructs transactions from raw shreds — the wire format validators gossip *before* a block is voted on — and broadcasts them to subscribers as soon as a single FEC set completes.
+**Pre-confirmation Solana transactions from raw shreds.** Slipstream reconstructs transactions from the wire format that validators gossip *before* a block is voted on. Use the server binary to stream them over gRPC, or embed the ingest + decoder crates directly in a bot to skip gRPC entirely.
 
 Built for trading bots, MEV searchers, and indexers that can't wait for RPC confirmation.
 
 ## What it gives you
 
 - **Earlier than RPC.** You see transactions while they're still being assembled into a block, not after the block lands.
-- **Source-agnostic.** Jito Block Engine (authenticated ShredStream), Bloxroute / Helius BDN (passive UDP), DoubleZero multicast — or any mix in parallel. All sources share one decoder, so duplicate shreds from a faster path improve completion.
-- **Optional source racing.** Set `SLIPSTREAM_RACE_SOURCES=1` to first-arrival dedup duplicate shreds across multiple sources and log per-source win/duplicate/mismatch stats.
+- **Source-agnostic.** Jito Block Engine (authenticated ShredStream), Bloxroute / Helius BDN (passive UDP), DoubleZero multicast — or any mix in parallel. All sources feed one slot-partitioned decoder.
+- **Optional source racing.** Set `SLIPSTREAM_RACE_SOURCES=1` to first-arrival dedup duplicate shreds across equivalent sources and log per-source win/duplicate/mismatch stats.
 - **Recovery built in.** Reed-Solomon erasure recovery fills missing data shreds from coding shreds; cross-FEC-set joining recovers transactions that span FEC boundaries.
 - **Two decode paths in parallel.** A low-latency path emits transactions as soon as a single FEC set completes; a full-slot fallback catches stragglers. You don't have to choose.
-- **Zero-copy hot path.** Signatures, payloads, and account keys are `Bytes` slices of the original UDP buffer all the way to the gRPC wire. Fan-out to N subscribers costs N `Arc::clone`s.
+- **Low-copy hot path.** Shreds are compacted out of reusable receive slabs once, then retained as `Bytes`; transaction payloads, signatures, and account keys stay `Bytes` through decode and gRPC fan-out.
 
 ## How it actually works
 
@@ -25,7 +25,7 @@ Built for trading bots, MEV searchers, and indexers that can't wait for RPC conf
                                              └─ fallback (full slot)
 ```
 
-Listeners are independent (one socket each, one thread pool each) but funnel into a single bounded packet channel — that's where redundancy converts into faster completion. The decoder partitions packets by slot across workers, so two slots never contend.
+Listeners are independent (one socket each, one thread pool each) and route packets directly into bounded decoder-worker channels. The decoder partitions packets by slot across workers, so a slot stays on one worker while independent slots can progress in parallel.
 
 ## Crates
 
@@ -36,7 +36,7 @@ Listeners are independent (one socket each, one thread pool each) but funnel int
 | `solana-slipstream-ingest`  | Reusable UDP/AF_XDP shred ingest + source racing for embedded bots. See [`ingest/README.md`](ingest/README.md). |
 | `solana-slipstream`         | Binary: listeners, decoder runtime, gRPC server, pcap replay |
 
-The decoder is consumable as a standalone library. It has no dependency on `tonic`, `prost`, `reqwest`, or any socket type — feed it `&[u8]` slices, get back `DecodeResult`s. Useful for embedding in other tools or for unit-testing against pcap fixtures.
+For embedded bots, use `solana-slipstream-ingest` with `solana-slipstream-decoder`: packets go `listener -> decoder worker -> CallbackEmitter` in-process, with no protobuf encode, broadcast fan-out, or gRPC hop. The decoder is also consumable by itself; it has no dependency on `tonic`, `prost`, `reqwest`, or any socket type.
 
 ## Requirements
 
@@ -62,7 +62,7 @@ You'll know it's alive when log lines like this start scrolling:
 
 ```
 [INFO] Ready - waiting for shreds...
-[INFO] METRICS | slots=12 fec_sets=843 highest=298451712 | rx=42180/s | shreds=39817 data=29612 coding=10205 | recovered=147 | subs=2 | tx_lat_p50=43ms p99=128ms
+[INFO] METRICS | slots=12 fec_sets=843 highest=298451712 | received=42180 forwarded=42180 dropped=0 batch_age_mean=3μs max=41μs | shreds=39817 data=29612 coding=10205 ...
 ```
 
 For the simple passive-UDP case, skip the config file:
@@ -111,6 +111,17 @@ broadcast_buffer_size = 10000
 ```
 
 See [`config.example.toml`](config.example.toml) for the annotated full surface, or run `solana_slipstream --generate-config` to print a minimal scaffold.
+
+## Performance knobs
+
+Defaults favor correctness and predictable latency:
+
+- `batch_size = 1` flushes each receive burst to decoder workers immediately. Raise it only if syscall/channel overhead is more important than microsecond delivery.
+- `SLIPSTREAM_SPECULATIVE=1` enables speculative per-transaction emit before a FEC set completes. Keep it opt-in and validate with replay/live A/B; `SLIPSTREAM_NO_SPECULATIVE=1` is the hard kill switch.
+- `SLIPSTREAM_RACE_SOURCES=1` enables first-arrival dedup across multiple equivalent shred sources. Leave it off for a single source or non-duplicate feeds; racing adds header parse, sharded-map lookup, and packet fingerprint work per shred.
+- `--features afxdp` builds Linux AF_XDP ingest. Treat it as a tail/backlog tool until measurement proves the kernel socket path is your bottleneck; it does not remove FEC byte-arrival wait.
+
+The standalone server is convenient for remote subscribers. For the fastest bot integration, embed `solana-slipstream-ingest` + `solana-slipstream-decoder` and emit directly through `CallbackEmitter`; see [`ingest/README.md`](ingest/README.md).
 
 ## Consuming the stream
 
