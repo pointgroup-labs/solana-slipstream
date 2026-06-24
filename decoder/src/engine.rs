@@ -275,6 +275,9 @@ pub struct ShredDecoder {
     /// cross-FEC join, full-slot) skips these, so a speculatively-emitted tx is never
     /// re-emitted no matter which path later decodes the set. Evicted with the slot.
     emitted_sigs: AHashMap<Slot, AHashSet<Bytes>>,
+    /// `SLIPSTREAM_NO_SPECULATIVE` disables speculative per-tx emit so an A/B can
+    /// isolate its live-feed latency effect against the FEC-set/full-slot baseline.
+    disable_speculative: bool,
 }
 
 impl ShredDecoder {
@@ -316,6 +319,7 @@ impl ShredDecoder {
             unparseable_payloads: AHashMap::with_capacity(slot_capacity),
             speculative_emitted: AHashMap::with_capacity(fec_capacity),
             emitted_sigs: AHashMap::with_capacity(slot_capacity),
+            disable_speculative: std::env::var("SLIPSTREAM_NO_SPECULATIVE").is_ok(),
         }
     }
 
@@ -495,6 +499,10 @@ impl ShredDecoder {
     /// arrived — stamped at recv time by the live listener, or at call time by
     /// the replay/bench paths.
     fn process_packets_inner(&mut self, packets: &[Bytes], arrivals: &[u64], decode_inline: bool) {
+        // arrivals[i] pairs with packets[i]; a short arrivals slice would silently
+        // truncate the zip below and drop the tail packets.
+        debug_assert_eq!(packets.len(), arrivals.len());
+
         // Defensive: take() at end of previous call already leaves them empty.
         self.updated_slots.clear();
         self.updated_fec_sets.clear();
@@ -515,14 +523,16 @@ impl ShredDecoder {
 
             match parse_shred(packet_data.clone()) {
                 ParseResult::Data(shred_info) => {
-                    let spec_fec = if decode_inline && !self.disable_fec_set_path {
-                        Some(FecSetId {
-                            slot: shred_info.slot,
-                            fec_set_index: shred_info.fec_set_index,
-                        })
-                    } else {
-                        None
-                    };
+                    let spec_fec =
+                        if decode_inline && !self.disable_fec_set_path && !self.disable_speculative
+                        {
+                            Some(FecSetId {
+                                slot: shred_info.slot,
+                                fec_set_index: shred_info.fec_set_index,
+                            })
+                        } else {
+                            None
+                        };
                     self.process_data_shred_inner(shred_info, arrival);
                     if let Some(fec_id) = spec_fec {
                         let mut spec_out = Vec::new();
