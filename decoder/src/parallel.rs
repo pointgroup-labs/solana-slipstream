@@ -117,8 +117,20 @@ pub enum WorkerRequest {
         /// into kernel socket-buffer wait (route_ns − arrival) vs channel hop
         /// (worker-dequeue − route_ns) — the kernel half is what AF_XDP removes.
         route_ns: u64,
+        /// True when the producer already copied shreds into right-sized `Bytes`,
+        /// so the worker can skip the decoder's defensive copy out of a possible
+        /// 64KB receive slab.
+        compact: bool,
     },
     MetricsRequest,
+}
+
+pub struct WorkerRouting<'a> {
+    pub routing_buffers: &'a mut [Vec<Bytes>],
+    pub arrival_buffers: &'a mut [Vec<u64>],
+    pub worker_senders: &'a [Sender<WorkerRequest>],
+    pub full_drops: &'a mut u64,
+    pub compact: bool,
 }
 
 /// Distributes shred packets across N workers by `slot % num_workers`, so each
@@ -245,10 +257,13 @@ impl ParallelDecoder {
             batch,
             &self.dispatch_arrivals,
             self.num_workers,
-            &mut self.dispatch_buffers,
-            &mut self.dispatch_arrival_buffers,
-            &self.worker_senders,
-            &mut self.worker_full_drops,
+            WorkerRouting {
+                routing_buffers: &mut self.dispatch_buffers,
+                arrival_buffers: &mut self.dispatch_arrival_buffers,
+                worker_senders: &self.worker_senders,
+                full_drops: &mut self.worker_full_drops,
+                compact: false,
+            },
         );
     }
 
@@ -347,12 +362,16 @@ pub fn route_to_workers(
     batch: &PacketBatch,
     arrivals: &[u64],
     num_workers: usize,
-    routing_buffers: &mut [Vec<Bytes>],
-    arrival_buffers: &mut [Vec<u64>],
-    worker_senders: &[Sender<WorkerRequest>],
-    full_drops: &mut u64,
+    routing: WorkerRouting<'_>,
 ) {
     debug_assert_eq!(batch.len(), arrivals.len());
+    let WorkerRouting {
+        routing_buffers,
+        arrival_buffers,
+        worker_senders,
+        full_drops,
+        compact,
+    } = routing;
 
     // One vDSO clock read per drained batch: marks the recvmmsg→userspace
     // boundary so the worker can split kernel wait from the channel hop.
@@ -384,6 +403,7 @@ pub fn route_to_workers(
             batch: sub_batch,
             arrivals: sub_arrivals,
             route_ns,
+            compact,
         }) {
             match e {
                 crossbeam_channel::TrySendError::Full(msg) => {
@@ -509,10 +529,15 @@ fn worker_loop(
                 batch,
                 arrivals,
                 route_ns,
+                compact,
             } => {
                 let arrival_ns = arrivals.iter().copied().max().unwrap_or(0);
                 let t0 = if profile_split { wall_ns() } else { 0 };
-                let results = decoder.process_packets_arrival_multi(&batch, &arrivals);
+                let results = if compact {
+                    decoder.process_compact_packets_arrival_multi(&batch, &arrivals)
+                } else {
+                    decoder.process_packets_arrival_multi(&batch, &arrivals)
+                };
                 if profile_split {
                     let t1 = wall_ns();
                     let rp = if arrival_ns > 0 && t0 > arrival_ns {
@@ -786,10 +811,13 @@ mod tests {
             &batch,
             &arrivals,
             1,
-            &mut routing_buffers,
-            &mut arrival_buffers,
-            &senders,
-            &mut drops,
+            WorkerRouting {
+                routing_buffers: &mut routing_buffers,
+                arrival_buffers: &mut arrival_buffers,
+                worker_senders: &senders,
+                full_drops: &mut drops,
+                compact: false,
+            },
         );
 
         assert_eq!(drops, 5);

@@ -27,8 +27,12 @@ pub mod emitter;
 #[allow(dead_code)]
 pub mod filter_registry;
 pub mod jito_heartbeat;
-pub mod listener;
-pub mod listener_metrics;
+pub mod listener {
+    pub use solana_slipstream_ingest::listener::*;
+}
+pub mod listener_metrics {
+    pub use solana_slipstream_ingest::listener_metrics::*;
+}
 #[allow(dead_code)] // gRPC entry points are consumed from the binary crate
 pub mod server;
 #[allow(dead_code)] // snapshot/summary helpers used only from the binary crate

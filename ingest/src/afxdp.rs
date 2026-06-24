@@ -28,7 +28,7 @@ use xdpilone::xdp::XdpDesc;
 use xdpilone::{BufIdx, IfInfo, Socket, SocketConfig, Umem, UmemConfig};
 
 use crate::listener_metrics::ListenerMetrics;
-use solana_slipstream_decoder::parallel::{WorkerRequest, route_to_workers};
+use solana_slipstream_decoder::parallel::{WorkerRequest, WorkerRouting, route_to_workers};
 
 /// Minimum accepted frame size, matching the UDP path's `MIN_PACKET_SIZE`.
 const MIN_FRAME_SIZE: usize = 64;
@@ -331,18 +331,20 @@ fn receiver_loop(
                 &batch,
                 &arrivals,
                 num_workers,
-                &mut routing_buffers,
-                &mut arrival_buffers,
-                &worker_senders,
-                &mut drops,
+                WorkerRouting {
+                    routing_buffers: &mut routing_buffers,
+                    arrival_buffers: &mut arrival_buffers,
+                    worker_senders: &worker_senders,
+                    full_drops: &mut drops,
+                    compact: true,
+                },
             );
             let newly_dropped = drops - drops_before;
+            if newly_dropped > 0 {
+                metrics.add_dropped(newly_dropped);
+            }
             metrics.add_forwarded(count.saturating_sub(newly_dropped));
         }
-    }
-
-    if drops > 0 {
-        metrics.add_dropped(drops);
     }
 
     debug!("AF_XDP queue {} receiver exiting", queue.queue_id);

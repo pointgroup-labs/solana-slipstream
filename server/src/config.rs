@@ -139,6 +139,8 @@ impl Config {
             multicast_groups: source.multicast_groups.clone(),
             multicast_iface: source.multicast_iface,
             bind_device: source.bind_device.clone(),
+            source_id: 0,
+            race: None,
         }
     }
 
@@ -153,6 +155,8 @@ impl Config {
             multicast_groups: Vec::new(),
             multicast_iface: None,
             bind_device: None,
+            source_id: 0,
+            race: None,
         }
     }
 

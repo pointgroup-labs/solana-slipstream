@@ -7816,9 +7816,9 @@ dependencies = [
  "pcap",
  "reqwest 0.13.3",
  "serde",
- "socket2 0.6.3",
  "solana-sdk",
  "solana-slipstream-decoder",
+ "solana-slipstream-ingest",
  "solana-slipstream-proto",
  "subtle",
  "tikv-jemallocator",
@@ -7826,7 +7826,6 @@ dependencies = [
  "tokio-stream",
  "toml",
  "tonic 0.14.6",
- "xdpilone",
 ]
 
 [[package]]
@@ -7848,6 +7847,20 @@ dependencies = [
  "solana-sdk",
  "subtle",
  "tokio",
+]
+
+[[package]]
+name = "solana-slipstream-ingest"
+version = "0.1.0"
+dependencies = [
+ "ahash 0.8.12",
+ "bytes",
+ "crossbeam-channel",
+ "libc",
+ "log",
+ "socket2 0.6.3",
+ "solana-slipstream-decoder",
+ "xdpilone",
 ]
 
 [[package]]

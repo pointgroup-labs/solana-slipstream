@@ -54,6 +54,11 @@ const MAX_SHRED_PAYLOAD_SIZE: usize = 1228;
 /// Largest plausible shred datagram. Solana shreds fit in PACKET_DATA_SIZE
 /// (~1232B); a larger packet reaching `parse_shred` (batch datagrams are
 /// detected earlier) is malformed. Bounds the parse-time copy on the reject path.
+///
+/// Must stay ≤ ingest's `SMALL_DATAGRAM_COPY_SIZE`: every datagram within this cap
+/// is what `AlreadyCompact` storage retains uncopied, and that is only sound if
+/// ingest already copied it right-sized. Raising this above that constant would
+/// let a slab-backed datagram be stored, pinning its 64KB backing.
 const MAX_SHRED_DATAGRAM_SIZE: usize = 2048;
 
 const AVG_PAYLOAD_SIZE: usize = 1024;
@@ -107,7 +112,18 @@ enum ParseResult {
     InvalidSlot,
 }
 
-fn parse_shred(data: Bytes) -> ParseResult {
+#[derive(Debug, Clone, Copy)]
+enum ShredStorage {
+    /// Caller-owned `Bytes` may be a small slice of a much larger receive slab.
+    /// Copy before storing it in decoder/FEC maps so retained shreds do not pin
+    /// oversized backing allocations.
+    DefensiveCopy,
+    /// Ingest already copied the packet into a right-sized `Bytes`, so storing it
+    /// directly avoids a redundant shred-sized memcpy on the standalone path.
+    AlreadyCompact,
+}
+
+fn parse_shred(data: Bytes, storage: ShredStorage) -> ParseResult {
     if data.len() < SIZE_OF_DATA_SHRED_HEADERS {
         return ParseResult::TooSmall;
     }
@@ -127,12 +143,16 @@ fn parse_shred(data: Bytes) -> ParseResult {
         return ParseResult::InvalidVariant;
     }
 
-    // Copy the shred out of the recv buffer into a right-sized allocation: stored
-    // shreds live in the slot map / FEC set for the lookback window, and slicing the
-    // recv buffer would pin its full ~64KB backing per ~1.2KB shred (RSS + TLB cost
-    // when FEC-set assembly walks the scattered payloads). Batch datagrams are
-    // detected and consumed before parse_shred, so they never reach this copy.
-    let data = Bytes::copy_from_slice(&data);
+    // Stored shreds live in the slot map / FEC set for the lookback window. The
+    // public/bot APIs defensively copy because callers may pass a ~1.2KB slice of
+    // a full ~64KB receive buffer; retaining that slice would pin the large backing
+    // allocation (RSS + TLB cost when FEC-set assembly walks scattered payloads).
+    // The ingest listener/AF_XDP path already hands us right-sized `Bytes`, so it
+    // uses `AlreadyCompact` to avoid a redundant second copy.
+    let data = match storage {
+        ShredStorage::DefensiveCopy => Bytes::copy_from_slice(&data),
+        ShredStorage::AlreadyCompact => data,
+    };
 
     if kind == 2 {
         return ParseResult::CodingShred(data);
@@ -361,7 +381,7 @@ impl ShredDecoder {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         let arrivals = vec![arrival_ns; packets.len()];
-        self.process_packets_inner(packets, &arrivals, true);
+        self.process_packets_inner(packets, &arrivals, true, ShredStorage::DefensiveCopy);
 
         // batch_results are already fully decoded by process_packets_inner.
         let mut results = std::mem::take(&mut self.batch_results);
@@ -423,7 +443,28 @@ impl ShredDecoder {
         packets: &[Bytes],
         arrivals: &[u64],
     ) -> Vec<DecodeResult> {
-        self.process_packets_inner(packets, arrivals, true);
+        self.process_packets_arrival_multi_storage(packets, arrivals, ShredStorage::DefensiveCopy)
+    }
+
+    /// Same as [`process_packets_arrival_multi`](Self::process_packets_arrival_multi),
+    /// but for ingest paths that already copied each shred into a right-sized
+    /// `Bytes`. This skips the decoder's defensive copy and must not be used with
+    /// packets that are slices of a larger reusable receive buffer.
+    pub fn process_compact_packets_arrival_multi(
+        &mut self,
+        packets: &[Bytes],
+        arrivals: &[u64],
+    ) -> Vec<DecodeResult> {
+        self.process_packets_arrival_multi_storage(packets, arrivals, ShredStorage::AlreadyCompact)
+    }
+
+    fn process_packets_arrival_multi_storage(
+        &mut self,
+        packets: &[Bytes],
+        arrivals: &[u64],
+        storage: ShredStorage,
+    ) -> Vec<DecodeResult> {
+        self.process_packets_inner(packets, arrivals, true, storage);
 
         // Recovery-/slot-completed sets decode after the packet loop; stamp them
         // with the latest arrival in this batch (≈ when the set became decodable).
@@ -475,7 +516,7 @@ impl ShredDecoder {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         let arrivals = vec![arrival_ns; packets.len()];
-        self.process_packets_inner(packets, &arrivals, false);
+        self.process_packets_inner(packets, &arrivals, false, ShredStorage::DefensiveCopy);
 
         let mut updated = std::mem::take(&mut self.updated_slots);
         let mut results = Vec::new();
@@ -499,7 +540,13 @@ impl ShredDecoder {
     /// `arrival_ns` is the wall-clock nanoseconds at which the earliest packet
     /// arrived — stamped at recv time by the live listener, or at call time by
     /// the replay/bench paths.
-    fn process_packets_inner(&mut self, packets: &[Bytes], arrivals: &[u64], decode_inline: bool) {
+    fn process_packets_inner(
+        &mut self,
+        packets: &[Bytes],
+        arrivals: &[u64],
+        decode_inline: bool,
+        storage: ShredStorage,
+    ) {
         // arrivals[i] pairs with packets[i]; a short arrivals slice would silently
         // truncate the zip below and drop the tail packets.
         debug_assert_eq!(packets.len(), arrivals.len());
@@ -522,7 +569,7 @@ impl ShredDecoder {
                 continue;
             }
 
-            match parse_shred(packet_data.clone()) {
+            match parse_shred(packet_data.clone(), storage) {
                 ParseResult::Data(shred_info) => {
                     let spec_fec =
                         if decode_inline && !self.disable_fec_set_path && !self.disable_speculative
@@ -2181,6 +2228,24 @@ mod tests {
         s[OFFSET_OF_SIZE..OFFSET_OF_SIZE + 2].copy_from_slice(&(size as u16).to_le_bytes());
         s[SIZE_OF_DATA_SHRED_HEADERS..].copy_from_slice(payload);
         Bytes::from(s)
+    }
+
+    #[test]
+    fn compact_shred_storage_skips_defensive_copy() {
+        let shred = legacy_data_shred(7, 0, false, &[1, 2, 3]);
+        let original = shred.as_ptr();
+
+        let compact = match parse_shred(shred.clone(), ShredStorage::AlreadyCompact) {
+            ParseResult::Data(info) => info.raw_data,
+            other => panic!("expected data shred, got {other:?}"),
+        };
+        assert_eq!(compact.as_ptr(), original);
+
+        let copied = match parse_shred(shred.clone(), ShredStorage::DefensiveCopy) {
+            ParseResult::Data(info) => info.raw_data,
+            other => panic!("expected data shred, got {other:?}"),
+        };
+        assert_ne!(copied.as_ptr(), original);
     }
 
     #[test]

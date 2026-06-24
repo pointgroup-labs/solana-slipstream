@@ -32,14 +32,20 @@ mod config;
 mod emitter;
 mod filter_registry;
 mod jito_heartbeat;
-mod listener;
-mod listener_metrics;
+mod listener {
+    pub use solana_slipstream_ingest::listener::*;
+}
+mod listener_metrics {
+    pub use solana_slipstream_ingest::listener_metrics::*;
+}
 mod replay;
 mod server;
 mod server_metrics;
 
 #[cfg(all(target_os = "linux", feature = "afxdp"))]
-mod afxdp;
+mod afxdp {
+    pub use solana_slipstream_ingest::afxdp::*;
+}
 
 mod proto {
     pub use solana_slipstream_proto::slipstream::*;
@@ -59,6 +65,7 @@ mod jito_proto {
 }
 
 use std::{
+    fmt::Write as _,
     net::SocketAddr,
     sync::{
         Arc,
@@ -72,6 +79,7 @@ use log::{error, info, warn};
 use tokio::sync::broadcast;
 
 use solana_slipstream_decoder::{ShredDecoder, batch, parallel::ParallelDecoder};
+use solana_slipstream_ingest::ShredRaceTracker;
 
 use crate::{
     config::Config,
@@ -332,6 +340,22 @@ fn main() -> anyhow::Result<()> {
             .collect(),
     );
     let worker_senders: Vec<_> = parallel_decoder.worker_senders().to_vec();
+    let race_sources = env_flag("SLIPSTREAM_RACE_SOURCES");
+    let race_tracker = if race_sources && shred_sources.len() > 1 {
+        info!(
+            "Shred source racing enabled for {} sources (first-arrival dedup)",
+            shred_sources.len()
+        );
+        Some(Arc::new(ShredRaceTracker::new(shred_sources.len(), 64)))
+    } else if shred_sources.len() > 1 {
+        info!(
+            "Shred source racing disabled; set SLIPSTREAM_RACE_SOURCES=1 to first-arrival dedup {} sources",
+            shred_sources.len()
+        );
+        None
+    } else {
+        None
+    };
 
     // AF_XDP ingest (Linux + `afxdp` feature): when an interface is given, bind
     // XSK queues straight to the workers and skip the UDP listeners entirely.
@@ -366,8 +390,10 @@ fn main() -> anyhow::Result<()> {
     let mut listeners = Vec::with_capacity(shred_sources.len());
     if !afxdp_active {
         info!("Starting UDP listeners...");
-        for source in &shred_sources {
-            let listener_config = config.to_listener_config_for_source(source);
+        for (source_id, source) in shred_sources.iter().enumerate() {
+            let mut listener_config = config.to_listener_config_for_source(source);
+            listener_config.source_id = source_id;
+            listener_config.race = race_tracker.clone();
             let name = source.name.as_deref().unwrap_or("unnamed");
 
             let listener = ShredListener::new(
@@ -390,6 +416,7 @@ fn main() -> anyhow::Result<()> {
         exit.clone(),
         listener_metrics.clone(),
         server_metrics.clone(),
+        race_tracker.clone(),
         Duration::from_secs(config.metrics_interval_secs),
     );
 
@@ -878,6 +905,8 @@ fn run_bench_live(bind_addr: &str, duration_secs: u64, num_workers: usize) -> an
         multicast_groups: Vec::new(),
         multicast_iface: None,
         bind_device: None,
+        source_id: 0,
+        race: None,
     };
 
     let listener = ShredListener::new(
@@ -1023,6 +1052,7 @@ fn run_main_loop(
     exit: Arc<AtomicBool>,
     listener_metrics: Arc<ListenerMetrics>,
     server_metrics: Arc<ServerMetrics>,
+    race_tracker: Option<Arc<ShredRaceTracker>>,
     metrics_interval: Duration,
 ) -> ParallelDecoder {
     let mut last_report = Instant::now();
@@ -1030,7 +1060,12 @@ fn run_main_loop(
     while !exit.load(Ordering::Relaxed) {
         let remaining = metrics_interval.saturating_sub(last_report.elapsed());
         if remaining.is_zero() {
-            report_metrics(&parallel_decoder, &listener_metrics, &server_metrics);
+            report_metrics(
+                &parallel_decoder,
+                &listener_metrics,
+                &server_metrics,
+                race_tracker.as_deref(),
+            );
             last_report = Instant::now();
             continue;
         }
@@ -1041,7 +1076,12 @@ fn run_main_loop(
         std::thread::sleep(sleep);
     }
 
-    report_metrics(&parallel_decoder, &listener_metrics, &server_metrics);
+    report_metrics(
+        &parallel_decoder,
+        &listener_metrics,
+        &server_metrics,
+        race_tracker.as_deref(),
+    );
     // Returned, not shut down here: the listeners hold clones of the worker
     // senders, so workers won't see channel disconnect until the listeners stop.
     // main() shuts listeners down first, then calls parallel_decoder.shutdown().
@@ -1125,7 +1165,12 @@ async fn spawn_jito_heartbeats(
     Ok(())
 }
 
-fn report_metrics(decoder: &ParallelDecoder, listener: &ListenerMetrics, server: &ServerMetrics) {
+fn report_metrics(
+    decoder: &ParallelDecoder,
+    listener: &ListenerMetrics,
+    server: &ServerMetrics,
+    race: Option<&ShredRaceTracker>,
+) {
     let (shred, fec, tracked_slots, tracked_fec_sets, highest_slot, latency_samples) =
         decoder.collect_metrics();
     info!(
@@ -1146,6 +1191,40 @@ fn report_metrics(decoder: &ParallelDecoder, listener: &ListenerMetrics, server:
         "DECODE_SOURCE | data_shreds={} fec_recovery={}",
         shred.txs_from_data_shreds, shred.txs_from_fec_recovery,
     );
+
+    if let Some(race) = race {
+        let snap = race.snapshot();
+        let mut sources = String::new();
+        for source in snap.sources {
+            if !sources.is_empty() {
+                sources.push(' ');
+            }
+            let _ = write!(
+                sources,
+                "src{} first={} dup={} mismatch={} dup_mean={}us dup_max={}us",
+                source.source_id,
+                source.first,
+                source.duplicate,
+                source.mismatch,
+                source.duplicate_delta_mean_us,
+                source.duplicate_delta_max_us,
+            );
+        }
+        info!(
+            "RACE | tracked={} highest={} | {}",
+            snap.tracked_shreds, snap.highest_slot, sources
+        );
+    }
+}
+
+fn env_flag(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(value) => matches!(
+            value.as_str(),
+            "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"
+        ),
+        Err(_) => false,
+    }
 }
 
 fn print_banner() {
