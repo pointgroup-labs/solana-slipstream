@@ -3,7 +3,7 @@
 //! Performance optimizations:
 //! - `SO_REUSEPORT`: Each thread gets an independent socket so the kernel distributes packets
 //!   across threads without serializing on a single socket lock.
-//! - 8MB receive buffer: Reduces kernel drops under burst traffic.
+//! - Large receive buffer: Reduces kernel drops under burst traffic.
 
 use std::{
     io,
@@ -29,6 +29,11 @@ use solana_slipstream_decoder::parallel::{WorkerRequest, route_to_workers};
 /// (20-60KB) as IP-fragmented datagrams reassembled by the kernel.
 const UDP_BUFFER_SIZE: usize = 65536;
 
+/// Raw Solana shreds are ~1.2KB. Copy those out of the 64KB UDP receive slab in
+/// the listener so the worker can retain right-sized `Bytes` without another
+/// decoder-side copy. Larger gateway batch datagrams stay zero-copy from recv.
+const SMALL_DATAGRAM_COPY_SIZE: usize = 2048;
+
 /// Minimum accepted packet size. Filters out noise/probes.
 const MIN_PACKET_SIZE: usize = 64;
 
@@ -51,6 +56,22 @@ fn wall_clock_ns() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0)
+}
+
+#[inline]
+fn packet_from_recv_buffer(buffer: &mut BytesMut, size: usize) -> Bytes {
+    // recv/recvmmsg wrote exactly `size` bytes into the reserved capacity.
+    // SAFETY: the kernel initialized the first `size` bytes of `buffer`, and all
+    // callers pass a size returned by recv/recvmmsg for this allocation.
+    unsafe { buffer.set_len(size) };
+    if size <= SMALL_DATAGRAM_COPY_SIZE {
+        let packet = Bytes::copy_from_slice(buffer);
+        buffer.clear();
+        packet
+    } else {
+        let filled = std::mem::replace(buffer, BytesMut::with_capacity(UDP_BUFFER_SIZE));
+        filled.freeze()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -187,12 +208,24 @@ fn create_reuseport_socket(
     };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
 
-    socket.set_reuse_address(true)?;
-    // SO_REUSEPORT: kernel-level packet distribution across threads
+    if let Err(e) = socket.set_reuse_address(true) {
+        log::warn!("SO_REUSEADDR failed ({}); continuing without it", e);
+    }
+    // SO_REUSEPORT: kernel-level packet distribution across threads. Some
+    // sandboxed/dev hosts deny the option; allow single-socket/test startup and
+    // let multi-thread fixed-port binds fail naturally if sharing is unavailable.
     #[cfg(unix)]
-    socket.set_reuse_port(true)?;
+    if let Err(e) = socket.set_reuse_port(true) {
+        log::warn!("SO_REUSEPORT failed ({}); continuing without it", e);
+    }
 
-    socket.set_recv_buffer_size(RECV_BUFFER_SIZE)?;
+    if let Err(e) = socket.set_recv_buffer_size(RECV_BUFFER_SIZE) {
+        log::warn!(
+            "SO_RCVBUF({} bytes) failed ({}); continuing with OS default",
+            RECV_BUFFER_SIZE,
+            e,
+        );
+    }
 
     // Pin socket to a specific network device (e.g. `doublezero1`) BEFORE bind.
     // SO_BINDTODEVICE is Linux-specific and requires CAP_NET_RAW (or root).
@@ -295,19 +328,17 @@ fn receiver_loop_single(
     // Per-packet wall-clock arrivals, parallel to `batch`.
     let mut arrivals: Vec<u64> = Vec::with_capacity(batch_size);
     let mut routing_buffers: Vec<Vec<Bytes>> = (0..num_workers).map(|_| Vec::new()).collect();
+    let mut arrival_buffers: Vec<Vec<u64>> = (0..num_workers).map(|_| Vec::new()).collect();
     let mut drops: u64 = 0;
     let mut last_send = std::time::Instant::now();
     let mut batch_start: Option<std::time::Instant> = None;
+    let mut recv_buffer = BytesMut::with_capacity(UDP_BUFFER_SIZE);
 
     debug!("Receiver thread started (single recv mode)");
 
     while !exit.load(Ordering::Relaxed) {
-        // Fresh owned buffer per recv — frozen into Bytes zero-copy after recv
-        // writes into it. Cheaper than copy_from_slice: no memcpy, just an Arc
-        // handoff when the decoder takes the Bytes.
-        let mut buffer = BytesMut::with_capacity(UDP_BUFFER_SIZE);
         let size = socket.recv(unsafe {
-            std::slice::from_raw_parts_mut(buffer.chunk_mut().as_mut_ptr(), UDP_BUFFER_SIZE)
+            std::slice::from_raw_parts_mut(recv_buffer.chunk_mut().as_mut_ptr(), UDP_BUFFER_SIZE)
         });
         match size {
             Ok(size) => {
@@ -318,12 +349,10 @@ fn receiver_loop_single(
                     continue;
                 }
 
-                // recv wrote `size` bytes into the reserved capacity.
-                unsafe { buffer.set_len(size) };
                 if batch_start.is_none() {
                     batch_start = Some(std::time::Instant::now());
                 }
-                batch.push(buffer.freeze());
+                batch.push(packet_from_recv_buffer(&mut recv_buffer, size));
                 arrivals.push(wall_clock_ns());
 
                 if batch.len() >= batch_size || last_send.elapsed() >= batch_timeout {
@@ -333,6 +362,7 @@ fn receiver_loop_single(
                         &mut batch,
                         &mut arrivals,
                         &mut routing_buffers,
+                        &mut arrival_buffers,
                         &mut drops,
                         &metrics,
                         &mut batch_start,
@@ -350,6 +380,7 @@ fn receiver_loop_single(
                         &mut batch,
                         &mut arrivals,
                         &mut routing_buffers,
+                        &mut arrival_buffers,
                         &mut drops,
                         &metrics,
                         &mut batch_start,
@@ -372,6 +403,7 @@ fn receiver_loop_single(
             &mut batch,
             &mut arrivals,
             &mut routing_buffers,
+            &mut arrival_buffers,
             &mut drops,
             &metrics,
             &mut batch_start,
@@ -496,6 +528,7 @@ fn receiver_loop_mmsg(
     // Per-packet kernel arrivals, parallel to `batch`.
     let mut arrivals: Vec<u64> = Vec::with_capacity(batch_size);
     let mut routing_buffers: Vec<Vec<Bytes>> = (0..num_workers).map(|_| Vec::new()).collect();
+    let mut arrival_buffers: Vec<Vec<u64>> = (0..num_workers).map(|_| Vec::new()).collect();
     let mut drops: u64 = 0;
     let mut last_send = std::time::Instant::now();
     let mut batch_start: Option<std::time::Instant> = None;
@@ -541,6 +574,7 @@ fn receiver_loop_mmsg(
                             &mut batch,
                             &mut arrivals,
                             &mut routing_buffers,
+                            &mut arrival_buffers,
                             &mut drops,
                             &metrics,
                             &mut batch_start,
@@ -570,15 +604,7 @@ fn receiver_loop_mmsg(
                 continue;
             }
 
-            // Swap the slot for a fresh buffer, then freeze the received one.
-            // set_len is safe: recvmmsg wrote exactly `size` bytes into the
-            // capacity we reserved, and we hand ownership to Bytes.
-            let mut filled =
-                std::mem::replace(&mut slots[i], BytesMut::with_capacity(UDP_BUFFER_SIZE));
-            debug_assert!(filled.capacity() >= size);
-            unsafe { filled.set_len(size) };
-            // Re-point this slot's iovec at the replacement buffer.
-            iovecs[i].iov_base = slots[i].chunk_mut().as_mut_ptr() as *mut libc::c_void;
+            debug_assert!(slots[i].capacity() >= size);
             // Per-message kernel receive stamp, so a FEC set is stamped with its
             // completing shred's arrival rather than the batch's first packet
             // (~100µs stale during a burst). Fall back to post-recv wall clock.
@@ -590,7 +616,10 @@ fn receiver_loop_mmsg(
             if batch_start.is_none() {
                 batch_start = Some(std::time::Instant::now());
             }
-            batch.push(filled.freeze());
+            batch.push(packet_from_recv_buffer(&mut slots[i], size));
+            // Re-point this slot's iovec after packet handoff; large datagrams
+            // replace the slot allocation, while small shreds reuse it.
+            iovecs[i].iov_base = slots[i].chunk_mut().as_mut_ptr() as *mut libc::c_void;
             arrivals.push(arrival);
         }
 
@@ -601,6 +630,7 @@ fn receiver_loop_mmsg(
                 &mut batch,
                 &mut arrivals,
                 &mut routing_buffers,
+                &mut arrival_buffers,
                 &mut drops,
                 &metrics,
                 &mut batch_start,
@@ -616,6 +646,7 @@ fn receiver_loop_mmsg(
             &mut batch,
             &mut arrivals,
             &mut routing_buffers,
+            &mut arrival_buffers,
             &mut drops,
             &metrics,
             &mut batch_start,
@@ -636,6 +667,7 @@ fn route_batch(
     batch: &mut Vec<Bytes>,
     arrivals: &mut Vec<u64>,
     routing_buffers: &mut [Vec<Bytes>],
+    arrival_buffers: &mut [Vec<u64>],
     drops: &mut u64,
     metrics: &ListenerMetrics,
     batch_start: &mut Option<std::time::Instant>,
@@ -656,14 +688,13 @@ fn route_batch(
     let arr = std::mem::replace(arrivals, Vec::with_capacity(capacity));
     let count = packets.len() as u64;
 
-    let mut arrival_buffers: Vec<Vec<u64>> = (0..num_workers).map(|_| Vec::new()).collect();
     let drops_before = *drops;
     route_to_workers(
         &packets,
         &arr,
         num_workers,
         routing_buffers,
-        &mut arrival_buffers,
+        arrival_buffers,
         worker_senders,
         drops,
     );
@@ -693,6 +724,7 @@ mod tests {
         let mut batch: Vec<Bytes> = vec![Bytes::from(vec![7u8; MIN_PACKET_SIZE])];
         let mut arrivals: Vec<u64> = vec![0];
         let mut routing_buffers = vec![Vec::new()];
+        let mut arrival_buffers = vec![Vec::new()];
         let mut drops = 0u64;
         let mut batch_start = None;
 
@@ -702,6 +734,7 @@ mod tests {
             &mut batch,
             &mut arrivals,
             &mut routing_buffers,
+            &mut arrival_buffers,
             &mut drops,
             &metrics,
             &mut batch_start,
@@ -734,10 +767,13 @@ mod tests {
         let metrics = Arc::new(ListenerMetrics::new());
 
         let listener =
-            ShredListener::new(config, worker_senders, num_workers, exit.clone(), metrics);
-        assert!(listener.is_ok());
+            match ShredListener::new(config, worker_senders, num_workers, exit.clone(), metrics) {
+                Ok(listener) => listener,
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+                Err(e) => panic!("listener bind failed: {e:?}"),
+            };
 
         exit.store(true, Ordering::SeqCst);
-        listener.unwrap().shutdown();
+        listener.shutdown();
     }
 }
