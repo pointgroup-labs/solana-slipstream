@@ -113,6 +113,10 @@ pub enum WorkerRequest {
         /// set is stamped with its completing shred's arrival instead of a 16-deep
         /// recvmmsg batch's first packet (which is ~100µs stale during a burst).
         arrivals: Vec<u64>,
+        /// Wall-clock at route time (recvmmsg-return → userspace). Splits recv_path
+        /// into kernel socket-buffer wait (route_ns − arrival) vs channel hop
+        /// (worker-dequeue − route_ns) — the kernel half is what AF_XDP removes.
+        route_ns: u64,
     },
     MetricsRequest,
 }
@@ -342,6 +346,10 @@ pub fn route_to_workers(
     worker_senders: &[Sender<WorkerRequest>],
     full_drops: &mut u64,
 ) {
+    // One vDSO clock read per drained batch: marks the recvmmsg→userspace
+    // boundary so the worker can split kernel wait from the channel hop.
+    let route_ns = wall_ns();
+
     for buf in routing_buffers.iter_mut() {
         buf.clear();
     }
@@ -367,12 +375,14 @@ pub fn route_to_workers(
         if let Err(e) = worker_senders[i].try_send(WorkerRequest::Packets {
             batch: sub_batch,
             arrivals: sub_arrivals,
+            route_ns,
         }) {
             match e {
                 crossbeam_channel::TrySendError::Full(msg) => {
                     if let WorkerRequest::Packets {
                         batch: returned,
                         arrivals: returned_arrivals,
+                        ..
                     } = msg
                     {
                         // Count dropped packets, not drop events: a full-channel
@@ -412,6 +422,8 @@ fn pct(v: &mut [u64], p: f64) -> u64 {
 fn log_split(
     worker_id: usize,
     recv: &mut Vec<u64>,
+    kernel: &mut Vec<u64>,
+    chan: &mut Vec<u64>,
     decode: &mut Vec<u64>,
     recv_emit: &mut Vec<u64>,
     stale: &mut Vec<u64>,
@@ -419,9 +431,13 @@ fn log_split(
 ) {
     let n = recv.len();
     log::info!(
-        "SPLIT w{worker_id} n={n} | recv_all p50={}µs p99={}µs | decode p50={}µs p99={}µs | recv_emit p50={}µs p99={}µs | stale p50={}µs p99={}µs | emit p50={}µs p99={}µs",
+        "SPLIT w{worker_id} n={n} | recv_all p50={}µs p99={}µs | kernel p50={}µs p99={}µs | chan p50={}µs p99={}µs | decode p50={}µs p99={}µs | recv_emit p50={}µs p99={}µs | stale p50={}µs p99={}µs | emit p50={}µs p99={}µs",
         pct(recv, 50.0),
         pct(recv, 99.0),
+        pct(kernel, 50.0),
+        pct(kernel, 99.0),
+        pct(chan, 50.0),
+        pct(chan, 99.0),
         pct(decode, 50.0),
         pct(decode, 99.0),
         pct(recv_emit, 50.0),
@@ -432,6 +448,8 @@ fn log_split(
         pct(emit, 99.0),
     );
     recv.clear();
+    kernel.clear();
+    chan.clear();
     decode.clear();
     recv_emit.clear();
     stale.clear();
@@ -451,6 +469,8 @@ fn worker_loop(
     // we can see where recv→emit actually goes. Zero overhead when unset.
     let profile_split = std::env::var("SLIPSTREAM_PROFILE_SPLIT").is_ok();
     let mut split_recv: Vec<u64> = Vec::new();
+    let mut split_kernel: Vec<u64> = Vec::new();
+    let mut split_chan: Vec<u64> = Vec::new();
     let mut split_decode: Vec<u64> = Vec::new();
     let mut split_recv_emit: Vec<u64> = Vec::new();
     let mut split_stale: Vec<u64> = Vec::new();
@@ -469,7 +489,11 @@ fn worker_loop(
         };
 
         match request {
-            WorkerRequest::Packets { batch, arrivals } => {
+            WorkerRequest::Packets {
+                batch,
+                arrivals,
+                route_ns,
+            } => {
                 let arrival_ns = arrivals.iter().copied().max().unwrap_or(0);
                 let t0 = if profile_split { wall_ns() } else { 0 };
                 let results = decoder.process_packets_arrival_multi(&batch, &arrivals);
@@ -482,6 +506,12 @@ fn worker_loop(
                     };
                     if split_recv.len() < 200_000 {
                         split_recv.push(rp);
+                    }
+                    if arrival_ns > 0 && route_ns > arrival_ns && split_kernel.len() < 200_000 {
+                        split_kernel.push((route_ns - arrival_ns) / 1_000);
+                    }
+                    if route_ns > 0 && t0 > route_ns && split_chan.len() < 200_000 {
+                        split_chan.push((t0 - route_ns) / 1_000);
                     }
                     if split_decode.len() < 200_000 {
                         split_decode.push(t1.saturating_sub(t0) / 1_000);
@@ -498,6 +528,8 @@ fn worker_loop(
                         log_split(
                             worker_id,
                             &mut split_recv,
+                            &mut split_kernel,
+                            &mut split_chan,
                             &mut split_decode,
                             &mut split_recv_emit,
                             &mut split_stale,
