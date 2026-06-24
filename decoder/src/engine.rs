@@ -897,6 +897,11 @@ impl ShredDecoder {
                     is_merkle
                 );
 
+                // Recovery can be the first time this slot enters `slots` (coding
+                // shreds arrived before any data shred). Keep `min_slot_tracked` a
+                // true lower bound — else `cleanup_old_slots` short-circuits past a
+                // recovery-created slot older than it and never evicts it.
+                self.min_slot_tracked = self.min_slot_tracked.min(fec_id.slot);
                 let slot_data = self.slots.entry(fec_id.slot).or_default();
 
                 for (position, recovered_erasure_shard) in recovered_shreds {
