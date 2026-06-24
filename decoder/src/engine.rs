@@ -290,6 +290,11 @@ pub struct ShredDecoder {
     /// Per-FEC-set speculative-emit progress: (contiguous data-shred prefix length
     /// already processed, byte offset already emitted). Experimental and opt-in.
     speculative_emitted: AHashMap<FecSetId, (u32, usize)>,
+    /// Per-slot prefix-emit progress for the contiguous data-shred run from index 0
+    /// (spans FEC sets): (prefix length, byte offset already emitted). Unlike
+    /// `speculative_emitted` it needs no coding shred, so it salvages txs from a
+    /// partially-received slot that never completes or recovers. Experimental, opt-in.
+    slot_prefix_emitted: AHashMap<Slot, (u32, usize)>,
     /// Signatures emitted speculatively, per slot. Every other decode path (FEC-set,
     /// cross-FEC join, full-slot) skips these, so a speculatively-emitted tx is never
     /// re-emitted no matter which path later decodes the set. Evicted with the slot.
@@ -340,6 +345,7 @@ impl ShredDecoder {
             pending_join_payloads: AHashMap::with_capacity(slot_capacity),
             unparseable_payloads: AHashMap::with_capacity(slot_capacity),
             speculative_emitted: AHashMap::with_capacity(fec_capacity),
+            slot_prefix_emitted: AHashMap::with_capacity(slot_capacity),
             emitted_sigs: AHashMap::with_capacity(slot_capacity),
             slot_decode_stats: AHashMap::with_capacity(slot_capacity),
             slot_fec_sets_seen: AHashMap::with_capacity(slot_capacity),
@@ -353,6 +359,13 @@ impl ShredDecoder {
     /// measure the boundary-tx loss attributable to the FEC-set short-circuit.
     pub fn set_disable_fec_set_path(&mut self, disabled: bool) {
         self.disable_fec_set_path = disabled;
+    }
+
+    /// Enable/disable speculative prefix emit at runtime (overrides the env-read
+    /// default). Lets the embedded bot opt in without an env var, and lets tests
+    /// exercise the path deterministically.
+    pub fn set_speculative(&mut self, enabled: bool) {
+        self.disable_speculative = !enabled;
     }
 
     pub fn metrics(&self) -> &ShredMetrics {
@@ -626,6 +639,7 @@ impl ShredDecoder {
                     self.process_data_shred_inner(shred_info, arrival);
                     if let Some(fec_id) = spec_fec {
                         let mut spec_out = Vec::new();
+                        self.try_slot_prefix_emit(fec_id.slot, arrival, &mut spec_out);
                         self.try_speculative_emit(fec_id, arrival, &mut spec_out);
                         self.batch_results.append(&mut spec_out);
                     }
@@ -1087,6 +1101,7 @@ impl ShredDecoder {
             return None;
         }
         self.record_decode_result(slot, transactions.len());
+        self.record_emitted(slot, &transactions);
         Some(DecodeResult {
             slot,
             transactions,
@@ -1291,6 +1306,18 @@ impl ShredDecoder {
         (transactions, tx_ends, false)
     }
 
+    /// Record emitted signatures so every other decode path dedups against them.
+    /// `emitted_sigs` is the single cross-path truth: both speculative and completion
+    /// paths record here, so the slot-wide prefix can never re-emit a tx a completion
+    /// path already delivered — the cause of the duplicate storm if completion only
+    /// filtered without recording.
+    fn record_emitted(&mut self, slot: Slot, txs: &[DecodedTransaction]) {
+        let seen = self.emitted_sigs.entry(slot).or_default();
+        for tx in txs {
+            seen.insert(tx.signature.clone());
+        }
+    }
+
     /// Drop txs already emitted speculatively for `slot`, so no later path re-emits
     /// them. Path-agnostic dedup keyed on signature (handles every decode path).
     fn skip_speculative(
@@ -1379,6 +1406,70 @@ impl ShredDecoder {
         self.record_decode_result(fec_id.slot, new_txs.len());
         out.push(DecodeResult {
             slot: fec_id.slot,
+            transactions: new_txs,
+            first_seen_ns: arrival_ns,
+        });
+    }
+
+    /// Emit complete txs from the slot's contiguous data-shred prefix (index 0
+    /// onward, spanning FEC-set boundaries), even when no FEC set completes or
+    /// recovers. Parses only up to the first missing shred; the straddler tx at the
+    /// hole is left for the full decode. Dedups via `emitted_sigs`, so the FEC-set /
+    /// full-slot / cross-join paths never re-emit what this delivered early. This is
+    /// what salvages txs from a partially-received slot the other paths yield 0 from.
+    fn try_slot_prefix_emit(&mut self, slot: Slot, arrival_ns: u64, out: &mut Vec<DecodeResult>) {
+        if self.decoded_slots.contains(&slot) {
+            return;
+        }
+        let (prev_len, prev_offset) = self
+            .slot_prefix_emitted
+            .get(&slot)
+            .copied()
+            .unwrap_or((0, 0));
+
+        let slot_data = match self.slots.get(&slot) {
+            Some(s) => s,
+            None => return,
+        };
+        let mut prefix_len = 0u32;
+        while slot_data.shreds.contains_key(&prefix_len) {
+            prefix_len += 1;
+        }
+        if prefix_len <= prev_len {
+            return; // no new contiguous shred from index 0 → nothing to re-parse
+        }
+
+        let mut payload = BytesMut::with_capacity(prefix_len as usize * AVG_PAYLOAD_SIZE);
+        for i in 0..prefix_len {
+            match slot_data.shreds.get(&i) {
+                Some(shred) => payload.extend_from_slice(&shred.payload),
+                None => return,
+            }
+        }
+        let payload = payload.freeze();
+
+        let (txs, ends, _truncated) = self.extract_transactions_with_offsets(&payload);
+        let mut new_txs = Vec::new();
+        let mut new_offset = prev_offset;
+        for (tx, end) in txs.into_iter().zip(ends) {
+            if end > prev_offset {
+                new_offset = end;
+                new_txs.push(tx);
+            }
+        }
+        self.slot_prefix_emitted
+            .insert(slot, (prefix_len, new_offset));
+        let new_txs = self.skip_speculative(slot, new_txs);
+        if new_txs.is_empty() {
+            return;
+        }
+        let seen = self.emitted_sigs.entry(slot).or_default();
+        for tx in &new_txs {
+            seen.insert(tx.signature.clone());
+        }
+        self.record_decode_result(slot, new_txs.len());
+        out.push(DecodeResult {
+            slot,
             transactions: new_txs,
             first_seen_ns: arrival_ns,
         });
@@ -1538,6 +1629,7 @@ impl ShredDecoder {
         let emit_txs = self.skip_speculative(fec_id.slot, transactions);
         if !emit_txs.is_empty() {
             self.record_decode_result(fec_id.slot, emit_txs.len());
+            self.record_emitted(fec_id.slot, &emit_txs);
             out.push(DecodeResult {
                 slot: fec_id.slot,
                 transactions: emit_txs,
@@ -1667,6 +1759,7 @@ impl ShredDecoder {
         self.fec_decoded_slots.insert(successor_id.slot);
         self.slot_stats_mut(successor_id.slot).cross_fec_results += 1;
         self.record_decode_result(successor_id.slot, new_txs.len());
+        self.record_emitted(successor_id.slot, &new_txs);
 
         debug!(
             "Cross-FEC join slot {} fec_set {}: +{} txs from {}-byte splice",
@@ -1747,6 +1840,8 @@ impl ShredDecoder {
             .retain(|fec_id, _| fec_id.slot >= threshold);
         self.speculative_emitted
             .retain(|fec_id, _| fec_id.slot >= threshold);
+        self.slot_prefix_emitted
+            .retain(|slot, _| *slot >= threshold);
         self.emitted_sigs.retain(|slot, _| *slot >= threshold);
 
         self.min_slot_tracked = self.slots.keys().copied().min().unwrap_or(Slot::MAX);
@@ -2331,5 +2426,55 @@ mod tests {
         let results = decoder.process_packets_arrival(std::slice::from_ref(&shred1), t_complete);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].first_seen_ns, t_complete);
+    }
+
+    fn minimal_legacy_tx(signature_byte: u8) -> Vec<u8> {
+        let mut tx = Vec::new();
+        tx.push(1); // one signature
+        tx.extend_from_slice(&[signature_byte; 64]);
+        tx.extend_from_slice(&[1, 0, 0]); // legacy message header
+        tx.push(1); // one account key
+        tx.extend_from_slice(&[2u8; 32]);
+        tx.extend_from_slice(&[3u8; 32]); // recent blockhash
+        tx.push(0); // no instructions
+        tx
+    }
+
+    fn one_tx_entry_payload(tx: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u64.to_le_bytes()); // one entry in chunk
+        payload.extend_from_slice(&0u64.to_le_bytes()); // num_hashes
+        payload.extend_from_slice(&[0u8; 32]); // entry hash
+        payload.extend_from_slice(&1u64.to_le_bytes()); // one tx
+        payload.extend_from_slice(tx);
+        payload
+    }
+
+    #[test]
+    fn slot_prefix_emits_txs_from_partial_unrecovered_slot() {
+        let tx = minimal_legacy_tx(7);
+        let payload = one_tx_entry_payload(&tx);
+        let split = payload.len() / 2;
+        // Two data shreds carrying one tx split across them. Neither is the last
+        // shred and there is no coding shred, so the FEC set never completes/recovers
+        // and the slot never fully decodes — only the contiguous prefix is usable.
+        let shred0 = legacy_data_shred(500, 0, false, &payload[..split]);
+        let shred1 = legacy_data_shred(500, 1, false, &payload[split..]);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(true);
+        assert!(
+            decoder
+                .process_packets_arrival(std::slice::from_ref(&shred0), 1_000)
+                .iter()
+                .all(|r| r.transactions.is_empty()),
+            "partial first shred has no complete tx yet"
+        );
+        let results = decoder.process_packets_arrival(std::slice::from_ref(&shred1), 2_000);
+        let txs: usize = results.iter().map(|r| r.transactions.len()).sum();
+        assert_eq!(
+            txs, 1,
+            "prefix tx must emit from a partial, unrecovered slot"
+        );
     }
 }
