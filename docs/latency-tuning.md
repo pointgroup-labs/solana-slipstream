@@ -1,9 +1,9 @@
 # Latency Tuning (Linux target)
 
-This runbook covers the latency work that **cannot be done or verified on a
-macOS dev box**: the OS-level scheduler isolation that removes the tail, and
-AF_XDP ingest that removes NIC-stack jitter. Apply it on the production Linux
-host and measure with the built-in loopback bench.
+This runbook separates the measured median lever from tail/backlog cleanup. The
+median path is dominated by waiting for enough shred bytes to parse a tx; CPU and
+recv-path tuning mostly affect p99 and overload behavior. Apply Linux-only
+tuning on the production host and measure with the built-in live bench.
 
 ## What we already know (measured)
 
@@ -18,13 +18,21 @@ listener `forwarded/received=99.99%`, `worker_drops=0`, FEC `success=100%`).
 recv→emit is stamped at `GrpcEmitter::emit` entry (excludes proto/broadcast); use
 `CallbackEmitter` for true in-process end-to-end.
 
-Two latency hypotheses were tested against the live box and **refuted** — do not
+Three latency hypotheses were tested against the live box and **refuted** — do not
 re-attempt: (1) raising `SO_BUSY_POLL` *regresses* without core isolation (the box
 already busy-polls at `net.core.busy_read=50`; a 250µs per-socket budget made it
 p50 67→89µs, p99 →600–986µs — spinning receivers starve the decode workers, so
 busy-poll is a *complement* to dedicated cores, not a standalone lever); (2)
 run-to-completion is not the tail (loopback A/B + review) and loses slot-partitioned
-parallelism.
+parallelism; (3) worker-core isolation did not move median latency in matched
+live A/B runs. The split showed roughly 11µs kernel wait, 2µs channel hop, and
+~40µs FEC-set completion wait, so CPU placement is not the median bottleneck.
+
+The only code-side lever that can beat the ~40µs FEC-set byte-arrival wait is
+emitting a transaction before the full set completes. That path is speculative and
+disabled by default: enable it only with `SLIPSTREAM_SPECULATIVE=1` after
+`--profile-decoder` proves `dup_sigs=0` and no tx-count inflation on the target
+feed. `SLIPSTREAM_NO_SPECULATIVE=1` remains a hard kill switch.
 
 **Loopback (dev) baseline:**
 
@@ -71,9 +79,10 @@ risk. Most of the scheduler-contention win needs no reboot:
 Only `nohz_full`/`isolcpus`/`rcu_nocbs` (Tier 1) need a reboot; they add the
 last-mile timer-tick jitter on top of what `chrt`/`cpuset` already remove.
 
-## Tier 1 — Core isolation (kills the scheduler tail)
+## Tier 1 — Core isolation (tail/backlog tool)
 
-This is the highest-impact step and directly fixes the spikes we measured.
+Use this only for p99/backlog control. Matched live A/B did not show a reliable
+median win because the median is gated by FEC-set byte arrival, not worker CPU.
 
 ### Kernel command line
 
@@ -149,24 +158,25 @@ ethtool -G <iface> rx 4096
 systemctl stop irqbalance && systemctl disable irqbalance
 ```
 
-Also raise the socket receive buffer ceiling (the listener already requests 8 MB
-via `SO_RCVBUF`, but the kernel caps it):
+Also raise the socket receive buffer ceiling (the listener requests 16 MB via
+`SO_RCVBUF` on a best-effort basis, but the kernel caps it):
 
 ```bash
 sysctl -w net.core.rmem_max=16777216
 ```
 
 With Tier 1 + 2, the standard `recvmmsg` path should give you a clean real-NIC
-number. **Measure here before reaching for AF_XDP** — isolation alone may be
-enough.
+tail number. **Measure here before reaching for AF_XDP** — it removes socket-stack
+wait, not the FEC-set byte-arrival wait that dominates median latency.
 
 ---
 
 ## Tier 3 — AF_XDP ingest (removes kernel-stack jitter)
 
 AF_XDP delivers frames to userspace with near-zero copy, bypassing the kernel UDP
-stack (softirq → socket buffer → `recvmmsg` copy), which is tens of µs and jittery.
-This is the last lever after isolation.
+stack (softirq → socket buffer → `recvmmsg` copy). Treat it as a p99/backlog lever:
+it can remove kernel socket wait, but it cannot deliver a tx before the required
+shred bytes arrive.
 
 > **⚠️ RUNTIME UNVERIFIED.** `server/src/afxdp.rs` is compile- and clippy-clean on
 > Linux under `--features afxdp` (verified on real Linux; a Codex review also
@@ -227,10 +237,12 @@ in `server/src/main.rs`.
 
 ## Order of operations
 
-0. Tier 0 (reboot-free: `chrt -f 1`, then `cpuset`) — modest but free; bank it before any reboot.
-1. Tier 1 (core isolation, **reboot**) + re-run the bench. The last-mile tail.
-2. Tier 2 (NIC/IRQ alignment) + re-measure on real NIC via `recvmmsg`.
-3. Only if you still need lower: Tier 3 (AF_XDP), measured against the same bench.
+0. Keep default delivery correctness first. Test speculative emit only as an opt-in
+   replay/live A/B with `SLIPSTREAM_SPECULATIVE=1`; require `dup_sigs=0` and a
+   matching tx count before considering production use.
+1. Add/race faster shred sources if byte-arrival wait still dominates.
+2. Tier 0/Tier 1/Tier 2 for p99/backlog cleanup, measured on real NIC via `recvmmsg`.
+3. Only if tail/backlog still needs lower: Tier 3 (AF_XDP), measured against the same bench.
 
-Do **not** reach for AF_XDP before Tiers 1–2 — isolation is the proven fix for what
-we actually measured; AF_XDP is the deeper, more invasive lever.
+Do **not** expect AF_XDP or core isolation to beat the median FEC-set completion
+wait. For median delivery, emit before completion or receive the missing bytes earlier.
