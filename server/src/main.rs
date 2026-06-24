@@ -781,27 +781,41 @@ fn run_profile_decoder(pcap_path: &str, secs: u64) -> anyhow::Result<()> {
     // entire FEC + extract path, producing a meaningless flame graph.
     let mut sink = 0u64;
 
+    let mut dup_sigs = 0u64;
+    let mut pass_txs = 0u64;
     while Instant::now() < deadline {
         let mut decoder = ShredDecoder::new();
         let arrival = now_ns();
         let chunk = packets.chunks(32);
+        // Per-pass signature set: catches any tx delivered twice within a pass.
+        let mut seen = std::collections::HashSet::new();
+        let mut this_pass = 0u64;
         for batch in chunk {
             let results = decoder.process_packets_arrival(batch, arrival);
             sink = sink.wrapping_add(results.len() as u64);
             for r in results {
                 sink = sink.wrapping_add(r.transactions.len() as u64);
                 total_txs += r.transactions.len() as u64;
+                this_pass += r.transactions.len() as u64;
+                for tx in &r.transactions {
+                    if !seen.insert(tx.signature.clone()) {
+                        dup_sigs += 1;
+                    }
+                }
             }
         }
+        pass_txs = this_pass;
         passes += 1;
     }
 
     std::hint::black_box(sink);
     info!(
-        "profiled: {} passes, {} txs decoded in {:.2?}",
+        "profiled: {} passes, {} txs decoded in {:.2?} | per_pass={} dup_sigs={}",
         passes,
         total_txs,
-        Duration::from_secs(secs)
+        Duration::from_secs(secs),
+        pass_txs,
+        dup_sigs,
     );
     Ok(())
 }
