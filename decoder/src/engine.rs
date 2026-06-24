@@ -268,15 +268,15 @@ pub struct ShredDecoder {
     /// case). Cleared on slot eviction.
     unparseable_payloads: AHashMap<FecSetId, Bytes>,
     /// Per-FEC-set speculative-emit progress: (contiguous data-shred prefix length
-    /// already processed, byte offset already emitted) — lets prefix txs emit before
-    /// the completing shred lands without re-emitting as the prefix grows. Evicted.
+    /// already processed, byte offset already emitted). Experimental and opt-in.
     speculative_emitted: AHashMap<FecSetId, (u32, usize)>,
     /// Signatures emitted speculatively, per slot. Every other decode path (FEC-set,
     /// cross-FEC join, full-slot) skips these, so a speculatively-emitted tx is never
     /// re-emitted no matter which path later decodes the set. Evicted with the slot.
     emitted_sigs: AHashMap<Slot, AHashSet<Bytes>>,
-    /// `SLIPSTREAM_NO_SPECULATIVE` disables speculative per-tx emit so an A/B can
-    /// isolate its live-feed latency effect against the FEC-set/full-slot baseline.
+    /// Speculative per-tx emit is experimental and disabled by default. Enable only
+    /// with `SLIPSTREAM_SPECULATIVE=1` after replay proves `dup_sigs=0` and no tx
+    /// count inflation. `SLIPSTREAM_NO_SPECULATIVE=1` remains a hard kill switch.
     disable_speculative: bool,
 }
 
@@ -319,7 +319,8 @@ impl ShredDecoder {
             unparseable_payloads: AHashMap::with_capacity(slot_capacity),
             speculative_emitted: AHashMap::with_capacity(fec_capacity),
             emitted_sigs: AHashMap::with_capacity(slot_capacity),
-            disable_speculative: std::env::var("SLIPSTREAM_NO_SPECULATIVE").is_ok(),
+            disable_speculative: std::env::var("SLIPSTREAM_NO_SPECULATIVE").is_ok()
+                || std::env::var("SLIPSTREAM_SPECULATIVE").is_err(),
         }
     }
 
@@ -1207,12 +1208,9 @@ impl ShredDecoder {
     }
 
     /// Speculatively emit a FEC set's transactions from its contiguous data-shred
-    /// prefix, before the completing shred arrives — so early txs don't wait behind
-    /// a burst-backlogged tail shred. Re-parses the prefix from the start only when
-    /// it grows (bounded by shred count), emits txs past the last-emitted byte
-    /// offset, and records progress so the full decode dedups against it. The
-    /// boundary straddler tx is never emitted here (the parser truncates at the
-    /// prefix end); it is recovered by the full decode / cross-FEC join.
+    /// prefix, before the completing shred arrives. This is experimental and
+    /// opt-in because a FEC prefix is not a structural proof that the parser is at
+    /// an entry boundary; replay must show `dup_sigs=0` and no tx-count inflation.
     fn try_speculative_emit(
         &mut self,
         fec_id: FecSetId,
@@ -1270,6 +1268,7 @@ impl ShredDecoder {
         }
         self.speculative_emitted
             .insert(fec_id, (prefix_len, new_offset));
+        let new_txs = self.skip_speculative(fec_id.slot, new_txs);
         if new_txs.is_empty() {
             return;
         }
