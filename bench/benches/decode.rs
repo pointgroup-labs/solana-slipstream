@@ -49,6 +49,65 @@ fn synth_shred_header(slot: u64) -> Bytes {
     Bytes::from(buf)
 }
 
+fn synth_legacy_data_shred(slot: u64, index: u32, complete: bool, payload: &[u8]) -> Bytes {
+    const SIZE_OF_DATA_SHRED_HEADERS: usize = 88;
+    const OFFSET_OF_SHRED_VARIANT: usize = 64;
+    const OFFSET_OF_SHRED_SLOT: usize = 65;
+    const OFFSET_OF_SHRED_INDEX: usize = 73;
+    const OFFSET_OF_FEC_SET_INDEX: usize = 79;
+    const OFFSET_OF_FLAGS: usize = 85;
+    const OFFSET_OF_SIZE: usize = 86;
+    const VARIANT_LEGACY_DATA: u8 = 0xA5;
+    const DATA_COMPLETE_FLAG: u8 = 0x40;
+
+    let size = SIZE_OF_DATA_SHRED_HEADERS + payload.len();
+    let mut shred = vec![0u8; size];
+    shred[OFFSET_OF_SHRED_VARIANT] = VARIANT_LEGACY_DATA;
+    shred[OFFSET_OF_SHRED_SLOT..OFFSET_OF_SHRED_SLOT + 8].copy_from_slice(&slot.to_le_bytes());
+    shred[OFFSET_OF_SHRED_INDEX..OFFSET_OF_SHRED_INDEX + 4].copy_from_slice(&index.to_le_bytes());
+    shred[OFFSET_OF_FEC_SET_INDEX..OFFSET_OF_FEC_SET_INDEX + 4]
+        .copy_from_slice(&(index & !31).to_le_bytes());
+    shred[OFFSET_OF_FLAGS] = if complete { DATA_COMPLETE_FLAG } else { 0 };
+    shred[OFFSET_OF_SIZE..OFFSET_OF_SIZE + 2].copy_from_slice(&(size as u16).to_le_bytes());
+    shred[SIZE_OF_DATA_SHRED_HEADERS..].copy_from_slice(payload);
+    Bytes::from(shred)
+}
+
+fn synth_minimal_legacy_tx(signature_byte: u8, num_keys: usize) -> Vec<u8> {
+    let mut tx = Vec::with_capacity(1 + 64 + 3 + 1 + num_keys * 32 + 32 + 1);
+    tx.push(1); // one signature
+    tx.extend_from_slice(&[signature_byte; 64]);
+    tx.extend_from_slice(&[1, 0, 0]); // legacy message header
+    assert!(num_keys < 128);
+    tx.push(num_keys as u8);
+    for key in 0..num_keys {
+        tx.extend_from_slice(&[(key & 0xff) as u8; 32]);
+    }
+    tx.extend_from_slice(&[3u8; 32]); // recent blockhash
+    tx.push(0); // no instructions
+    tx
+}
+
+fn synth_one_tx_entry_payload(tx: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(8 + 8 + 32 + 8 + tx.len());
+    payload.extend_from_slice(&1u64.to_le_bytes()); // one entry in chunk
+    payload.extend_from_slice(&0u64.to_le_bytes()); // num_hashes
+    payload.extend_from_slice(&[0u8; 32]); // entry hash
+    payload.extend_from_slice(&1u64.to_le_bytes()); // one tx
+    payload.extend_from_slice(tx);
+    payload
+}
+
+fn synth_prefix_slot_shreds(count: usize, num_keys: usize) -> Vec<Bytes> {
+    (0..count)
+        .map(|i| {
+            let tx = synth_minimal_legacy_tx(i as u8, num_keys);
+            let payload = synth_one_tx_entry_payload(&tx);
+            synth_legacy_data_shred(SYNTH_SLOT + 10, i as u32, false, &payload)
+        })
+        .collect()
+}
+
 fn bench_batch_detect(c: &mut Criterion) {
     let packet = synth_batch_packet(50);
 
@@ -225,6 +284,102 @@ fn bench_batch_throughput_real(c: &mut Criterion) {
             for s in &shreds {
                 let _ = std::hint::black_box(RefShred::new_from_serialized_shred(s.clone()));
             }
+        });
+    });
+    group.finish();
+}
+
+// Same real fixture, but split by the actual Slipstream production knobs.
+// This is the useful decoder-cost view for embedded bot integration:
+// - `default_packets` includes batch/gateway detection + defensive copy.
+// - `compact_raw_shreds` is what listener/AF_XDP paths use after right-sizing
+//   datagrams and knowing the source only sends raw shreds.
+fn bench_slipstream_decode_modes_real(c: &mut Criterion) {
+    let shreds: Vec<Bytes> = load_real_shreds()
+        .into_iter()
+        .filter(|s| s.len() >= 88)
+        .collect();
+    let arrivals = vec![0u64; shreds.len()];
+
+    let mut group = c.benchmark_group("slipstream_decode_modes_real");
+    group.throughput(Throughput::Elements(shreds.len() as u64));
+    group.bench_function("default_packets", |b| {
+        b.iter(|| {
+            let mut decoder = ShredDecoder::new();
+            std::hint::black_box(decoder.process_packets_arrival_multi(
+                std::hint::black_box(&shreds),
+                std::hint::black_box(&arrivals),
+            ));
+        });
+    });
+    group.bench_function("raw_shreds", |b| {
+        b.iter(|| {
+            let mut decoder = ShredDecoder::new();
+            std::hint::black_box(decoder.process_shreds_arrival_multi(
+                std::hint::black_box(&shreds),
+                std::hint::black_box(&arrivals),
+            ));
+        });
+    });
+    group.bench_function("compact_raw_shreds", |b| {
+        b.iter(|| {
+            let mut decoder = ShredDecoder::new();
+            std::hint::black_box(decoder.process_compact_shreds_arrival_multi(
+                std::hint::black_box(&shreds),
+                std::hint::black_box(&arrivals),
+            ));
+        });
+    });
+    group.finish();
+}
+
+// Directly times the speculative slot-prefix parser. This is not a Solana-ledger
+// comparison: ledger has no equivalent pre-FEC tx delivery path. The useful A/B
+// is the incremental decoder cost with speculation off vs on, on valid raw data
+// shreds that never form a complete FEC set or full slot.
+fn bench_speculative_prefix(c: &mut Criterion) {
+    let shreds = synth_prefix_slot_shreds(64, 8);
+    let arrivals = vec![0u64; shreds.len()];
+
+    let mut group = c.benchmark_group("speculative_prefix");
+    group.throughput(Throughput::Elements(shreds.len() as u64));
+    group.bench_function("off_compact_raw", |b| {
+        b.iter(|| {
+            let mut decoder = ShredDecoder::new();
+            decoder.set_speculative(false);
+            std::hint::black_box(decoder.process_compact_shreds_arrival_multi(
+                std::hint::black_box(&shreds),
+                std::hint::black_box(&arrivals),
+            ));
+        });
+    });
+    group.bench_function("on_compact_raw_batch", |b| {
+        b.iter(|| {
+            let mut decoder = ShredDecoder::new();
+            decoder.set_speculative(true);
+            let results = decoder.process_compact_shreds_arrival_multi(
+                std::hint::black_box(&shreds),
+                std::hint::black_box(&arrivals),
+            );
+            let txs: usize = results.iter().map(|r| r.transactions.len()).sum();
+            std::hint::black_box(txs);
+        });
+    });
+    group.bench_function("on_compact_raw_incremental", |b| {
+        b.iter(|| {
+            let mut decoder = ShredDecoder::new();
+            decoder.set_speculative(true);
+            let mut txs = 0usize;
+            for shred in &shreds {
+                let one = std::slice::from_ref(shred);
+                let arrivals = [0u64];
+                let results = decoder.process_compact_shreds_arrival_multi(
+                    std::hint::black_box(one),
+                    std::hint::black_box(&arrivals),
+                );
+                txs += results.iter().map(|r| r.transactions.len()).sum::<usize>();
+            }
+            std::hint::black_box(txs);
         });
     });
     group.finish();
@@ -491,6 +646,8 @@ criterion_group!(
     bench_extract_slot_real,
     bench_parse_shred_real,
     bench_batch_throughput_real,
+    bench_slipstream_decode_modes_real,
+    bench_speculative_prefix,
     bench_parse_header_real,
     bench_parse_tx_real,
     bench_reject_garbage,
