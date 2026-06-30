@@ -24,6 +24,8 @@ The `bench/` crate exists so that `solana-ledger = "4.0"` (which gates its publi
 | `parse_tx_real/{legacy_3_keys, legacy_32_keys, v0_32_keys_4_lookups}` | Times `parse_transaction_fast` on synthesized minimum-valid txs at three widths: system-program-class (3 keys), Jupiter-class (32 keys), MEV-class (32 keys + 4 ATL lookups). Isolates per-account-key `Bytes::slice` cost. No solana-ledger counterpart — solana-ledger materializes `Pubkey` arrays, not zero-copy slices. |
 | `parse_shred_real/{slipstream_process_packets, solana_ledger_new_from_serialized}` | slipstream's full ingest pipeline (parse + FEC + dedup + slot bookkeeping) and solana-ledger's bare constructor on the same input. Recorded separately for reproducibility; **not a head-to-head** — the two sides do drastically different amounts of work. Use `parse_header_real` for the fair comparison. |
 | `batch_throughput_real/{slipstream_batch, solana_ledger_loop}` | Throughput across 100 real shreds in one call (slipstream's intended workload) and solana-ledger's per-shred constructor in a loop on the same input. Same caveat as `parse_shred_real` — not a head-to-head. |
+| `slipstream_decode_modes_real/{default_packets, raw_shreds, compact_raw_shreds}` | Same real fixture through Slipstream only, split by production knobs. Shows batch-detect and defensive-copy cost separately from core decoder/FEC bookkeeping. |
+| `speculative_prefix/{off_compact_raw, on_compact_raw_batch, on_compact_raw_incremental}` | Direct A/B of the speculative-prefix path (`set_speculative`) on valid partial raw data shreds. There is no solana-ledger counterpart because ledger has no pre-FEC tx-emission path. |
 | `reject_garbage/1024_undersized`   | DoS-resistance proxy: how fast can the decoder reject 1024 malformed packets in a batch. Not real decoding throughput. |
 | `pcap_replay/process_packets`      | Optional. Reads a pcap, extracts UDP payloads (Ethernet / LINUX_SLL / LINUX_SLL2), and replays them through `ShredDecoder::process_packets` in 64-packet chunks. |
 | `--profile-decoder`                | Sustained tight-loop pcap replay through `process_packets_arrival`, single-threaded, no listener/channel/gRPC. Feed to `cargo flamegraph` or `sample` to profile the decoder core in isolation. See [docs/latency-tuning.md](docs/latency-tuning.md). |
@@ -33,7 +35,7 @@ The `bench/` crate exists so that `solana-ledger = "4.0"` (which gates its publi
 - **End-to-end UDP → gRPC latency.** Requires live infrastructure; see "Tier 2" below. The `bench --bind` mode measures the full software pipeline (recv → decode → emit) with kernel `SO_TIMESTAMPNS` accuracy on a real NIC (`bench --pcap` does it over loopback); the `--profile-decoder` mode isolates the decoder core for profiling.
 - **FEC recovery throughput.** The recovery path is exercised by the optional pcap bench, but not as an isolated microbench — synthesizing a valid coding shred wire format from outside the crate would require duplicating the validator's emit code. solana-ledger's `shred::merkle::recover` is also not directly comparable: it's a free function over pre-parsed shreds, while slipstream's `FecSet::try_recover_with_cache` owns the cache and the parse. The underlying Reed-Solomon backend is `sia_reed_solomon`, which selects SIMD at runtime via CPUID / HWCAP — AVX2 + GFNI on x86_64 server CPUs, NEON on aarch64 (Apple Silicon, Graviton). No build features required. The `parallel` (rayon) feature is **disabled** — each decode worker is pinned to one core, so rayon's park/unpark cycle for ~1KB shards costs more than the parallelism saves.
 - **Single-shred parse.** Slipstream has no public single-shred parse entry point that maps to `Shred::new_from_serialized_shred`; its closest equivalent (`ShredDecoder::process_packets`) does dispatch + FEC + dedup, not raw parse.
-- **Full transaction extraction.** The batch microbenches use `entry_type=0` (hash-only) so no transaction body is parsed. Synthesizing valid bincode-encoded transactions in v0/legacy form is the same wall as the coding-shred one.
+- **Full transaction extraction from real slots.** `parse_tx_real` and `speculative_prefix` use minimum-valid synthetic transaction bytes so parser costs are visible and stable. They do not replace replay/live validation on real slot traffic.
 - **Multi-core scaling.** All benches are single-threaded. The `parallel::ParallelDecoder` worker pool sits above `ShredDecoder` and is measured separately by the binary's `METRICS` log.
 
 ## Bench profile
@@ -107,6 +109,12 @@ parse_shred_real/slipstream              415.8 µs/100  (~4.16 µs/shred, ~241 K
 parse_shred_real/solana_ledger             632.7 ns/100  (~6.33 ns/shred, ~158 Melem/s)
 batch_throughput_real/slipstream         355.6 µs/100  (~3.56 µs/shred, ~281 Kelem/s)
 batch_throughput_real/solana_ledger        630.5 ns/100  (~6.31 ns/shred, ~159 Melem/s)
+slipstream_decode_modes/default_packets  ~358 µs/100   (~3.58 µs/shred, ~280 Kelem/s)
+slipstream_decode_modes/raw_shreds       ~357 µs/100   (~3.57 µs/shred, ~280 Kelem/s)
+slipstream_decode_modes/compact_raw      ~349 µs/100   (~3.49 µs/shred, ~286 Kelem/s)
+speculative_prefix/off_compact_raw       ~5.69 µs/64   (~89 ns/shred, no tx emit)
+speculative_prefix/on_compact_raw_batch  ~41.6 µs/64   (~650 ns/shred, 64 txs emitted)
+speculative_prefix/on_compact_raw_incr   ~46.0 µs/64   (~718 ns/shred, 64 txs emitted)
 reject_garbage/1024_undersized           6.05 µs        (~165 Melem/s)
 ```
 
@@ -196,7 +204,7 @@ The reference-numbers block above also reports `parse_shred_real/solana_ledger` 
 ### Run it
 
 ```bash
-cargo bench -p slipstream-bench -- --quick "(extract_slot_compare|extract_slot_real|parse_header_real|parse_tx_real|parse_shred_real|batch_throughput_real)"
+cargo bench -p slipstream-bench -- --quick "(extract_slot_compare|extract_slot_real|parse_header_real|parse_tx_real|parse_shred_real|batch_throughput_real|slipstream_decode_modes_real|speculative_prefix)"
 ```
 
 ## Decoder profiling

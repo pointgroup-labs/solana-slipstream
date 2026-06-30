@@ -14,12 +14,12 @@ cargo run --release -p solana-slipstream --bin solana_slipstream -- \
 ```
 
 - **`dup_sigs` must be 0** — non-zero means a dedup bug (a tx emitted twice). Hard gate.
-- `per_pass` = unique txs per replay pass. Baseline (speculative off) for
-  `tmp/shreds1.pcap` is **40,400**.
-- Test the salvage path too:
-  `SLIPSTREAM_SPECULATIVE=1 cargo run … --profile-decoder …` → expect
-  **40,437 / dup_sigs=0** (the +37 are prefix txs recovered from partial sets).
-  Any change must keep `dup_sigs=0`.
+- `per_pass` = unique txs per replay pass. Default (speculative on) for
+  `tmp/shreds1.pcap` is **40,437** — the +37 over the completion-only baseline are
+  prefix txs salvaged from partial/never-completing sets.
+- A/B the completion-only baseline with
+  `SLIPSTREAM_NO_SPECULATIVE=1 cargo run … --profile-decoder …` → expect
+  **40,400 / dup_sigs=0**. Any change must keep `dup_sigs=0`.
 
 ## 2. CI gate (must pass before commit/push)
 
@@ -65,8 +65,7 @@ How to read it:
 
 | Var | Effect |
 |---|---|
-| `SLIPSTREAM_SPECULATIVE=1` | Emit prefix txs early + salvage partial/unrecovered sets. Off by default (O(N²) cost). |
-| `SLIPSTREAM_NO_SPECULATIVE=1` | Hard kill switch (overrides the above). |
+| `SLIPSTREAM_NO_SPECULATIVE=1` | Kill switch for the speculative-prefix path (on by default; O(N) streaming parser). Falls back to completion-only emit. |
 | `SLIPSTREAM_RACE_SOURCES=1` | First-arrival dedup across sources. No-op with one source — needs 2+ `[[shred_sources]]`. |
 | `SLIPSTREAM_RACE_FULL_FINGERPRINT=1` | Race mismatch check hashes the full packet (else edges+len). Off = lower CPU. |
 | `RAW_SHREDS_ONLY=1` | Skip gateway batch-format detection. Only for pure raw-shred feeds (Jito/UDP/DoubleZero). |

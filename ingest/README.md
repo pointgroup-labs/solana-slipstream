@@ -290,8 +290,8 @@ queue steering are still operator setup.
   extra work per shred. Enable only for duplicate feeds.
 - Non-shred gateway batch packets are forwarded unchanged and are not race-deduped.
 - Full worker channels drop sub-batches and increment `ListenerMetrics::dropped`.
-- Transaction-level speculative emit is handled by the decoder and remains gated
-  by `SLIPSTREAM_SPECULATIVE=1`.
+- Transaction-level speculative emit is handled by the decoder, on by default
+  (disable with `SLIPSTREAM_NO_SPECULATIVE=1`).
 
 ## Integration Checklist
 

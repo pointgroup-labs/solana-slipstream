@@ -29,10 +29,10 @@ live A/B runs. The split showed roughly 11µs kernel wait, 2µs channel hop, and
 ~40µs FEC-set completion wait, so CPU placement is not the median bottleneck.
 
 The only code-side lever that can beat the ~40µs FEC-set byte-arrival wait is
-emitting a transaction before the full set completes. That path is speculative and
-disabled by default: enable it only with `SLIPSTREAM_SPECULATIVE=1` after
-`--profile-decoder` proves `dup_sigs=0` and no tx-count inflation on the target
-feed. `SLIPSTREAM_NO_SPECULATIVE=1` remains a hard kill switch.
+emitting a transaction before the full set completes. That speculative-prefix path
+is **on by default**: replay over a full capture proved `dup_sigs=0` and zero loss
+versus the completion paths, while recovering extra real txs from partial
+(never-completing) tail slots. `SLIPSTREAM_NO_SPECULATIVE=1` is the kill switch.
 
 **Loopback (dev) baseline:**
 
@@ -237,9 +237,9 @@ in `server/src/main.rs`.
 
 ## Order of operations
 
-0. Keep default delivery correctness first. Test speculative emit only as an opt-in
-   replay/live A/B with `SLIPSTREAM_SPECULATIVE=1`; require `dup_sigs=0` and a
-   matching tx count before considering production use.
+0. Speculative emit is on by default (`dup_sigs=0`, no loss vs completion paths in
+   replay). Disable with `SLIPSTREAM_NO_SPECULATIVE=1` to A/B against the
+   completion-only baseline if you suspect a feed-specific regression.
 1. Add/race faster shred sources if byte-arrival wait still dominates.
 2. Tier 0/Tier 1/Tier 2 for p99/backlog cleanup, measured on real NIC via `recvmmsg`.
 3. Only if tail/backlog still needs lower: Tier 3 (AF_XDP), measured against the same bench.
