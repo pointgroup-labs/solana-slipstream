@@ -90,7 +90,6 @@ struct ShredInfo {
     slot: Slot,
     index: u32,
     fec_set_index: u32,
-    is_data_complete: bool,
     is_last_in_slot: bool,
     /// Data portion only (after headers).
     payload: Bytes,
@@ -324,7 +323,6 @@ fn parse_shred(data: Bytes, storage: ShredStorage) -> ParseResult {
     };
 
     let flags = data[OFFSET_OF_FLAGS];
-    let is_data_complete = (flags & DATA_COMPLETE_FLAG) != 0;
     // LAST_IN_SLOT requires both bits (0xC0) to be set.
     let is_last_in_slot = (flags & LAST_IN_SLOT_FLAG) == LAST_IN_SLOT_FLAG;
 
@@ -356,7 +354,6 @@ fn parse_shred(data: Bytes, storage: ShredStorage) -> ParseResult {
         slot,
         index,
         fec_set_index,
-        is_data_complete,
         is_last_in_slot,
         payload,
         raw_data,
@@ -446,9 +443,10 @@ pub struct ShredDecoder {
     emitted_sigs: AHashMap<Slot, AHashSet<Bytes>>,
     slot_decode_stats: AHashMap<Slot, SlotDecodeStats>,
     slot_fec_sets_seen: AHashMap<Slot, AHashSet<u32>>,
-    /// Speculative per-tx emit is experimental and disabled by default. Enable only
-    /// with `SLIPSTREAM_SPECULATIVE=1` after replay proves `dup_sigs=0` and no tx
-    /// count inflation. `SLIPSTREAM_NO_SPECULATIVE=1` remains a hard kill switch.
+    /// Speculative prefix emit: deliver each tx the instant its bytes arrive, ahead of
+    /// FEC-set/slot completion. On by default — replay proved dup_sigs=0 and zero loss
+    /// vs the completion paths, recovering extra real txs from partial (never-completing)
+    /// tail slots. `SLIPSTREAM_NO_SPECULATIVE=1` is the kill switch.
     disable_speculative: bool,
 }
 
@@ -509,8 +507,7 @@ impl ShredDecoder {
             emitted_sigs: AHashMap::with_capacity(slot_capacity),
             slot_decode_stats: AHashMap::with_capacity(slot_capacity),
             slot_fec_sets_seen: AHashMap::with_capacity(slot_capacity),
-            disable_speculative: std::env::var("SLIPSTREAM_NO_SPECULATIVE").is_ok()
-                || std::env::var("SLIPSTREAM_SPECULATIVE").is_err(),
+            disable_speculative: std::env::var("SLIPSTREAM_NO_SPECULATIVE").is_ok(),
         }
     }
 
@@ -970,12 +967,11 @@ impl ShredDecoder {
             slot_data.max_index = slot_data.max_index.max(index);
             slot_data.total_payload_size += payload_size;
 
-            if shred_info.is_data_complete || shred_info.is_last_in_slot {
-                // Multiple FEC sets within a slot may each have a shred with DATA_COMPLETE,
-                // but the slot is only truly complete at the highest such index.
-                // Without this guard, a late-arriving DATA_COMPLETE shred from an earlier
-                // FEC set would overwrite the real slot-completion index, causing us to
-                // miss all shreds after the overwritten value.
+            // LAST_IN_SLOT (0xC0) marks the slot's true end; DATA_COMPLETE (0x40)
+            // only ends an intra-slot entry batch, of which a slot has many. Keying
+            // full-slot completion off DATA_COMPLETE finalizes the slot at the first
+            // batch, marks it decoded, and drops every later shred as already-recovered.
+            if shred_info.is_last_in_slot {
                 let dominated = slot_data.complete_index.is_some_and(|ci| ci >= index);
                 if !dominated {
                     slot_data.complete_index = Some(index);
@@ -1243,20 +1239,14 @@ impl ShredDecoder {
                     } else {
                         OFFSET_OF_FLAGS // 85
                     };
-                    let (is_data_complete, is_last_in_slot) = if recovered_data.len() > flags_offset
-                    {
-                        let flags = recovered_data[flags_offset];
-                        (
-                            (flags & DATA_COMPLETE_FLAG) != 0,
-                            (flags & LAST_IN_SLOT_FLAG) == LAST_IN_SLOT_FLAG,
-                        )
+                    let is_last_in_slot = if recovered_data.len() > flags_offset {
+                        recovered_data[flags_offset] & LAST_IN_SLOT_FLAG == LAST_IN_SLOT_FLAG
                     } else {
-                        (false, false)
+                        false
                     };
 
-                    // Update complete_index when a recovered shred has the DATA_COMPLETE flag
-                    // Only update if this is a higher index (same guard as the data shred path)
-                    if is_data_complete || is_last_in_slot {
+                    // Same rule as the live path: only LAST_IN_SLOT finalizes the slot.
+                    if is_last_in_slot {
                         let dominated =
                             slot_data.complete_index.is_some_and(|ci| ci >= shred_index);
                         if !dominated {
@@ -1269,7 +1259,6 @@ impl ShredDecoder {
                         slot: fec_id.slot,
                         index: shred_index,
                         fec_set_index: fec_id.fec_set_index,
-                        is_data_complete,
                         is_last_in_slot,
                         payload,
                         raw_data: recovered_data,
@@ -1428,56 +1417,17 @@ impl ShredDecoder {
         Some(combined.freeze())
     }
 
-    /// Returns raw transaction bytes plus zero-copy `Bytes` slices for signature
-    /// and account keys. Manual wire-format parse avoids bincode/serde overhead —
-    /// ~3-5x faster than `bincode::deserialize_from`.
+    /// Full-slot extraction. A slot's combined payload is a *concatenation* of one
+    /// bincode `Vec<Entry>` chunk per entry batch (each batch ends on a DATA_COMPLETE
+    /// data shred), so this delegates to the multi-chunk parser the FEC-set path uses
+    /// — a single-chunk parse here would silently drop every batch after the first.
+    /// `Err` only when nothing parsed from a truncated stream, so `try_decode_slot`
+    /// won't mark an unparseable slot decoded.
     fn extract_transactions(&self, data: &Bytes) -> Result<Vec<DecodedTransaction>, String> {
-        let buf: &[u8] = data;
-
-        if buf.len() >= 8 {
-            trace!(
-                "Deserializing {} bytes, first 8: {:02x?}",
-                buf.len(),
-                &buf[..8]
-            );
+        let (transactions, _tx_ends, truncated) = self.extract_transactions_with_offsets(data);
+        if truncated && transactions.is_empty() {
+            return Err(format!("unparseable entry stream ({} bytes)", data.len()));
         }
-
-        let mut pos = 0;
-        let mut transactions = Vec::new();
-
-        // Entry-level parsing (bincode fixint_encoding: u64 LE).
-        let num_entries = read_u64_le(buf, &mut pos)?;
-        if num_entries > 1024 {
-            return Err(format!("too many entries: {}", num_entries));
-        }
-
-        for _ in 0..num_entries {
-            // Entry layout: { num_hashes: u64, hash: [u8;32], transactions: Vec<Tx> }
-            let _num_hashes = read_u64_le(buf, &mut pos)?;
-            skip_bytes(buf, &mut pos, 32)?;
-            // num_transactions: u64 LE (bincode fixint for Vec length).
-            let num_txs = read_u64_le(buf, &mut pos)?;
-            if num_txs > 4096 {
-                return Err(format!("too many transactions in entry: {}", num_txs));
-            }
-
-            for _ in 0..num_txs {
-                let tx_start = pos;
-
-                let (signature, account_keys) = parse_transaction_fast(data, &mut pos)?;
-
-                let tx_end = pos;
-
-                let tx_bytes = data.slice(tx_start..tx_end);
-
-                transactions.push(DecodedTransaction {
-                    data: tx_bytes,
-                    signature,
-                    account_keys,
-                });
-            }
-        }
-
         Ok(transactions)
     }
 
@@ -2784,17 +2734,23 @@ mod tests {
         assert_eq!(decoder.metrics().parse_errors, 2);
     }
 
-    /// Legacy data shred with the given payload; `complete` sets DATA_COMPLETE.
-    fn legacy_data_shred(slot: u64, index: u32, complete: bool, payload: &[u8]) -> Bytes {
+    fn legacy_data_shred_flags(slot: u64, index: u32, flags: u8, payload: &[u8]) -> Bytes {
         let size = SIZE_OF_DATA_SHRED_HEADERS + payload.len();
         let mut s = vec![0u8; size];
         s[OFFSET_OF_SHRED_VARIANT] = VARIANT_LEGACY_DATA;
         s[OFFSET_OF_SHRED_SLOT..OFFSET_OF_SHRED_SLOT + 8].copy_from_slice(&slot.to_le_bytes());
         s[OFFSET_OF_SHRED_INDEX..OFFSET_OF_SHRED_INDEX + 4].copy_from_slice(&index.to_le_bytes());
-        s[OFFSET_OF_FLAGS] = if complete { DATA_COMPLETE_FLAG } else { 0 };
+        s[OFFSET_OF_FLAGS] = flags;
         s[OFFSET_OF_SIZE..OFFSET_OF_SIZE + 2].copy_from_slice(&(size as u16).to_le_bytes());
         s[SIZE_OF_DATA_SHRED_HEADERS..].copy_from_slice(payload);
         Bytes::from(s)
+    }
+
+    /// Legacy data shred; `complete` sets DATA_COMPLETE (an intra-slot entry-batch
+    /// boundary, NOT the slot end — use `LAST_IN_SLOT_FLAG` for the slot terminator).
+    fn legacy_data_shred(slot: u64, index: u32, complete: bool, payload: &[u8]) -> Bytes {
+        let flags = if complete { DATA_COMPLETE_FLAG } else { 0 };
+        legacy_data_shred_flags(slot, index, flags, payload)
     }
 
     #[test]
@@ -2822,7 +2778,7 @@ mod tests {
         let mut blob = [0u8; 56];
         blob[0] = 1; // num_entries = 1 (u64 LE)
         let shred0 = legacy_data_shred(100, 0, false, &blob[0..28]);
-        let shred1 = legacy_data_shred(100, 1, true, &blob[28..56]);
+        let shred1 = legacy_data_shred_flags(100, 1, LAST_IN_SLOT_FLAG, &blob[28..56]);
 
         let mut decoder = ShredDecoder::new();
         let t_head = 1_000_000_000u64;
@@ -2837,6 +2793,66 @@ mod tests {
         let results = decoder.process_packets_arrival(std::slice::from_ref(&shred1), t_complete);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].first_seen_ns, t_complete);
+    }
+
+    #[test]
+    fn data_complete_boundary_does_not_finalize_slot() {
+        // Regression for the "Harmonic" slot-loss bug: a slot whose first entry
+        // batch ends on DATA_COMPLETE (idx 0) must NOT be marked decoded — doing so
+        // dropped every later shred (idx 1..N, the real txs) as already-recovered.
+        let tx = minimal_legacy_tx(42);
+        let batch0 = one_tx_entry_payload(&tx);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(false); // isolate the completion path, not early emit
+        // DATA_COMPLETE-only first batch: must not emit and must not close the slot.
+        let shred0 = legacy_data_shred(900, 0, true, &batch0);
+        assert!(
+            decoder
+                .process_packets_arrival(std::slice::from_ref(&shred0), 1_000)
+                .is_empty(),
+            "DATA_COMPLETE alone must not finalize the slot"
+        );
+
+        // The genuine slot terminator arrives later; only now does the slot decode,
+        // and the tx from batch 0 is still present because the slot stayed open.
+        let shred1 = legacy_data_shred_flags(900, 1, LAST_IN_SLOT_FLAG, &0u64.to_le_bytes());
+        let results = decoder.process_packets_arrival(std::slice::from_ref(&shred1), 2_000);
+        let txs: usize = results.iter().map(|r| r.transactions.len()).sum();
+        assert_eq!(
+            txs, 1,
+            "slot finalizes on LAST_IN_SLOT, retaining earlier txs"
+        );
+    }
+
+    #[test]
+    fn full_slot_decodes_every_entry_batch() {
+        // A slot's combined payload is multiple concatenated `Vec<Entry>` chunks,
+        // one per entry batch. The full-slot decode must read ALL chunks — a
+        // single-chunk parse drops every batch after the opening one, so a tx in
+        // the second batch (here, the LAST_IN_SLOT batch) would vanish.
+        let tx_a = minimal_legacy_tx(1);
+        let tx_b = minimal_legacy_tx(2);
+        let shred0 = legacy_data_shred(700, 0, true, &one_tx_entry_payload(&tx_a));
+        let shred1 =
+            legacy_data_shred_flags(700, 1, LAST_IN_SLOT_FLAG, &one_tx_entry_payload(&tx_b));
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(false); // exercise the full-slot path, not early emit
+        assert!(
+            decoder
+                .process_packets_arrival(std::slice::from_ref(&shred0), 1)
+                .is_empty()
+        );
+        let results = decoder.process_packets_arrival(std::slice::from_ref(&shred1), 2);
+
+        let mut sigs: Vec<u8> = results
+            .iter()
+            .flat_map(|r| r.transactions.iter())
+            .map(|tx| tx.signature[0])
+            .collect();
+        sigs.sort_unstable();
+        assert_eq!(sigs, vec![1, 2], "both entry batches must decode");
     }
 
     fn minimal_legacy_tx(signature_byte: u8) -> Vec<u8> {
@@ -2859,6 +2875,41 @@ mod tests {
         payload.extend_from_slice(&1u64.to_le_bytes()); // one tx
         payload.extend_from_slice(tx);
         payload
+    }
+
+    #[test]
+    fn prefix_parser_waits_for_split_tx_and_resumes_once() {
+        let tx = minimal_legacy_tx(9);
+        let payload = one_tx_entry_payload(&tx);
+        let split = payload.len() - 7;
+
+        let mut parser = PrefixParser::new();
+        parser.append(&payload[..split]);
+        assert!(parser.parse_available().is_empty());
+
+        parser.append(&payload[split..]);
+        let txs = parser.parse_available();
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0].signature.as_ref(), &[9u8; 64]);
+        assert!(parser.parse_available().is_empty(), "must not re-emit");
+    }
+
+    #[test]
+    fn prefix_parser_consumes_finished_chunks_and_continues() {
+        let tx_a = minimal_legacy_tx(10);
+        let tx_b = minimal_legacy_tx(11);
+        let mut payload = one_tx_entry_payload(&tx_a);
+        payload.extend_from_slice(&one_tx_entry_payload(&tx_b));
+
+        let mut parser = PrefixParser::new();
+        parser.append(&payload);
+        let txs = parser.parse_available();
+
+        assert_eq!(txs.len(), 2);
+        assert_eq!(txs[0].signature.as_ref(), &[10u8; 64]);
+        assert_eq!(txs[1].signature.as_ref(), &[11u8; 64]);
+        assert!(parser.buffer.is_empty());
+        assert!(matches!(parser.state, PrefixParserState::ChunkLen));
     }
 
     #[test]
