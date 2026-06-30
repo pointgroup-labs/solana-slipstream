@@ -1328,6 +1328,7 @@ impl ShredDecoder {
         }
         self.record_decode_result(slot, transactions.len());
         self.record_emitted(slot, &transactions);
+        self.metrics.txs_delivered_via_data += transactions.len() as u64;
         Some(DecodeResult {
             slot,
             transactions,
@@ -1589,6 +1590,7 @@ impl ShredDecoder {
             seen.insert(tx.signature.clone());
         }
         self.slot_stats_mut(fec_id.slot).speculative_results += 1;
+        self.metrics.txs_delivered_speculative += new_txs.len() as u64;
         self.record_decode_result(fec_id.slot, new_txs.len());
         out.push(DecodeResult {
             slot: fec_id.slot,
@@ -1652,6 +1654,7 @@ impl ShredDecoder {
             seen.insert(tx.signature.clone());
         }
         self.slot_stats_mut(slot).slot_prefix_results += 1;
+        self.metrics.txs_delivered_speculative += new_txs.len() as u64;
         self.record_decode_result(slot, new_txs.len());
         out.push(DecodeResult {
             slot,
@@ -1814,6 +1817,11 @@ impl ShredDecoder {
         // already emitted speculatively for this slot.
         let emit_txs = self.skip_speculative(fec_id.slot, transactions);
         if !emit_txs.is_empty() {
+            if used_fec_recovery {
+                self.metrics.txs_delivered_via_recovery += emit_txs.len() as u64;
+            } else {
+                self.metrics.txs_delivered_via_data += emit_txs.len() as u64;
+            }
             self.record_decode_result(fec_id.slot, emit_txs.len());
             self.record_emitted(fec_id.slot, &emit_txs);
             out.push(DecodeResult {
@@ -1938,8 +1946,10 @@ impl ShredDecoder {
             .is_some_and(|s| s.was_recovered())
         {
             self.metrics.txs_from_fec_recovery += new_txs.len() as u64;
+            self.metrics.txs_delivered_via_recovery += new_txs.len() as u64;
         } else {
             self.metrics.txs_from_data_shreds += new_txs.len() as u64;
+            self.metrics.txs_delivered_via_data += new_txs.len() as u64;
         }
         self.decoded_fec_sets.insert(successor_id);
         self.fec_decoded_slots.insert(successor_id.slot);

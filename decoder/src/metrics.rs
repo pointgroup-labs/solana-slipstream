@@ -64,6 +64,13 @@ pub struct ShredMetrics {
     pub txs_from_data_shreds: u64,
     /// Txs decoded from FEC sets that required Reed-Solomon recovery (≥1 data shred was reconstructed from coding shreds) to become complete.
     pub txs_from_fec_recovery: u64,
+    // Delivery-level split (post-speculative-dedup), distinct from `txs_from_*` which
+    // count extractions and double-count txs already emitted from the prefix. These
+    // answer "did FEC carry this tx to the consumer?" — `speculative` + `via_data`
+    // never depended on recovery; only `via_recovery` did.
+    pub txs_delivered_speculative: u64,
+    pub txs_delivered_via_recovery: u64,
+    pub txs_delivered_via_data: u64,
     /// `parse_shred` fell back to `data.len()` because `size_field` was invalid.
     /// On Merkle data shreds this risks appending merkle root/proof bytes to the
     /// payload — bump indicates corrupted shreds in the wild.
@@ -117,6 +124,9 @@ impl std::ops::AddAssign for ShredMetrics {
         self.fec_set_transactions_extracted += rhs.fec_set_transactions_extracted;
         self.txs_from_data_shreds += rhs.txs_from_data_shreds;
         self.txs_from_fec_recovery += rhs.txs_from_fec_recovery;
+        self.txs_delivered_speculative += rhs.txs_delivered_speculative;
+        self.txs_delivered_via_recovery += rhs.txs_delivered_via_recovery;
+        self.txs_delivered_via_data += rhs.txs_delivered_via_data;
         self.size_field_fallbacks += rhs.size_field_fallbacks;
         self.fec_set_decode_truncations += rhs.fec_set_decode_truncations;
         self.fec_set_decode_unparseable += rhs.fec_set_decode_unparseable;

@@ -685,6 +685,15 @@ fn run_replay_shreds(
         "FEC:      sets={} recovery_tries={} recovered={}",
         fec.fec_sets_created, fec.recovery_attempts, fec.recovery_successes,
     );
+    let delivered_total =
+        m.txs_delivered_speculative + m.txs_delivered_via_recovery + m.txs_delivered_via_data;
+    info!(
+        "Delivered: speculative={} via_recovery={} via_data={} (sum={})",
+        m.txs_delivered_speculative,
+        m.txs_delivered_via_recovery,
+        m.txs_delivered_via_data,
+        delivered_total,
+    );
 
     // Per-slot tx breakdown — shows boundary slots that are partial-by-capture
     info!("Per-slot tx counts:");
@@ -1283,9 +1292,28 @@ fn report_metrics(
 
     // Decode-source breakdown: txs that came straight from DATA shreds vs txs
     // that only decoded because Reed-Solomon recovery rebuilt missing shreds.
+    // Counts EXTRACTIONS (a tx emitted speculatively is still counted here when
+    // its set later completes) — a set-completion view, not a delivery view.
     info!(
         "DECODE_SOURCE | data_shreds={} fec_recovery={}",
         shred.txs_from_data_shreds, shred.txs_from_fec_recovery,
+    );
+
+    // Delivery-level split (post-speculative-dedup): how txs actually reached the
+    // consumer. `speculative` + `via_data` never depended on FEC recovery; only
+    // `via_recovery` did. `recovery_success` ≈100% means recovery is racing the
+    // wire (zero loss); <100% means the feed is dropping data shreds.
+    let recovery_success = if fec.recovery_attempts > 0 {
+        100.0 * fec.recovery_successes as f64 / fec.recovery_attempts as f64
+    } else {
+        100.0
+    };
+    info!(
+        "DELIVERED | speculative={} via_recovery={} via_data={} | recovery_success={:.1}%",
+        shred.txs_delivered_speculative,
+        shred.txs_delivered_via_recovery,
+        shred.txs_delivered_via_data,
+        recovery_success,
     );
 
     let log_all_slot_txs = env_flag("SLIPSTREAM_LOG_ALL_SLOT_TXS");
