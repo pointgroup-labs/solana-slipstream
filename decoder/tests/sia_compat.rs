@@ -5,15 +5,14 @@
 //! would start emitting silently-wrong shreds.
 //!
 //! Reads two corpora:
-//!   1. `bench/fixtures/*.bin` — 100-shred vendored fixtures (always present
-//!      in-tree). Too small to contain complete FEC sets but kept so the
-//!      test pipeline exercises both loaders.
+//!   1. `bench/fixtures/*.bin` — vendored fixtures (always present in-tree).
+//!      `shreds_fec_complete.bin` carries complete FEC sets so the test always
+//!      has committed signal; the 100-shred fixtures exercise both loaders.
 //!   2. `tmp/shreds*.pcap` — 165K-datagram real-world captures (only present
-//!      on developer machines). The actual signal source — when present.
+//!      on developer machines). Extra signal — when present.
 //!
-//! Passes if at least one complete FEC set was found and *every* set matched
-//! exactly. Skips cleanly with diagnostic output if neither corpus contains
-//! a complete set, so CI doesn't break for contributors without the pcap.
+//! Fails loudly if no complete FEC set is found in any committed corpus (a
+//! vendored complete-set fixture must exist), and if *any* set's parity mismatches.
 
 use std::collections::HashMap;
 use std::fs;
@@ -297,7 +296,11 @@ fn sia_vandermonde_wire_compat_against_real_shreds() {
     let mut total_match = 0usize;
     let mut total_mismatch = 0usize;
 
-    for fixture in ["shreds_data_complete_100.bin", "shreds_100.bin"] {
+    for fixture in [
+        "shreds_fec_complete.bin",
+        "shreds_data_complete_100.bin",
+        "shreds_100.bin",
+    ] {
         let path = root.join("bench/fixtures").join(fixture);
         if let Some(shreds) = load_len_prefixed(&path) {
             let t = run_diff(shreds, fixture);
@@ -324,10 +327,11 @@ fn sia_vandermonde_wire_compat_against_real_shreds() {
         any_complete, total_match, total_mismatch
     );
 
-    if any_complete == 0 {
-        println!("SKIP: no complete FEC sets in any available corpus — test gave no signal");
-        return;
-    }
+    assert!(
+        any_complete > 0,
+        "no complete FEC sets in any committed corpus — the RS-parity test has no \
+         signal; a complete-FEC-set fixture must be vendored under bench/fixtures/"
+    );
     assert_eq!(
         total_mismatch, 0,
         "Sia produced non-matching parity for {} of {} complete sets — \

@@ -11,4 +11,6 @@ Size distribution in the source files:
 
 `shreds_100.bin` contains a mix of all three. The first ~50 packets are data shreds; coding shreds appear toward the end.
 
+`shreds_fec_complete.bin` is the data + coding shreds of the first 3 *complete* FEC sets (all data and all coding shreds for a `(slot, fec_set_index)`) found in a captured mainnet pcap. Unlike the 100-shred fixtures it contains complete sets, so `decoder/tests/sia_compat.rs` can verify Reed-Solomon wire-parity on a clean checkout with no external pcap. Same len-prefixed format.
+
 License: jito-labs/shredstream-proxy is Apache-2.0. These fixtures are captured wire bytes, not original work — re-distribution under the same license is preserved by attribution here.
