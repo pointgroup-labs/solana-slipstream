@@ -138,6 +138,10 @@ struct PrefixParser {
     pos: usize,
     state: PrefixParserState,
     failed: bool,
+    /// Completed-tx spans awaiting the end-of-call freeze. Reused across calls
+    /// to `parse_available` to avoid a per-call allocation; always drained
+    /// before returning.
+    pending: Vec<(usize, usize, TxSpans)>,
 }
 
 impl PrefixParser {
@@ -147,6 +151,7 @@ impl PrefixParser {
             pos: 0,
             state: PrefixParserState::ChunkLen,
             failed: false,
+            pending: Vec::new(),
         }
     }
 
@@ -220,25 +225,17 @@ impl PrefixParser {
 
                     let tx_start = self.pos;
                     let mut tx_end = tx_start;
-                    match parse_transaction_copied(&self.buffer, &mut tx_end) {
-                        TxParseResult::Complete {
-                            signature,
-                            account_keys,
-                        } => {
-                            let data = Bytes::copy_from_slice(&self.buffer[tx_start..tx_end]);
-                            out.push(DecodedTransaction {
-                                data,
-                                signature,
-                                account_keys,
-                            });
+                    match parse_transaction_spans(&self.buffer, &mut tx_end) {
+                        PartialParse::Complete(spans) => {
+                            self.pending.push((tx_start, tx_end, spans));
                             self.pos = tx_end;
                             self.state = PrefixParserState::Tx {
                                 entries_left,
                                 txs_left: txs_left - 1,
                             };
                         }
-                        TxParseResult::Incomplete => break,
-                        TxParseResult::Invalid => {
+                        PartialParse::Incomplete => break,
+                        PartialParse::Invalid => {
                             self.failed = true;
                             break;
                         }
@@ -248,7 +245,19 @@ impl PrefixParser {
         }
 
         if self.pos > 0 {
-            let _ = self.buffer.split_to(self.pos);
+            let chunk: Bytes = self.buffer.split_to(self.pos).freeze();
+            for (tx_start, tx_end, spans) in self.pending.drain(..) {
+                let mut account_keys = Vec::with_capacity(spans.num_keys);
+                for i in 0..spans.num_keys {
+                    let s = spans.keys_start + i * 32;
+                    account_keys.push(chunk.slice(s..s + 32));
+                }
+                out.push(DecodedTransaction {
+                    data: chunk.slice(tx_start..tx_end),
+                    signature: chunk.slice(spans.sig_start..spans.sig_start + 64),
+                    account_keys,
+                });
+            }
             self.pos = 0;
         }
         out
@@ -2271,15 +2280,6 @@ enum PartialParse<T> {
     Invalid,
 }
 
-enum TxParseResult {
-    Complete {
-        signature: Bytes,
-        account_keys: Vec<Bytes>,
-    },
-    Incomplete,
-    Invalid,
-}
-
 #[inline(always)]
 fn read_short_vec_len_partial(data: &[u8], pos: &mut usize) -> PartialParse<usize> {
     let mut len: usize = 0;
@@ -2308,27 +2308,36 @@ fn skip_bytes_partial(data: &[u8], pos: &mut usize, count: usize) -> PartialPars
     PartialParse::Complete(())
 }
 
-fn parse_transaction_copied(data: &[u8], pos: &mut usize) -> TxParseResult {
+#[derive(Debug)]
+struct TxSpans {
+    /// Offset of the 64-byte signature within the parse buffer.
+    sig_start: usize,
+    /// (start, count) of the contiguous 32-byte account-key array.
+    keys_start: usize,
+    num_keys: usize,
+}
+
+fn parse_transaction_spans(data: &[u8], pos: &mut usize) -> PartialParse<TxSpans> {
     let mut p = *pos;
 
     let num_sigs = match read_short_vec_len_partial(data, &mut p) {
         PartialParse::Complete(n) if n > 0 && n <= 256 => n,
-        PartialParse::Complete(_) | PartialParse::Invalid => return TxParseResult::Invalid,
-        PartialParse::Incomplete => return TxParseResult::Incomplete,
+        PartialParse::Complete(_) | PartialParse::Invalid => return PartialParse::Invalid,
+        PartialParse::Incomplete => return PartialParse::Incomplete,
     };
 
     if p + 64 > data.len() {
-        return TxParseResult::Incomplete;
+        return PartialParse::Incomplete;
     }
-    let signature = Bytes::copy_from_slice(&data[p..p + 64]);
+    let sig_start = p;
     match skip_bytes_partial(data, &mut p, num_sigs * 64) {
         PartialParse::Complete(()) => {}
-        PartialParse::Incomplete => return TxParseResult::Incomplete,
-        PartialParse::Invalid => return TxParseResult::Invalid,
+        PartialParse::Incomplete => return PartialParse::Incomplete,
+        PartialParse::Invalid => return PartialParse::Invalid,
     }
 
     if p >= data.len() {
-        return TxParseResult::Incomplete;
+        return PartialParse::Incomplete;
     }
     let is_v0 = data[p] & 0x80 != 0;
     if is_v0 {
@@ -2337,105 +2346,102 @@ fn parse_transaction_copied(data: &[u8], pos: &mut usize) -> TxParseResult {
 
     match skip_bytes_partial(data, &mut p, 3) {
         PartialParse::Complete(()) => {}
-        PartialParse::Incomplete => return TxParseResult::Incomplete,
-        PartialParse::Invalid => return TxParseResult::Invalid,
+        PartialParse::Incomplete => return PartialParse::Incomplete,
+        PartialParse::Invalid => return PartialParse::Invalid,
     }
 
     let num_keys = match read_short_vec_len_partial(data, &mut p) {
         PartialParse::Complete(n) if n <= 256 => n,
-        PartialParse::Complete(_) | PartialParse::Invalid => return TxParseResult::Invalid,
-        PartialParse::Incomplete => return TxParseResult::Incomplete,
+        PartialParse::Complete(_) | PartialParse::Invalid => return PartialParse::Invalid,
+        PartialParse::Incomplete => return PartialParse::Incomplete,
     };
+    let keys_start = p;
     let keys_size = num_keys * 32;
     if p + keys_size > data.len() {
-        return TxParseResult::Incomplete;
-    }
-    let mut account_keys = Vec::with_capacity(num_keys);
-    for i in 0..num_keys {
-        let start = p + i * 32;
-        account_keys.push(Bytes::copy_from_slice(&data[start..start + 32]));
+        return PartialParse::Incomplete;
     }
     p += keys_size;
 
     match skip_bytes_partial(data, &mut p, 32) {
         PartialParse::Complete(()) => {}
-        PartialParse::Incomplete => return TxParseResult::Incomplete,
-        PartialParse::Invalid => return TxParseResult::Invalid,
+        PartialParse::Incomplete => return PartialParse::Incomplete,
+        PartialParse::Invalid => return PartialParse::Invalid,
     }
 
     let num_instructions = match read_short_vec_len_partial(data, &mut p) {
         PartialParse::Complete(n) if n <= 1024 => n,
-        PartialParse::Complete(_) | PartialParse::Invalid => return TxParseResult::Invalid,
-        PartialParse::Incomplete => return TxParseResult::Incomplete,
+        PartialParse::Complete(_) | PartialParse::Invalid => return PartialParse::Invalid,
+        PartialParse::Incomplete => return PartialParse::Incomplete,
     };
     for _ in 0..num_instructions {
         match skip_bytes_partial(data, &mut p, 1) {
             PartialParse::Complete(()) => {}
-            PartialParse::Incomplete => return TxParseResult::Incomplete,
-            PartialParse::Invalid => return TxParseResult::Invalid,
+            PartialParse::Incomplete => return PartialParse::Incomplete,
+            PartialParse::Invalid => return PartialParse::Invalid,
         }
         let num_accounts = match read_short_vec_len_partial(data, &mut p) {
             PartialParse::Complete(n) => n,
-            PartialParse::Invalid => return TxParseResult::Invalid,
-            PartialParse::Incomplete => return TxParseResult::Incomplete,
+            PartialParse::Invalid => return PartialParse::Invalid,
+            PartialParse::Incomplete => return PartialParse::Incomplete,
         };
         match skip_bytes_partial(data, &mut p, num_accounts) {
             PartialParse::Complete(()) => {}
-            PartialParse::Incomplete => return TxParseResult::Incomplete,
-            PartialParse::Invalid => return TxParseResult::Invalid,
+            PartialParse::Incomplete => return PartialParse::Incomplete,
+            PartialParse::Invalid => return PartialParse::Invalid,
         }
         let ix_data_len = match read_short_vec_len_partial(data, &mut p) {
             PartialParse::Complete(n) => n,
-            PartialParse::Invalid => return TxParseResult::Invalid,
-            PartialParse::Incomplete => return TxParseResult::Incomplete,
+            PartialParse::Invalid => return PartialParse::Invalid,
+            PartialParse::Incomplete => return PartialParse::Incomplete,
         };
         match skip_bytes_partial(data, &mut p, ix_data_len) {
             PartialParse::Complete(()) => {}
-            PartialParse::Incomplete => return TxParseResult::Incomplete,
-            PartialParse::Invalid => return TxParseResult::Invalid,
+            PartialParse::Incomplete => return PartialParse::Incomplete,
+            PartialParse::Invalid => return PartialParse::Invalid,
         }
     }
 
     if is_v0 {
         let num_lookups = match read_short_vec_len_partial(data, &mut p) {
             PartialParse::Complete(n) if n <= 256 => n,
-            PartialParse::Complete(_) | PartialParse::Invalid => return TxParseResult::Invalid,
-            PartialParse::Incomplete => return TxParseResult::Incomplete,
+            PartialParse::Complete(_) | PartialParse::Invalid => return PartialParse::Invalid,
+            PartialParse::Incomplete => return PartialParse::Incomplete,
         };
         for _ in 0..num_lookups {
             match skip_bytes_partial(data, &mut p, 32) {
                 PartialParse::Complete(()) => {}
-                PartialParse::Incomplete => return TxParseResult::Incomplete,
-                PartialParse::Invalid => return TxParseResult::Invalid,
+                PartialParse::Incomplete => return PartialParse::Incomplete,
+                PartialParse::Invalid => return PartialParse::Invalid,
             }
             let num_writable = match read_short_vec_len_partial(data, &mut p) {
                 PartialParse::Complete(n) => n,
-                PartialParse::Invalid => return TxParseResult::Invalid,
-                PartialParse::Incomplete => return TxParseResult::Incomplete,
+                PartialParse::Invalid => return PartialParse::Invalid,
+                PartialParse::Incomplete => return PartialParse::Incomplete,
             };
             match skip_bytes_partial(data, &mut p, num_writable) {
                 PartialParse::Complete(()) => {}
-                PartialParse::Incomplete => return TxParseResult::Incomplete,
-                PartialParse::Invalid => return TxParseResult::Invalid,
+                PartialParse::Incomplete => return PartialParse::Incomplete,
+                PartialParse::Invalid => return PartialParse::Invalid,
             }
             let num_readonly = match read_short_vec_len_partial(data, &mut p) {
                 PartialParse::Complete(n) => n,
-                PartialParse::Invalid => return TxParseResult::Invalid,
-                PartialParse::Incomplete => return TxParseResult::Incomplete,
+                PartialParse::Invalid => return PartialParse::Invalid,
+                PartialParse::Incomplete => return PartialParse::Incomplete,
             };
             match skip_bytes_partial(data, &mut p, num_readonly) {
                 PartialParse::Complete(()) => {}
-                PartialParse::Incomplete => return TxParseResult::Incomplete,
-                PartialParse::Invalid => return TxParseResult::Invalid,
+                PartialParse::Incomplete => return PartialParse::Incomplete,
+                PartialParse::Invalid => return PartialParse::Invalid,
             }
         }
     }
 
     *pos = p;
-    TxParseResult::Complete {
-        signature,
-        account_keys,
-    }
+    PartialParse::Complete(TxSpans {
+        sig_start,
+        keys_start,
+        num_keys,
+    })
 }
 
 #[inline(always)]
@@ -2955,6 +2961,30 @@ mod tests {
     }
 
     #[test]
+    fn prefix_parser_tx_spanning_shred_boundary_mid_signature() {
+        let tx = minimal_legacy_tx(42);
+        let payload = one_tx_entry_payload(&tx);
+        // Chunk header (8) + entry header (8 + 32 + 8) + sig-count byte (1) = offset
+        // of the signature; split partway through it so the first append's
+        // `split_to` discard and the second append's freeze must agree on where
+        // the signature lives.
+        let sig_start = 8 + 8 + 32 + 8 + 1;
+        let split = sig_start + 33;
+
+        let mut parser = PrefixParser::new();
+        parser.append(&payload[..split]);
+        assert!(parser.parse_available().is_empty());
+
+        parser.append(&payload[split..]);
+        let txs = parser.parse_available();
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0].signature.as_ref(), &[42u8; 64]);
+        assert_eq!(txs[0].account_keys.len(), 1);
+        assert_eq!(txs[0].account_keys[0].as_ref(), &[2u8; 32]);
+        assert!(parser.parse_available().is_empty(), "must not re-emit");
+    }
+
+    #[test]
     fn prefix_parser_consumes_finished_chunks_and_continues() {
         let tx_a = minimal_legacy_tx(10);
         let tx_b = minimal_legacy_tx(11);
@@ -3084,7 +3114,7 @@ mod tests {
         let shred = legacy_data_shred_flags(801, 0, LAST_IN_SLOT_FLAG, &payload);
 
         let mut decoder = ShredDecoder::new();
-        decoder.set_speculative(true); // exercise parse_transaction_copied's v0 branch
+        decoder.set_speculative(true); // exercise parse_transaction_spans's v0 branch
         let results = decoder.process_packets_arrival(std::slice::from_ref(&shred), 1_000);
 
         let txs: Vec<_> = results.iter().flat_map(|r| r.transactions.iter()).collect();
