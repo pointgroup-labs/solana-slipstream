@@ -3033,4 +3033,69 @@ mod tests {
         let txs: usize = results.iter().map(|r| r.transactions.len()).sum();
         assert_eq!(txs, 1, "gap fill must advance the contiguous prefix");
     }
+
+    /// v0 transaction with `num_keys` static account keys and `num_lookups`
+    /// address-table lookups (each contributing 0 writable/readonly indexes).
+    fn synth_versioned_tx(signature_byte: u8, num_keys: usize, num_lookups: usize) -> Vec<u8> {
+        let mut tx = Vec::new();
+        tx.push(1); // one signature
+        tx.extend_from_slice(&[signature_byte; 64]);
+        tx.push(0x80); // v0 version prefix
+        tx.extend_from_slice(&[1, 0, 0]); // message header
+        assert!(num_keys < 128);
+        tx.push(num_keys as u8);
+        for i in 0..num_keys {
+            tx.extend_from_slice(&[(i & 0xff) as u8; 32]);
+        }
+        tx.extend_from_slice(&[9u8; 32]); // recent blockhash
+        tx.push(0); // 0 instructions
+        assert!(num_lookups < 128);
+        tx.push(num_lookups as u8);
+        for _ in 0..num_lookups {
+            tx.extend_from_slice(&[0u8; 32]); // ALT address
+            tx.push(0); // 0 writable indexes
+            tx.push(0); // 0 readonly indexes
+        }
+        tx
+    }
+
+    #[test]
+    fn v0_tx_full_slot_extraction() {
+        let tx = synth_versioned_tx(55, 3, 1);
+        let payload = one_tx_entry_payload(&tx);
+        let shred = legacy_data_shred_flags(800, 0, LAST_IN_SLOT_FLAG, &payload);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(false); // isolate the full-slot path (parse_transaction_fast)
+        let results = decoder.process_packets_arrival(std::slice::from_ref(&shred), 1_000);
+
+        let txs: Vec<_> = results.iter().flat_map(|r| r.transactions.iter()).collect();
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0].signature.as_ref(), &[55u8; 64]);
+        assert_eq!(
+            txs[0].account_keys.len(),
+            3,
+            "ALT-looked-up keys are not part of account_keys"
+        );
+    }
+
+    #[test]
+    fn v0_tx_speculative_extraction() {
+        let tx = synth_versioned_tx(66, 3, 1);
+        let payload = one_tx_entry_payload(&tx);
+        let shred = legacy_data_shred_flags(801, 0, LAST_IN_SLOT_FLAG, &payload);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(true); // exercise parse_transaction_copied's v0 branch
+        let results = decoder.process_packets_arrival(std::slice::from_ref(&shred), 1_000);
+
+        let txs: Vec<_> = results.iter().flat_map(|r| r.transactions.iter()).collect();
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0].signature.as_ref(), &[66u8; 64]);
+        assert_eq!(
+            txs[0].account_keys.len(),
+            3,
+            "ALT-looked-up keys are not part of account_keys"
+        );
+    }
 }

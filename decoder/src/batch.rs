@@ -435,4 +435,78 @@ mod tests {
         assert_eq!(read_compact_u16(&data, &mut pos), Some(128));
         assert_eq!(pos, 2);
     }
+
+    fn minimal_legacy_tx(signature_byte: u8) -> Vec<u8> {
+        let mut tx = Vec::new();
+        tx.push(1); // one signature
+        tx.extend_from_slice(&[signature_byte; 64]);
+        tx.extend_from_slice(&[1, 0, 0]); // legacy message header
+        tx.push(1); // one account key
+        tx.extend_from_slice(&[2u8; 32]);
+        tx.extend_from_slice(&[3u8; 32]); // recent blockhash
+        tx.push(0); // no instructions
+        tx
+    }
+
+    /// Batch packet: header + one hash-only entry (type 0) + one tx entry
+    /// (type 1) carrying `tx`.
+    fn batch_packet_with_tx(slot: u64, tx: &[u8]) -> Bytes {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&slot.to_le_bytes());
+        buf.extend_from_slice(&2u64.to_le_bytes()); // count = 2 entries
+        buf.extend_from_slice(&0u64.to_le_bytes()); // field3
+
+        // Entry 0: hash-only, no separator (first entry).
+        buf.extend_from_slice(&[0xAAu8; 32]); // tx_hash (unused by parse_batch)
+        buf.extend_from_slice(&0u64.to_le_bytes()); // entry_type = 0
+
+        // Separator, then entry 1: tx entry.
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&[0xBBu8; 32]); // tx_hash (unused by parse_batch)
+        buf.extend_from_slice(&1u64.to_le_bytes()); // entry_type = 1
+        buf.extend_from_slice(tx);
+
+        Bytes::from(buf)
+    }
+
+    #[test]
+    fn batch_tx_entry_extraction() {
+        let slot = 412_000_000u64;
+        let tx = minimal_legacy_tx(99);
+        let packet = batch_packet_with_tx(slot, &tx);
+
+        let mut metrics = BatchMetrics::default();
+        let result = parse_batch(&packet, &mut metrics, 0).expect("expected a decode result");
+
+        assert_eq!(result.slot, slot);
+        assert_eq!(result.transactions.len(), 1);
+        assert_eq!(result.transactions[0].signature.as_ref(), &[99u8; 64]);
+        assert_eq!(metrics.hash_only_entries, 1, "hash-only entry adds no tx");
+        assert_eq!(metrics.tx_entries_parsed, 1);
+    }
+
+    #[test]
+    fn batch_truncated_tx_entry_is_safe() {
+        let slot = 412_000_000u64;
+        let tx = minimal_legacy_tx(50);
+        let truncated_tx = &tx[..10]; // cut off mid-signature
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&slot.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes()); // count = 1
+        buf.extend_from_slice(&0u64.to_le_bytes()); // field3
+        buf.extend_from_slice(&[0xCCu8; 32]); // tx_hash (unused by parse_batch)
+        buf.extend_from_slice(&1u64.to_le_bytes()); // entry_type = 1
+        buf.extend_from_slice(truncated_tx);
+        let packet = Bytes::from(buf);
+
+        let mut metrics = BatchMetrics::default();
+        let result = parse_batch(&packet, &mut metrics, 0);
+
+        assert!(
+            result.is_none(),
+            "truncated tx entry must not fabricate a result"
+        );
+        assert_eq!(metrics.tx_parse_errors, 1);
+    }
 }
