@@ -49,4 +49,4 @@ tonic = { workspace = true, features = ["transport", "router", "tls-native-roots
 
 # jemalloc unsupported on MSVC; the feature compiles to a no-op there.
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = { version = "0.6", optional = true }
+tikv-jemallocator = { version = "0.7", optional = true }
