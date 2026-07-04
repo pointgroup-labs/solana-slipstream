@@ -520,6 +520,10 @@ fn main() -> anyhow::Result<()> {
     if let Some(receiver) = afxdp_receiver {
         receiver.shutdown();
     }
+    // Drop main's own sender clones: workers exit on channel *disconnect*, which
+    // needs EVERY Sender gone — the listeners' clones AND this one. Without this,
+    // parallel_decoder.shutdown()'s join() blocks forever.
+    drop(worker_senders);
     parallel_decoder.shutdown();
     grpc_handle.shutdown();
     info!("Stopped.");
