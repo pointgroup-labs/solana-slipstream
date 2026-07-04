@@ -713,15 +713,12 @@ fn route_batch(
         metrics.record_batch_age_us(start.elapsed().as_micros() as u64);
     }
 
-    let capacity = batch.len().max(batch.capacity());
-    let packets = std::mem::replace(batch, Vec::with_capacity(capacity));
-    let arr = std::mem::replace(arrivals, Vec::with_capacity(capacity));
-    let count = packets.len() as u64;
+    let count = batch.len() as u64;
 
     let drops_before = *drops;
     route_to_workers(
-        &packets,
-        &arr,
+        batch,
+        arrivals,
         num_workers,
         WorkerRouting {
             routing_buffers,
@@ -732,6 +729,8 @@ fn route_batch(
             shred_only: raw_shreds_only,
         },
     );
+    batch.clear();
+    arrivals.clear();
 
     if *drops == drops_before {
         metrics.add_forwarded(count);
