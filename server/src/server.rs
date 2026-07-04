@@ -210,6 +210,10 @@ pub struct ServerConfig {
     #[allow(dead_code)]
     pub broadcast_buffer_size: usize,
     pub auth_token: Option<String>,
+    /// PEM cert + key paths (not the bytes — keeps the key out of `Debug`). TLS
+    /// engages only when both are set; otherwise the server binds plaintext.
+    pub tls_cert_path: Option<String>,
+    pub tls_key_path: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -218,6 +222,8 @@ impl Default for ServerConfig {
             bind_addr: "0.0.0.0:50051".parse().unwrap(),
             broadcast_buffer_size: 10000,
             auth_token: None,
+            tls_cert_path: None,
+            tls_key_path: None,
         }
     }
 }
@@ -228,14 +234,22 @@ pub(crate) async fn start_grpc_server(
     metrics: Arc<ServerMetrics>,
     filter_registry: Arc<FilterRegistry>,
     shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
-) -> Result<(), tonic::transport::Error> {
+) -> anyhow::Result<()> {
     let service = SlipstreamImpl::new(tx_sender, metrics, filter_registry);
 
     info!("gRPC server starting on {}", config.bind_addr);
 
-    let mut server = tonic::transport::Server::builder();
+    let mut server = tonic::transport::Server::builder().concurrency_limit_per_connection(256);
 
-    if let Some(token) = &config.auth_token {
+    if let (Some(cert_path), Some(key_path)) = (&config.tls_cert_path, &config.tls_key_path) {
+        let cert = std::fs::read(cert_path)?;
+        let key = std::fs::read(key_path)?;
+        let identity = tonic::transport::Identity::from_pem(cert, key);
+        server = server.tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))?;
+        info!("gRPC TLS enabled");
+    }
+
+    let result: Result<(), tonic::transport::Error> = if let Some(token) = &config.auth_token {
         info!("Authentication enabled");
         let interceptor = AuthInterceptor::new(token.clone());
         let svc = SlipstreamServiceServer::with_interceptor(service, interceptor);
@@ -266,7 +280,9 @@ pub(crate) async fn start_grpc_server(
         } else {
             server.add_service(svc).serve(config.bind_addr).await
         }
-    }
+    };
+
+    result.map_err(Into::into)
 }
 
 /// Handle for managing a spawned gRPC server.

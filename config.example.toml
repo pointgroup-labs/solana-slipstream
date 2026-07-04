@@ -85,6 +85,11 @@ broadcast_buffer_size = 10000
 # Clients send this in the `authorization` header. Also TX_STREAMER_AUTH_TOKEN.
 # Unset = auth disabled.
 # auth_token = "your-secret-token-here"
+# Server-side TLS: set BOTH paths to serve over TLS (else plaintext). The auth
+# token is only meaningful over TLS — without it the token crosses the wire in
+# cleartext.
+# tls_cert_path = "/path/to/cert.pem"
+# tls_key_path  = "/path/to/key.pem"
 
 
 [logging]

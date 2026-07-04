@@ -191,6 +191,8 @@ impl Config {
             bind_addr: self.server.bind_addr,
             broadcast_buffer_size: self.server.broadcast_buffer_size,
             auth_token: self.server.auth_token.clone(),
+            tls_cert_path: self.server.tls_cert_path.clone(),
+            tls_key_path: self.server.tls_key_path.clone(),
         }
     }
 }
@@ -315,6 +317,15 @@ pub struct ServerConfigFile {
     /// When unset, auth is disabled.
     #[serde(default)]
     pub auth_token: Option<String>,
+
+    /// PEM certificate chain path. TLS engages only when both this and
+    /// `tls_key_path` are set; otherwise the server binds plaintext.
+    #[serde(default)]
+    pub tls_cert_path: Option<String>,
+
+    /// PEM private key path (see `tls_cert_path`).
+    #[serde(default)]
+    pub tls_key_path: Option<String>,
 }
 
 fn default_grpc_addr() -> SocketAddr {
@@ -330,6 +341,8 @@ impl Default for ServerConfigFile {
             bind_addr: default_grpc_addr(),
             broadcast_buffer_size: default_broadcast_buffer(),
             auth_token: None,
+            tls_cert_path: None,
+            tls_key_path: None,
         }
     }
 }
@@ -500,6 +513,34 @@ mod tests {
             config.server.auth_token,
             Some("my-secret-token".to_string())
         );
+    }
+
+    #[test]
+    fn test_tls_paths_round_trip_to_server_config() {
+        let toml_str = r#"
+            [server]
+            bind_addr = "0.0.0.0:50051"
+            tls_cert_path = "/etc/certs/cert.pem"
+            tls_key_path = "/etc/certs/key.pem"
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let server = config.to_server_config();
+        assert_eq!(server.tls_cert_path.as_deref(), Some("/etc/certs/cert.pem"));
+        assert_eq!(server.tls_key_path.as_deref(), Some("/etc/certs/key.pem"));
+    }
+
+    #[test]
+    fn test_tls_paths_default_none() {
+        let toml_str = r#"
+            [server]
+            bind_addr = "0.0.0.0:50051"
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let server = config.to_server_config();
+        assert!(server.tls_cert_path.is_none());
+        assert!(server.tls_key_path.is_none());
     }
 
     #[test]
