@@ -136,6 +136,7 @@ Defaults favor correctness and predictable latency:
 - `SLIPSTREAM_RACE_FULL_FINGERPRINT=1` makes race mismatch diagnostics hash the full packet. Leave it off for lowest latency; the default hashes packet edges and length, which is enough to catch common source disagreement with less CPU.
 - `raw_shreds_only = true` per source, or `RAW_SHREDS_ONLY=1` globally, skips gateway batch-format detection in routing/decode. Use only for raw-shred feeds such as Jito ShredStream, passive validator UDP, or DoubleZero; leave it off for feeds that may send pre-extracted transaction batches or QUIC frames.
 - `--features afxdp` builds Linux AF_XDP ingest. Treat it as a tail/backlog tool until measurement proves the kernel socket path is your bottleneck; it does not remove FEC byte-arrival wait.
+- `SLIPSTREAM_LISTENER_CORES=6,7` pins listener receiver thread `i` to the `i`-th listed core (Linux only). A p99/tail lever, meaningful only under Tier-1 core isolation; unset leaves listener threads unpinned. Use cores distinct from the decoder workers' `SLIPSTREAM_WORKER_CORES` unless measurement says otherwise.
 
 The standalone server is convenient for remote subscribers. For the fastest bot integration, embed `solana-slipstream-ingest` + `solana-slipstream-decoder` and emit directly through `CallbackEmitter`; see [`ingest/README.md`](ingest/README.md).
 

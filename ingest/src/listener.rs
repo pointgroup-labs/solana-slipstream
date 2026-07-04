@@ -183,6 +183,7 @@ impl ShredListener {
             let handle = thread::Builder::new()
                 .name(format!("shred-recv-{}", thread_id))
                 .spawn(move || {
+                    pin_listener_thread(thread_id);
                     receiver_loop(socket, worker_senders, num_workers, exit, metrics, settings);
                 })?;
 
@@ -742,6 +743,60 @@ fn route_batch(
     }
 }
 
+/// Pin the calling receiver thread to a single CPU core so recv and the
+/// decode worker it feeds share a hot core (no cross-core cache-line
+/// migration, no cross-core futex wake on the channel send). Thread `i` →
+/// `SLIPSTREAM_LISTENER_CORES` entry `i`, round-robin past the end.
+///
+/// Unset ⇒ unpinned, today's behavior. Unlike the decoder worker map, there is
+/// no identity-map fallback: floating is the safe default on a box shared with
+/// a validator or other services, and Tier-1 isolated-core deployments opt in
+/// explicitly via the env var.
+#[cfg(target_os = "linux")]
+fn pin_listener_thread(thread_id: usize) {
+    use std::mem;
+
+    let Ok(spec) = std::env::var("SLIPSTREAM_LISTENER_CORES") else {
+        return;
+    };
+    let cores = parse_core_spec(&spec);
+    if cores.is_empty() {
+        return;
+    }
+    let core = cores[thread_id % cores.len()];
+
+    let cpuset_bytes = std::mem::size_of::<libc::cpu_set_t>();
+    let mut cpuset: libc::cpu_set_t = unsafe { mem::zeroed() };
+    unsafe {
+        libc::CPU_ZERO(&mut cpuset);
+        libc::CPU_SET(core, &mut cpuset);
+    }
+
+    let pid = 0; // 0 = calling thread
+    let rc = unsafe { libc::sched_setaffinity(pid, cpuset_bytes, &cpuset) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        log::warn!(
+            "listener thread {}: sched_setaffinity(core {}) failed ({}), running unpinned",
+            thread_id,
+            core,
+            err
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_listener_thread(_thread_id: usize) {}
+
+// Only `pin_listener_thread`'s Linux path calls this outside tests, so it
+// reads as dead code on the non-Linux `pin_listener_thread` stub above.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_core_spec(spec: &str) -> Vec<usize> {
+    spec.split(',')
+        .filter_map(|t| t.trim().parse().ok())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,5 +864,16 @@ mod tests {
 
         exit.store(true, Ordering::SeqCst);
         listener.shutdown();
+    }
+
+    #[test]
+    fn parse_core_spec_parses_and_trims() {
+        assert_eq!(parse_core_spec("6, 7"), vec![6, 7]);
+    }
+
+    #[test]
+    fn parse_core_spec_rejects_empty_and_garbage() {
+        assert_eq!(parse_core_spec(""), Vec::<usize>::new());
+        assert_eq!(parse_core_spec("a,b"), Vec::<usize>::new());
     }
 }

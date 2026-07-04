@@ -116,9 +116,11 @@ options:
 - Change `pin_worker_to_core(worker_id)` to map `worker_id → isolated_core[worker_id]`
   (e.g. `2 + worker_id`).
 
-Pin the **listener** receiver thread to an isolated core too — currently it runs
-unpinned. In `ShredListener::new`, after spawning each receiver thread, set its
-affinity (mirror `pin_worker_to_core`) so recv and decode share a hot core.
+Pin the **listener** receiver threads to the isolated set too, via
+`SLIPSTREAM_LISTENER_CORES=6,7` (thread `i` → the `i`-th listed core,
+round-robin past the end). Pair each listener core with the core(s) of the
+workers it feeds so recv and decode share a hot core. Unset ⇒ unpinned, the
+default — leave it unset off the isolated-core path.
 
 ### Verify isolation worked
 
