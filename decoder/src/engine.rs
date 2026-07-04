@@ -1558,13 +1558,11 @@ impl ShredDecoder {
         if self.decoded_fec_sets.contains(&fec_id) || self.decoded_slots.contains(&fec_id.slot) {
             return;
         }
-        // Only speculate on sets a coding shred has defined (a `FecSet` exists):
-        // those complete via the FEC-set path, which dedups against us. Sets with
-        // no coding shred flow through the full-slot fallback (which does NOT
-        // dedup), so speculating on them would double-emit the prefix txs.
-        if !self.fec_sets.contains_key(&fec_id) {
-            return;
-        }
+        // No coding shred needs to have defined the set: every completion path
+        // (FEC-set, cross-FEC join, full-slot) filters through `emitted_sigs` via
+        // skip_speculative and records its own emissions, so pre-coding speculation
+        // can never double-emit. Sets whose coding never arrives are covered by the
+        // full-slot / slot-prefix fallbacks, both of which dedup the same way.
         let prev_len = self
             .speculative_emitted
             .get(&fec_id)
@@ -3096,6 +3094,187 @@ mod tests {
             txs[0].account_keys.len(),
             3,
             "ALT-looked-up keys are not part of account_keys"
+        );
+    }
+
+    /// Like `legacy_data_shred_flags`, but with an explicit `fec_set_index` — the
+    /// plain builder always leaves that field zero, which can't represent a slot
+    /// with more than one FEC set.
+    fn legacy_data_shred_fec(
+        slot: u64,
+        index: u32,
+        fec_set_index: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Bytes {
+        let size = SIZE_OF_DATA_SHRED_HEADERS + payload.len();
+        let mut s = vec![0u8; size];
+        s[OFFSET_OF_SHRED_VARIANT] = VARIANT_LEGACY_DATA;
+        s[OFFSET_OF_SHRED_SLOT..OFFSET_OF_SHRED_SLOT + 8].copy_from_slice(&slot.to_le_bytes());
+        s[OFFSET_OF_SHRED_INDEX..OFFSET_OF_SHRED_INDEX + 4].copy_from_slice(&index.to_le_bytes());
+        s[OFFSET_OF_FEC_SET_INDEX..OFFSET_OF_FEC_SET_INDEX + 4]
+            .copy_from_slice(&fec_set_index.to_le_bytes());
+        s[OFFSET_OF_FLAGS] = flags;
+        s[OFFSET_OF_SIZE..OFFSET_OF_SIZE + 2].copy_from_slice(&(size as u16).to_le_bytes());
+        s[SIZE_OF_DATA_SHRED_HEADERS..].copy_from_slice(payload);
+        Bytes::from(s)
+    }
+
+    /// One entry chunk (`num_entries=1`) holding every tx in `txs`, in order.
+    fn entries_payload(txs: &[Vec<u8>]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u64.to_le_bytes()); // one entry in chunk
+        payload.extend_from_slice(&0u64.to_le_bytes()); // num_hashes
+        payload.extend_from_slice(&[0u8; 32]); // entry hash
+        payload.extend_from_slice(&(txs.len() as u64).to_le_bytes());
+        for tx in txs {
+            payload.extend_from_slice(tx);
+        }
+        payload
+    }
+
+    /// Minimal legacy coding-shred packet: header fields only, no real
+    /// Reed-Solomon parity. Sufficient here because `FecSet::is_complete` is
+    /// driven by data-shred count, not by parity validity — completion (not
+    /// recovery) is what these tests exercise.
+    fn legacy_coding_shred(
+        slot: u64,
+        index: u32,
+        fec_set_index: u32,
+        num_data_shreds: u16,
+        num_coding_shreds: u16,
+        position: u16,
+    ) -> Bytes {
+        const CODING_HEADER_SIZE: usize = 89;
+        let mut s = vec![0u8; CODING_HEADER_SIZE];
+        s[OFFSET_OF_SHRED_VARIANT] = VARIANT_LEGACY_CODE;
+        s[OFFSET_OF_SHRED_SLOT..OFFSET_OF_SHRED_SLOT + 8].copy_from_slice(&slot.to_le_bytes());
+        s[OFFSET_OF_SHRED_INDEX..OFFSET_OF_SHRED_INDEX + 4].copy_from_slice(&index.to_le_bytes());
+        s[OFFSET_OF_FEC_SET_INDEX..OFFSET_OF_FEC_SET_INDEX + 4]
+            .copy_from_slice(&fec_set_index.to_le_bytes());
+        s[83..85].copy_from_slice(&num_data_shreds.to_le_bytes());
+        s[85..87].copy_from_slice(&num_coding_shreds.to_le_bytes());
+        s[87..89].copy_from_slice(&position.to_le_bytes());
+        Bytes::from(s)
+    }
+
+    #[test]
+    fn speculation_runs_before_any_coding_shred_defines_the_set() {
+        // Set A (fec_set_index=0, indices 0..4): an empty entry chunk
+        // (num_entries=0, 8 zero bytes total, one byte-pair per shred). Content is
+        // irrelevant — like set B below, no coding shred ever defines this set.
+        let empty_chunk = [0u8; 8];
+        let a1 = legacy_data_shred_fec(600, 1, 0, 0, &empty_chunk[2..4]);
+        let a2 = legacy_data_shred_fec(600, 2, 0, 0, &empty_chunk[4..6]);
+        let a3 = legacy_data_shred_fec(600, 3, 0, 0, &empty_chunk[6..8]);
+        let a0 = legacy_data_shred_fec(600, 0, 0, 0, &empty_chunk[0..2]); // withheld until later
+
+        // Set B (fec_set_index=4, indices 4..8): one complete entry chunk, 2 txs.
+        let payload = entries_payload(&[minimal_legacy_tx(1), minimal_legacy_tx(2)]);
+        let q = payload.len() / 4;
+        let b4 = legacy_data_shred_fec(600, 4, 4, 0, &payload[..q]);
+        let b5 = legacy_data_shred_fec(600, 5, 4, 0, &payload[q..q * 2]);
+        let b6 = legacy_data_shred_fec(600, 6, 4, 0, &payload[q * 2..q * 3]);
+        let b7 = legacy_data_shred_fec(600, 7, 4, LAST_IN_SLOT_FLAG, &payload[q * 3..]);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(true);
+
+        // Set A's remainder arrives first, but index 0 stays withheld — so the
+        // slot-wide prefix parser can never reach set B, isolating the gate
+        // removal (not slot-prefix behavior) as the thing under test.
+        let setup_results = decoder.process_packets_arrival(&[a1, a2, a3], 1_000);
+        assert!(setup_results.iter().all(|r| r.transactions.is_empty()));
+
+        // Set B never gets a coding shred either: under the old gate this could
+        // never speculate. Feed its 4 data shreds in order.
+        let spec_results = decoder.process_packets_arrival(&[b4, b5, b6, b7], 2_000);
+        assert!(
+            !spec_results.is_empty(),
+            "a coding-less set must still speculate once its data shreds arrive"
+        );
+        assert_eq!(
+            decoder.metrics().txs_delivered_speculative,
+            2,
+            "both txs must be delivered speculatively, pre-coding"
+        );
+        let mut spec_sig_bytes: Vec<u8> = spec_results
+            .iter()
+            .flat_map(|r| r.transactions.iter())
+            .map(|tx| tx.signature[0])
+            .collect();
+        spec_sig_bytes.sort_unstable();
+        assert_eq!(
+            spec_sig_bytes,
+            vec![1, 2],
+            "signatures must match the synthesized txs"
+        );
+
+        // Fill the hole: the slot completes, so both the slot-prefix walk and the
+        // full-slot fallback independently re-derive the same 2 txs — dedup must
+        // swallow both re-derivations.
+        let hole_results = decoder.process_packets_arrival(std::slice::from_ref(&a0), 3_000);
+
+        let all_sigs: Vec<Bytes> = setup_results
+            .iter()
+            .chain(spec_results.iter())
+            .chain(hole_results.iter())
+            .flat_map(|r| r.transactions.iter())
+            .map(|tx| tx.signature.clone())
+            .collect();
+        let unique: std::collections::HashSet<Bytes> = all_sigs.iter().cloned().collect();
+        assert_eq!(unique.len(), all_sigs.len(), "no signature emitted twice");
+        assert_eq!(
+            unique.len(),
+            2,
+            "exactly the 2 synthesized txs, no more no less"
+        );
+    }
+
+    #[test]
+    fn speculative_and_fec_set_completion_dedup_when_coding_arrives_late() {
+        let payload = entries_payload(&[minimal_legacy_tx(3), minimal_legacy_tx(4)]);
+        let q = payload.len() / 4;
+        let d0 = legacy_data_shred_fec(800, 0, 0, 0, &payload[..q]);
+        let d1 = legacy_data_shred_fec(800, 1, 0, 0, &payload[q..q * 2]);
+        let d2 = legacy_data_shred_fec(800, 2, 0, 0, &payload[q * 2..q * 3]);
+        let d3 = legacy_data_shred_fec(800, 3, 0, 0, &payload[q * 3..]);
+        let coding = legacy_coding_shred(800, 4, 0, 4, 1, 0);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(true);
+
+        let spec_results = decoder.process_packets_arrival(&[d0, d1, d2, d3], 1_000);
+        let spec_txs: usize = spec_results.iter().map(|r| r.transactions.len()).sum();
+        assert_eq!(
+            spec_txs, 2,
+            "speculation must get both txs before the coding shred ever arrives"
+        );
+
+        // The coding shred arrives after every data shred is already present: the
+        // FEC set becomes complete (data_count == num_data_shreds) and the
+        // FEC-set completion path fires for the set speculation already covered.
+        let late_results = decoder.process_packets_arrival(std::slice::from_ref(&coding), 2_000);
+
+        let all_sigs: Vec<Bytes> = spec_results
+            .iter()
+            .chain(late_results.iter())
+            .flat_map(|r| r.transactions.iter())
+            .map(|tx| tx.signature.clone())
+            .collect();
+        let unique: std::collections::HashSet<Bytes> = all_sigs.iter().cloned().collect();
+        assert_eq!(unique.len(), all_sigs.len(), "no signature emitted twice");
+        assert_eq!(unique.len(), 2, "exactly the 2 synthesized txs");
+
+        assert_eq!(
+            decoder.metrics().txs_delivered_speculative,
+            2,
+            "speculation must have delivered both txs pre-coding"
+        );
+        assert_eq!(
+            decoder.metrics().txs_delivered_via_data + decoder.metrics().txs_delivered_via_recovery,
+            0,
+            "nothing left for the FEC-set path once speculation got everything"
         );
     }
 }
