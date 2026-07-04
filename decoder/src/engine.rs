@@ -262,6 +262,16 @@ impl PrefixParser {
         }
         out
     }
+
+    /// True when the parser consumed everything appended so far and stopped at
+    /// a chunk boundary — i.e. the byte stream so far is a complete, valid
+    /// prefix with no pending partial entry/tx.
+    fn is_clean(&self) -> bool {
+        !self.failed
+            && self.buffer.is_empty()
+            && self.pending.is_empty()
+            && matches!(self.state, PrefixParserState::ChunkLen)
+    }
 }
 
 impl Default for PrefixParser {
@@ -1743,6 +1753,24 @@ impl ShredDecoder {
 
         self.metrics.fec_set_decode_attempts += 1;
         self.slot_stats_mut(fec_id.slot).fec_set_attempts += 1;
+
+        // Speculative already parsed and emitted this entire set, ending exactly at
+        // a chunk boundary: nothing new can come from re-parsing, and a clean
+        // boundary means no truncated tail spans into the successor (no join stash
+        // needed). Skip the O(set) re-assemble + re-parse.
+        if let Some(progress) = self.speculative_emitted.get(&fec_id)
+            && progress.shreds >= num_data
+            && progress.parser.is_clean()
+        {
+            self.decoded_fec_sets.insert(fec_id);
+            self.fec_decoded_slots.insert(fec_id.slot);
+            self.metrics.fec_set_decode_successes += 1;
+            if used_fec_recovery {
+                self.metrics.fec_sets_decoded_with_recovery += 1;
+            }
+            self.slot_stats_mut(fec_id.slot).fec_set_successes += 1;
+            return;
+        }
 
         let slot_data = match self.slots.get(&fec_id.slot) {
             Some(s) => s,
@@ -3467,5 +3495,180 @@ mod tests {
 
         assert_eq!(decoder.metrics().txs_delivered_via_recovery, 0);
         assert_eq!(decoder.metrics().fec_sets_decoded_with_recovery, 0);
+    }
+
+    #[test]
+    fn speculative_full_consumption_skips_completion_reparse() {
+        // fec_set_index=4 (not 0) keeps this set off the slot-wide prefix walk, so
+        // the per-FEC-set `speculative_emitted` parser (not `slot_prefix_emitted`)
+        // is what the early-out inspects.
+        let slot = 973;
+        let payload = entries_payload(&[minimal_legacy_tx(31), minimal_legacy_tx(32)]);
+        let q = payload.len() / 4;
+        let d4 = legacy_data_shred_fec(slot, 4, 4, 0, &payload[..q]);
+        let d5 = legacy_data_shred_fec(slot, 5, 4, 0, &payload[q..q * 2]);
+        let d6 = legacy_data_shred_fec(slot, 6, 4, 0, &payload[q * 2..q * 3]);
+        let d7 = legacy_data_shred_fec(slot, 7, 4, 0, &payload[q * 3..]);
+        let coding = legacy_coding_shred(slot, 1000, 4, 4, 1, 0);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(true);
+
+        let spec_results = decoder.process_packets_arrival(&[d4, d5, d6, d7], 1_000);
+        let spec_txs: usize = spec_results.iter().map(|r| r.transactions.len()).sum();
+        assert_eq!(
+            spec_txs, 2,
+            "speculation must fully consume this set's entry chunk before completion"
+        );
+        assert_eq!(decoder.metrics().fec_set_decode_successes, 0);
+        let extracted_before =
+            decoder.metrics().txs_from_data_shreds + decoder.metrics().txs_from_fec_recovery;
+
+        let completion_results =
+            decoder.process_packets_arrival(std::slice::from_ref(&coding), 2_000);
+        assert!(
+            completion_results.iter().all(|r| r.transactions.is_empty()),
+            "nothing new to emit — the set was already fully speculated"
+        );
+        assert_eq!(
+            decoder.metrics().fec_set_decode_successes,
+            1,
+            "completion still marks the set decoded via the early-out"
+        );
+        assert_eq!(
+            decoder.metrics().txs_from_data_shreds + decoder.metrics().txs_from_fec_recovery,
+            extracted_before,
+            "the early-out skips the re-parse that would otherwise bump these"
+        );
+    }
+
+    #[test]
+    fn early_out_and_full_reparse_agree_on_final_signatures() {
+        let slot = 974;
+        let payload = entries_payload(&[minimal_legacy_tx(41), minimal_legacy_tx(42)]);
+        let q = payload.len() / 4;
+
+        let mut spec_decoder = ShredDecoder::new();
+        spec_decoder.set_speculative(true);
+        let d4 = legacy_data_shred_fec(slot, 4, 4, 0, &payload[..q]);
+        let d5 = legacy_data_shred_fec(slot, 5, 4, 0, &payload[q..q * 2]);
+        let d6 = legacy_data_shred_fec(slot, 6, 4, 0, &payload[q * 2..q * 3]);
+        let d7 = legacy_data_shred_fec(slot, 7, 4, 0, &payload[q * 3..]);
+        let coding = legacy_coding_shred(slot, 1000, 4, 4, 1, 0);
+        let mut spec_sigs: Vec<u8> = spec_decoder
+            .process_packets_arrival(&[d4, d5, d6, d7], 1_000)
+            .iter()
+            .flat_map(|r| r.transactions.iter())
+            .map(|tx| tx.signature[0])
+            .collect();
+        spec_sigs.extend(
+            spec_decoder
+                .process_packets_arrival(std::slice::from_ref(&coding), 2_000)
+                .iter()
+                .flat_map(|r| r.transactions.iter())
+                .map(|tx| tx.signature[0]),
+        );
+        spec_sigs.sort_unstable();
+
+        let mut full_decoder = ShredDecoder::new();
+        full_decoder.set_speculative(false);
+        let d4 = legacy_data_shred_fec(slot, 4, 4, 0, &payload[..q]);
+        let d5 = legacy_data_shred_fec(slot, 5, 4, 0, &payload[q..q * 2]);
+        let d6 = legacy_data_shred_fec(slot, 6, 4, 0, &payload[q * 2..q * 3]);
+        let d7 = legacy_data_shred_fec(slot, 7, 4, 0, &payload[q * 3..]);
+        let coding = legacy_coding_shred(slot, 1000, 4, 4, 1, 0);
+        let mut full_sigs: Vec<u8> = full_decoder
+            .process_packets_arrival(&[d4, d5, d6, d7, coding.clone()], 1_000)
+            .iter()
+            .flat_map(|r| r.transactions.iter())
+            .map(|tx| tx.signature[0])
+            .collect();
+        full_sigs.sort_unstable();
+
+        assert_eq!(spec_sigs, vec![41, 42]);
+        assert_eq!(full_sigs, vec![41, 42]);
+        assert_eq!(
+            spec_sigs, full_sigs,
+            "early-out and full re-parse must agree on the final signature set"
+        );
+
+        // Both paths must leave the set in `decoded_fec_sets`: re-delivering the
+        // completing coding shred must be a no-op either way.
+        let repeat = full_decoder.process_packets_arrival(std::slice::from_ref(&coding), 3_000);
+        assert!(
+            repeat.iter().all(|r| r.transactions.is_empty()),
+            "set already decoded — re-delivery must be a no-op regardless of path taken"
+        );
+    }
+
+    #[test]
+    fn straddling_tx_falls_through_to_cross_fec_join() {
+        let slot = 975;
+        let tx_a = minimal_legacy_tx(51);
+        let tx_b = minimal_legacy_tx(52);
+        let tx_a_len = tx_a.len();
+        let payload = entries_payload(&[tx_a, tx_b]);
+
+        // Split 20 bytes into tx_b's 64-byte signature (a run of constant
+        // `signature_byte`s): the successor's own byte stream then starts with 8
+        // bytes that are always > 1024 as a little-endian `num_entries`, so its
+        // standalone parse is deterministically empty+truncated regardless of
+        // signature value, which is what drives it into the forward-join lookup.
+        let boundary = 8 + 48 + tx_a_len + 20;
+        let (n_bytes, succ_bytes) = payload.split_at(boundary);
+
+        let qn = n_bytes.len() / 4;
+        let d4 = legacy_data_shred_fec(slot, 4, 4, 0, &n_bytes[..qn]);
+        let d5 = legacy_data_shred_fec(slot, 5, 4, 0, &n_bytes[qn..qn * 2]);
+        let d6 = legacy_data_shred_fec(slot, 6, 4, 0, &n_bytes[qn * 2..qn * 3]);
+        let d7 = legacy_data_shred_fec(slot, 7, 4, 0, &n_bytes[qn * 3..]);
+        let coding_n = legacy_coding_shred(slot, 2000, 4, 4, 1, 0);
+
+        let qs = succ_bytes.len() / 4;
+        let d8 = legacy_data_shred_fec(slot, 8, 8, 0, &succ_bytes[..qs]);
+        let d9 = legacy_data_shred_fec(slot, 9, 8, 0, &succ_bytes[qs..qs * 2]);
+        let d10 = legacy_data_shred_fec(slot, 10, 8, 0, &succ_bytes[qs * 2..qs * 3]);
+        let d11 = legacy_data_shred_fec(slot, 11, 8, 0, &succ_bytes[qs * 3..]);
+        let coding_succ = legacy_coding_shred(slot, 2001, 8, 4, 1, 0);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(true);
+
+        let n_results = decoder.process_packets_arrival(&[d4, d5, d6, d7, coding_n], 1_000);
+        let mut n_sigs: Vec<u8> = n_results
+            .iter()
+            .flat_map(|r| r.transactions.iter())
+            .map(|tx| tx.signature[0])
+            .collect();
+        n_sigs.sort_unstable();
+        assert_eq!(
+            n_sigs,
+            vec![51],
+            "only the complete leading tx emits; the straddler waits for the join"
+        );
+        assert_eq!(
+            decoder.metrics().fec_set_decode_truncations,
+            1,
+            "the partial trailing tx must be detected as truncation, not skipped as clean"
+        );
+
+        let succ_results = decoder.process_packets_arrival(&[d8, d9, d10, d11, coding_succ], 2_000);
+        let mut succ_sigs: Vec<u8> = succ_results
+            .iter()
+            .flat_map(|r| r.transactions.iter())
+            .map(|tx| tx.signature[0])
+            .collect();
+        succ_sigs.sort_unstable();
+        assert_eq!(
+            succ_sigs,
+            vec![52],
+            "the cross-FEC join must recover the straddling tx exactly once"
+        );
+        assert_eq!(decoder.metrics().cross_fec_joins_succeeded, 1);
+
+        let mut all_sigs: Vec<u8> = n_sigs;
+        all_sigs.extend(succ_sigs);
+        all_sigs.sort_unstable();
+        assert_eq!(all_sigs, vec![51, 52], "each tx emitted exactly once");
     }
 }
