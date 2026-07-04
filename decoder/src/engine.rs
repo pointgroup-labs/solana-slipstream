@@ -1772,6 +1772,27 @@ impl ShredDecoder {
             return;
         }
 
+        // Set 0 (and any set the slot-wide prefix run already reached) is served by
+        // the slot-prefix parser, not the per-set one, so 015's check above misses it.
+        // The slot-prefix parser is continuous across FEC boundaries and counts shreds
+        // from slot index 0, so `shreds >= fec_set_index + num_data` means it consumed
+        // past this set's end; `is_clean()` means it did so at a chunk boundary — no
+        // truncated tail straddles into the successor, and every tx here is already in
+        // emitted_sigs. Skip the re-assemble + re-parse.
+        if let Some(progress) = self.slot_prefix_emitted.get(&fec_id.slot)
+            && (progress.shreds as u64) >= fec_id.fec_set_index as u64 + num_data as u64
+            && progress.parser.is_clean()
+        {
+            self.decoded_fec_sets.insert(fec_id);
+            self.fec_decoded_slots.insert(fec_id.slot);
+            self.metrics.fec_set_decode_successes += 1;
+            if used_fec_recovery {
+                self.metrics.fec_sets_decoded_with_recovery += 1;
+            }
+            self.slot_stats_mut(fec_id.slot).fec_set_successes += 1;
+            return;
+        }
+
         let slot_data = match self.slots.get(&fec_id.slot) {
             Some(s) => s,
             None => return,
@@ -3670,5 +3691,179 @@ mod tests {
         all_sigs.extend(succ_sigs);
         all_sigs.sort_unstable();
         assert_eq!(all_sigs, vec![51, 52], "each tx emitted exactly once");
+    }
+
+    #[test]
+    fn slot_prefix_early_out_skips_set0_completion_reparse() {
+        // fec_set_index=0 keeps this set on the slot-wide prefix walk instead of
+        // the per-set `speculative_emitted` parser 015's early-out inspects — the
+        // slot-prefix walk claims fec_set_index=0 as soon as it starts making
+        // progress, so `speculative_emitted` for this set stays empty and only
+        // the new `slot_prefix_emitted` early-out can fire here.
+        let slot = 976;
+        let payload = entries_payload(&[minimal_legacy_tx(61), minimal_legacy_tx(62)]);
+        let q = payload.len() / 4;
+        let d0 = legacy_data_shred_fec(slot, 0, 0, 0, &payload[..q]);
+        let d1 = legacy_data_shred_fec(slot, 1, 0, 0, &payload[q..q * 2]);
+        let d2 = legacy_data_shred_fec(slot, 2, 0, 0, &payload[q * 2..q * 3]);
+        let d3 = legacy_data_shred_fec(slot, 3, 0, DATA_COMPLETE_FLAG, &payload[q * 3..]);
+        let coding = legacy_coding_shred(slot, 4, 0, 4, 1, 0);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(true);
+
+        let prefix_results = decoder.process_packets_arrival(&[d0, d1, d2, d3], 1_000);
+        let prefix_txs: usize = prefix_results.iter().map(|r| r.transactions.len()).sum();
+        assert_eq!(
+            prefix_txs, 2,
+            "the slot-prefix walk must fully consume set 0's entry chunk before completion"
+        );
+        assert_eq!(decoder.metrics().fec_set_decode_successes, 0);
+        let extracted_before =
+            decoder.metrics().txs_from_data_shreds + decoder.metrics().txs_from_fec_recovery;
+
+        let completion_results =
+            decoder.process_packets_arrival(std::slice::from_ref(&coding), 2_000);
+        assert!(
+            completion_results.iter().all(|r| r.transactions.is_empty()),
+            "nothing new to emit — set 0 was already fully covered by the slot-prefix walk"
+        );
+        assert_eq!(
+            decoder.metrics().fec_set_decode_successes,
+            1,
+            "completion still marks the set decoded via the slot-prefix early-out"
+        );
+        assert_eq!(
+            decoder.metrics().txs_from_data_shreds + decoder.metrics().txs_from_fec_recovery,
+            extracted_before,
+            "the slot-prefix early-out skips the re-parse that would otherwise bump these"
+        );
+
+        let repeat = decoder.process_packets_arrival(
+            &[
+                legacy_data_shred_fec(slot, 0, 0, 0, &payload[..q]),
+                legacy_data_shred_fec(slot, 1, 0, 0, &payload[q..q * 2]),
+                legacy_data_shred_fec(slot, 2, 0, 0, &payload[q * 2..q * 3]),
+                legacy_data_shred_fec(slot, 3, 0, DATA_COMPLETE_FLAG, &payload[q * 3..]),
+                legacy_coding_shred(slot, 4, 0, 4, 1, 0),
+            ],
+            3_000,
+        );
+        assert!(
+            repeat.iter().all(|r| r.transactions.is_empty()),
+            "the set is already in decoded_fec_sets — re-feeding must be a no-op"
+        );
+    }
+
+    #[test]
+    fn slot_prefix_not_clean_falls_through_at_set_boundary() {
+        // Same straddling-tx setup as `straddling_tx_falls_through_to_cross_fec_join`,
+        // but at fec_set_index=0/4 (not 4/8) so the slot-wide prefix walk actually
+        // covers set 0: when set 0 completes, the walk is sitting mid-`tx_b`
+        // (`is_clean() == false`), which must force the fall-through to the full
+        // completion path rather than the new early-out.
+        let slot = 977;
+        let tx_a = minimal_legacy_tx(81);
+        let tx_b = minimal_legacy_tx(82);
+        let tx_a_len = tx_a.len();
+        let payload = entries_payload(&[tx_a, tx_b]);
+
+        let boundary = 8 + 48 + tx_a_len + 20;
+        let (n_bytes, succ_bytes) = payload.split_at(boundary);
+
+        let qn = n_bytes.len() / 4;
+        let d0 = legacy_data_shred_fec(slot, 0, 0, 0, &n_bytes[..qn]);
+        let d1 = legacy_data_shred_fec(slot, 1, 0, 0, &n_bytes[qn..qn * 2]);
+        let d2 = legacy_data_shred_fec(slot, 2, 0, 0, &n_bytes[qn * 2..qn * 3]);
+        let d3 = legacy_data_shred_fec(slot, 3, 0, 0, &n_bytes[qn * 3..]);
+        let coding_n = legacy_coding_shred(slot, 2000, 0, 4, 1, 0);
+
+        let qs = succ_bytes.len() / 4;
+        let d4 = legacy_data_shred_fec(slot, 4, 4, 0, &succ_bytes[..qs]);
+        let d5 = legacy_data_shred_fec(slot, 5, 4, 0, &succ_bytes[qs..qs * 2]);
+        let d6 = legacy_data_shred_fec(slot, 6, 4, 0, &succ_bytes[qs * 2..qs * 3]);
+        let d7 = legacy_data_shred_fec(slot, 7, 4, 0, &succ_bytes[qs * 3..]);
+        let coding_succ = legacy_coding_shred(slot, 2001, 4, 4, 1, 0);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(true);
+
+        let extracted_before = decoder.metrics().fec_set_transactions_extracted;
+        let n_results = decoder.process_packets_arrival(&[d0, d1, d2, d3, coding_n], 1_000);
+        assert_eq!(
+            decoder.metrics().fec_set_decode_successes,
+            1,
+            "set 0 must still complete via the full path, not the early-out"
+        );
+        assert!(
+            decoder.metrics().fec_set_transactions_extracted > extracted_before,
+            "the full completion path must have run its re-parse on set 0"
+        );
+
+        let succ_results = decoder.process_packets_arrival(&[d4, d5, d6, d7, coding_succ], 2_000);
+
+        let mut all_sigs: Vec<u8> = n_results
+            .iter()
+            .chain(succ_results.iter())
+            .flat_map(|r| r.transactions.iter())
+            .map(|tx| tx.signature[0])
+            .collect();
+        all_sigs.sort_unstable();
+        assert_eq!(
+            all_sigs,
+            vec![81, 82],
+            "both txs, including the straddler, emitted exactly once across all results"
+        );
+    }
+
+    #[test]
+    fn slot_prefix_early_out_matches_full_reparse_signatures() {
+        let slot = 978;
+        let payload = entries_payload(&[minimal_legacy_tx(91), minimal_legacy_tx(92)]);
+        let q = payload.len() / 4;
+
+        let mut spec_decoder = ShredDecoder::new();
+        spec_decoder.set_speculative(true);
+        let d0 = legacy_data_shred_fec(slot, 0, 0, 0, &payload[..q]);
+        let d1 = legacy_data_shred_fec(slot, 1, 0, 0, &payload[q..q * 2]);
+        let d2 = legacy_data_shred_fec(slot, 2, 0, 0, &payload[q * 2..q * 3]);
+        let d3 = legacy_data_shred_fec(slot, 3, 0, DATA_COMPLETE_FLAG, &payload[q * 3..]);
+        let coding = legacy_coding_shred(slot, 4, 0, 4, 1, 0);
+        let mut spec_sigs: Vec<u8> = spec_decoder
+            .process_packets_arrival(&[d0, d1, d2, d3], 1_000)
+            .iter()
+            .flat_map(|r| r.transactions.iter())
+            .map(|tx| tx.signature[0])
+            .collect();
+        spec_sigs.extend(
+            spec_decoder
+                .process_packets_arrival(std::slice::from_ref(&coding), 2_000)
+                .iter()
+                .flat_map(|r| r.transactions.iter())
+                .map(|tx| tx.signature[0]),
+        );
+        spec_sigs.sort_unstable();
+
+        let mut full_decoder = ShredDecoder::new();
+        full_decoder.set_speculative(false);
+        let d0 = legacy_data_shred_fec(slot, 0, 0, 0, &payload[..q]);
+        let d1 = legacy_data_shred_fec(slot, 1, 0, 0, &payload[q..q * 2]);
+        let d2 = legacy_data_shred_fec(slot, 2, 0, 0, &payload[q * 2..q * 3]);
+        let d3 = legacy_data_shred_fec(slot, 3, 0, DATA_COMPLETE_FLAG, &payload[q * 3..]);
+        let coding = legacy_coding_shred(slot, 4, 0, 4, 1, 0);
+        let mut full_sigs: Vec<u8> = full_decoder
+            .process_packets_arrival(&[d0, d1, d2, d3, coding], 1_000)
+            .iter()
+            .flat_map(|r| r.transactions.iter())
+            .map(|tx| tx.signature[0])
+            .collect();
+        full_sigs.sort_unstable();
+
+        assert_eq!(spec_sigs, vec![91, 92]);
+        assert_eq!(full_sigs, vec![91, 92]);
+        assert_eq!(
+            spec_sigs, full_sigs,
+            "slot-prefix early-out and full re-parse must agree on the final signature set"
+        );
     }
 }
