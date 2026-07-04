@@ -16,6 +16,11 @@ use crate::proto::{
     slipstream_service_server::{SlipstreamService, SlipstreamServiceServer},
 };
 
+/// Max account keys a single subscriber may pass in `accounts`. A legitimate
+/// filter is far smaller; the cap stops an unauthenticated client from forcing
+/// a huge per-connection HashSet (memory DoS).
+const MAX_FILTER_ACCOUNTS: usize = 10_000;
+
 /// Subscribers share `Arc<Transaction>` over the broadcast channel; binary
 /// fields are `bytes::Bytes` so per-subscriber clone is O(1).
 pub struct SlipstreamImpl {
@@ -67,6 +72,13 @@ impl SlipstreamService for SlipstreamImpl {
             .unwrap_or_else(|| "unknown".to_string());
 
         let accounts_filter_strings: Vec<String> = request.into_inner().accounts;
+        if accounts_filter_strings.len() > MAX_FILTER_ACCOUNTS {
+            return Err(Status::invalid_argument(format!(
+                "too many accounts in filter: {} (max {})",
+                accounts_filter_strings.len(),
+                MAX_FILTER_ACCOUNTS
+            )));
+        }
         let filter_desc = if accounts_filter_strings.is_empty() {
             "all".to_string()
         } else {
@@ -354,6 +366,32 @@ mod tests {
         let result = interceptor.call(request);
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn oversized_account_filter_is_rejected() {
+        let (tx, _rx) = broadcast::channel(100);
+        let metrics = Arc::new(ServerMetrics::new());
+        let registry = FilterRegistry::new();
+        let service = SlipstreamImpl::new(tx, metrics, registry);
+
+        let accounts = vec![String::from("x"); MAX_FILTER_ACCOUNTS + 1];
+        let request = Request::new(StreamTransactionsRequest { accounts });
+        let result = service.stream_transactions(request).await;
+
+        assert!(result.is_err());
+        assert_eq!(result.err().unwrap().code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn in_range_account_filter_is_accepted() {
+        let (tx, _rx) = broadcast::channel(100);
+        let metrics = Arc::new(ServerMetrics::new());
+        let registry = FilterRegistry::new();
+        let service = SlipstreamImpl::new(tx, metrics, registry);
+
+        let request = Request::new(StreamTransactionsRequest { accounts: vec![] });
+        assert!(service.stream_transactions(request).await.is_ok());
     }
 
     #[tokio::test]
