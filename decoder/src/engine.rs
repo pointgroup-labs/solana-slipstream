@@ -85,6 +85,18 @@ const SHREDS_PER_SLOT: usize = 128;
 // a wildly high value.
 const MAX_SLOT_JUMP: Slot = 1000;
 
+// Real Solana slots carry at most ~32K data shreds (MAX_DATA_SHREDS_PER_SLOT =
+// 2^15) plus coding; 100_000 is a ~3x-margin ceiling. A larger `index` is
+// malformed and, left unbounded, becomes `complete_index` and drives an
+// O(index) slot-assembly scan (`0..=complete_index`) — a single packet would
+// stall a worker for seconds.
+const MAX_SHRED_INDEX: u32 = 100_000;
+
+// A data shred's position within its FEC set is < num_data_shreds, itself capped
+// at 64 in `parse_shred_header`. Bounds the `(index - fec_set_index) as u16` cast
+// so a huge delta can't wrap into a valid FEC data slot.
+const MAX_DATA_SHREDS_PER_FEC_SET: u32 = 64;
+
 #[derive(Debug, Clone)]
 struct ShredInfo {
     slot: Slot,
@@ -321,6 +333,13 @@ fn parse_shred(data: Bytes, storage: ShredStorage) -> ParseResult {
         Ok(bytes) => u32::from_le_bytes(bytes),
         Err(_) => return ParseResult::InvalidVariant,
     };
+
+    // Bound both index fields: an out-of-range `index` becomes `complete_index`
+    // and drives an O(index) assembly scan; `fec_set_index > index` is malformed
+    // for a data shred (its position within the set would underflow).
+    if index > MAX_SHRED_INDEX || fec_set_index > index {
+        return ParseResult::InvalidVariant;
+    }
 
     let flags = data[OFFSET_OF_FLAGS];
     // LAST_IN_SLOT requires both bits (0xC0) to be set.
@@ -990,16 +1009,20 @@ impl ShredDecoder {
                 slot,
                 fec_set_index,
             };
-            // Guard against underflow from corrupted data.
+            // `index >= fec_set_index` holds here (raw_data_for_fec is Some only
+            // then), so the subtraction can't underflow; the `delta` bound stops a
+            // large value from truncating into a valid slot on the `as u16` cast.
             if let Some(raw_data) = raw_data_for_fec {
-                let position = (index - fec_set_index) as u16;
-
-                if let Some(fec_set) = self.fec_sets.get_mut(&fec_id) {
-                    // FEC operates on full shred data (header + payload), not just payload.
-                    fec_set.add_data_shred(position, raw_data);
-                    self.updated_fec_sets.insert(fec_id);
-                    if fec_set.is_complete() {
-                        self.completed_fec_sets.push(fec_id);
+                let delta = index - fec_set_index;
+                if delta < MAX_DATA_SHREDS_PER_FEC_SET {
+                    let position = delta as u16;
+                    if let Some(fec_set) = self.fec_sets.get_mut(&fec_id) {
+                        // FEC operates on full shred data (header + payload), not just payload.
+                        fec_set.add_data_shred(position, raw_data);
+                        self.updated_fec_sets.insert(fec_id);
+                        if fec_set.is_complete() {
+                            self.completed_fec_sets.push(fec_id);
+                        }
                     }
                 }
                 // We don't create FEC sets from data shreds alone — num_data_shreds
@@ -2742,6 +2765,35 @@ mod tests {
         let results = decoder.process_packets(&invalid);
         assert!(results.is_empty());
         assert_eq!(decoder.metrics().parse_errors, 2);
+    }
+
+    #[test]
+    fn oversized_shred_index_is_rejected_not_scanned() {
+        // Regression: a LAST_IN_SLOT shred with a huge index once set
+        // complete_index ~4.29e9 and drove a multi-billion-iteration assembly
+        // scan (single-packet CPU DoS). It must now be rejected at parse time.
+        let mut decoder = ShredDecoder::new();
+        let shred = legacy_data_shred_flags(1_000, 4_000_000_000, LAST_IN_SLOT_FLAG, &[0u8; 8]);
+        let results = decoder.process_packets(std::slice::from_ref(&shred));
+        assert!(results.is_empty());
+        assert_eq!(
+            decoder.tracked_slots(),
+            0,
+            "oversized-index shred must not create a slot"
+        );
+        assert!(decoder.metrics().parse_errors >= 1);
+    }
+
+    #[test]
+    fn in_range_shred_index_is_accepted() {
+        let mut decoder = ShredDecoder::new();
+        let shred = legacy_data_shred(2_000, 5, false, &[0u8; 8]);
+        let _ = decoder.process_packets(std::slice::from_ref(&shred));
+        assert_eq!(
+            decoder.tracked_slots(),
+            1,
+            "a valid low-index shred must be tracked"
+        );
     }
 
     fn legacy_data_shred_flags(slot: u64, index: u32, flags: u8, payload: &[u8]) -> Bytes {
