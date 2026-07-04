@@ -178,7 +178,7 @@ stack (softirq → socket buffer → `recvmmsg` copy). Treat it as a p99/backlog
 it can remove kernel socket wait, but it cannot deliver a tx before the required
 shred bytes arrive.
 
-> **⚠️ RUNTIME UNVERIFIED.** `server/src/afxdp.rs` is compile- and clippy-clean on
+> **⚠️ RUNTIME UNVERIFIED.** `ingest/src/afxdp.rs` is compile- and clippy-clean on
 > Linux under `--features afxdp` (verified on real Linux; a Codex review also
 > fixed a drop-order use-after-free and a partial-start thread leak). It has **not
 > been run against a real XDP-capable NIC** — no such hardware exists in CI or a
@@ -206,7 +206,7 @@ sudo ./target/release/solana_slipstream \
 
 ### Implementation
 
-The receiver lives in **`server/src/afxdp.rs`** (Linux + `afxdp` feature,
+The receiver lives in **`ingest/src/afxdp.rs`** (Linux + `afxdp` feature,
 ~390 lines). It uses [`xdpilone`](https://crates.io/crates/xdpilone) 1.3.0 — a
 pure-Rust XSK binding (libc + spin only, no libbpf/libxdp). One XSK socket per
 RX queue, each on a core-pinned thread; each drains its RX ring, stamps a wall-
@@ -215,8 +215,9 @@ clock `arrival_ns`, and routes straight to decoder workers via
 to a single queue.
 
 Read the source for the real API usage — it is the reference, not a paraphrase
-of it. The module is gated `#[cfg(all(target_os = "linux", feature = "afxdp"))]`
-in `server/src/main.rs`.
+of it. The module is defined in the ingest crate (gated
+`#[cfg(all(target_os = "linux", feature = "afxdp"))]` in `ingest/src/lib.rs`);
+`server/src/main.rs` re-exports it for the binary.
 
 ### Notes on the AF_XDP path
 

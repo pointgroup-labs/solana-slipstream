@@ -34,7 +34,7 @@ Listeners are independent (one socket each, one thread pool each) and route pack
 | `solana-slipstream-proto`   | gRPC contract + Jito auth/shredstream proto definitions |
 | `solana-slipstream-decoder` | Pure shred → transaction pipeline. No I/O, no network. |
 | `solana-slipstream-ingest`  | Reusable UDP/AF_XDP shred ingest + source racing for embedded bots. See [`ingest/README.md`](ingest/README.md). |
-| `solana-slipstream`         | Binary: listeners, decoder runtime, gRPC server, pcap replay |
+| `solana-slipstream`         | Binary: decoder runtime, gRPC server, Jito heartbeat, pcap replay (ingest via `solana-slipstream-ingest`) |
 
 For embedded bots, use `solana-slipstream-ingest` with `solana-slipstream-decoder`: packets go `listener -> decoder worker -> CallbackEmitter` in-process, with no protobuf encode, broadcast fan-out, or gRPC hop. The decoder is also consumable by itself; it has no dependency on `tonic`, `prost`, `reqwest`, or any socket type.
 
@@ -220,6 +220,7 @@ No end-to-end latency number is quoted here. Wall-clock NIC-to-subscriber latenc
 proto/      protobuf definitions (slipstream + Jito services)
 decoder/    shred parsing, FEC recovery, transaction extraction
 ingest/     reusable UDP/AF_XDP listeners and source racing
-server/     binary: listeners, gRPC server, Jito heartbeat, pcap replay
-docs/       design notes and specs
+server/     binary: decoder runtime, gRPC server, Jito heartbeat, pcap replay (ingest via the ingest crate)
+bench/      microbenchmarks + vendored shred fixtures
+docs/       design and tuning notes
 ```
