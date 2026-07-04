@@ -98,4 +98,26 @@ ignore = [
   # Residual risk: none in production. Vulnerable code path requires generating
   #                signing keys with old rand, which only the bench dev-dep links.
   "RUSTSEC-2026-0097",
+
+  # memmap2 0.9.10 unsound — unchecked pointer offset (published 2026-06-20).
+  # Fixed in: >=0.11.15.
+  # Blocker: solana-runtime / solana-accounts-db / solana-bucket-map 4.0 pin
+  #          memmap2 0.9, all reached only via solana-ledger 4.0 (bench dev-dep).
+  # Residual risk: none in production. `cargo tree -e no-dev -i memmap2` matches
+  #                no production crate (decoder/server/ingest/proto never mmap).
+  "RUSTSEC-2026-0186",
+
+  # quinn-proto 0.11.14 remote memory exhaustion via unbounded out-of-order
+  # stream reassembly (published 2026-06).
+  # Fixed in: >=0.11.15.
+  # Blocker: quinn 0.11 -> solana-streamer 4.0 -> solana-ledger 4.0 (bench dev-dep).
+  # Residual risk: none in production. `cargo tree -e no-dev -i quinn-proto` is
+  #                empty — production speaks no QUIC (gRPC over h2c/TLS only).
+  "RUSTSEC-2026-0185",
+
+  # proc-macro-error2 unmaintained — proc-macro helper, no security CVE.
+  # Fixed in: no maintained successor adopted upstream.
+  # Blocker: aquamarine 0.6 -> solana-runtime 4.0 -> solana-ledger 4.0 (bench dev-dep).
+  # Residual risk: none in production. Proc-macros do not ship into binaries.
+  "RUSTSEC-2026-0173",
 ]
