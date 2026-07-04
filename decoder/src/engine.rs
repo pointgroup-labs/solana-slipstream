@@ -983,6 +983,17 @@ impl ShredDecoder {
             let slot_data = self.slots.entry(slot).or_default();
 
             if slot_data.shreds.contains_key(&index) {
+                let fec_id = FecSetId {
+                    slot,
+                    fec_set_index,
+                };
+                if self.fec_sets.get(&fec_id).is_some_and(|s| {
+                    index >= fec_set_index
+                        && s.synthesized_positions()
+                            .contains(&((index - fec_set_index) as u16))
+                }) {
+                    self.metrics.late_data_after_recovery += 1;
+                }
                 self.metrics.duplicates_skipped += 1;
                 return;
             }
@@ -1728,6 +1739,7 @@ impl ShredDecoder {
         let num_data = fec_set.num_data_shreds as u32;
         // Was this set completed via Reed-Solomon recovery
         let used_fec_recovery = fec_set.was_recovered();
+        let synthesized: Vec<u16> = fec_set.synthesized_positions().to_vec();
 
         self.metrics.fec_set_decode_attempts += 1;
         self.slot_stats_mut(fec_id.slot).fec_set_attempts += 1;
@@ -1741,18 +1753,27 @@ impl ShredDecoder {
         // so the slot-head stamp would understate latency by the recovery delay.
         let first_seen_ns = arrival_ns;
         let mut payload = BytesMut::with_capacity(num_data as usize * AVG_PAYLOAD_SIZE);
+        // Byte ranges within `payload` contributed by a synthesized (RS-filled)
+        // shred, used below to attribute individual txs rather than the whole set.
+        let mut synth_ranges: Vec<(usize, usize)> = Vec::new();
 
         for i in 0..num_data {
             let shred_idx = fec_id.fec_set_index + i;
             match slot_data.shreds.get(&shred_idx) {
-                Some(shred) => payload.extend_from_slice(&shred.payload),
+                Some(shred) => {
+                    let start = payload.len();
+                    payload.extend_from_slice(&shred.payload);
+                    if synthesized.contains(&(i as u16)) {
+                        synth_ranges.push((start, payload.len()));
+                    }
+                }
                 None => return,
             }
         }
 
         let payload = payload.freeze();
 
-        let (transactions, _tx_ends, truncated) = self.extract_transactions_with_offsets(&payload);
+        let (transactions, tx_ends, truncated) = self.extract_transactions_with_offsets(&payload);
 
         if transactions.is_empty() {
             // Try forward join: a predecessor truncated and stashed for us.
@@ -1830,9 +1851,27 @@ impl ShredDecoder {
         self.slot_stats_mut(fec_id.slot).fec_set_successes += 1;
         self.metrics.fec_set_transactions_extracted += transactions.len() as u64;
         if used_fec_recovery {
-            self.metrics.txs_from_fec_recovery += transactions.len() as u64;
-        } else {
-            self.metrics.txs_from_data_shreds += transactions.len() as u64;
+            self.metrics.fec_sets_decoded_with_recovery += 1;
+        }
+
+        // A tx is "via recovery" only if its byte span overlaps a synthesized
+        // shred's range — the whole-set boolean would blame every tx in a
+        // 32-shred set on recovery even when only the last shred was rebuilt.
+        let mut tx_start = 0usize;
+        let recovery_dependent: Vec<bool> = tx_ends
+            .iter()
+            .map(|&end| {
+                let depends = synth_ranges.iter().any(|&(s, e)| tx_start < e && s < end);
+                tx_start = end;
+                depends
+            })
+            .collect();
+        for &depends in &recovery_dependent {
+            if depends {
+                self.metrics.txs_from_fec_recovery += 1;
+            } else {
+                self.metrics.txs_from_data_shreds += 1;
+            }
         }
 
         debug!(
@@ -1844,14 +1883,24 @@ impl ShredDecoder {
 
         // Push the primary result FIRST so downstream sees this slot's txs in
         // arrival order; only then attempt the retroactive cross-FEC join. Skip txs
-        // already emitted speculatively for this slot.
-        let emit_txs = self.skip_speculative(fec_id.slot, transactions);
-        if !emit_txs.is_empty() {
-            if used_fec_recovery {
-                self.metrics.txs_delivered_via_recovery += emit_txs.len() as u64;
-            } else {
-                self.metrics.txs_delivered_via_data += emit_txs.len() as u64;
+        // already emitted speculatively for this slot, carrying each survivor's
+        // recovery-dependence flag through the filter so the delivered split stays
+        // per-tx accurate.
+        let seen = self.emitted_sigs.get(&fec_id.slot);
+        let mut emit_txs = Vec::with_capacity(transactions.len());
+        let mut emit_recovery_dependent = Vec::with_capacity(transactions.len());
+        for (tx, depends) in transactions.into_iter().zip(recovery_dependent) {
+            if seen.is_some_and(|s| s.contains(&tx.signature)) {
+                continue;
             }
+            emit_recovery_dependent.push(depends);
+            emit_txs.push(tx);
+        }
+
+        if !emit_txs.is_empty() {
+            let via_recovery = emit_recovery_dependent.iter().filter(|&&d| d).count() as u64;
+            self.metrics.txs_delivered_via_recovery += via_recovery;
+            self.metrics.txs_delivered_via_data += emit_txs.len() as u64 - via_recovery;
             self.record_decode_result(fec_id.slot, emit_txs.len());
             self.record_emitted(fec_id.slot, &emit_txs);
             out.push(DecodeResult {
@@ -1970,6 +2019,9 @@ impl ShredDecoder {
         self.metrics.fec_set_transactions_extracted += new_txs.len() as u64;
         // Boundary txs are attributed to the successor set consumed at this hop:
         // if it needed Reed-Solomon recovery, these txs only exist because of FEC.
+        // Coarser than try_decode_fec_set's per-tx byte-range attribution — a join
+        // only has the whole successor set's was_recovered() to go on, so a
+        // recovery anywhere in that set blames every boundary tx from this join.
         if self
             .fec_sets
             .get(&successor_id)
@@ -3306,5 +3358,114 @@ mod tests {
             0,
             "nothing left for the FEC-set path once speculation got everything"
         );
+    }
+
+    /// Erasure shard for a legacy shred: the raw packet bytes zero-padded to
+    /// `size`, matching what `FecSet::add_data_shred` stores when the packet is
+    /// shorter than the erasure slice (the padding branch, offset=0 for legacy).
+    fn pad_to_shard(data: &Bytes, size: usize) -> Vec<u8> {
+        let mut v = data.to_vec();
+        v.resize(size, 0);
+        v
+    }
+
+    /// Like `legacy_coding_shred`, but with real Reed-Solomon parity content
+    /// appended after the 89-byte header instead of an empty payload.
+    fn legacy_coding_shred_with_parity(
+        slot: u64,
+        index: u32,
+        fec_set_index: u32,
+        num_data_shreds: u16,
+        num_coding_shreds: u16,
+        position: u16,
+        parity: &[u8],
+    ) -> Bytes {
+        const CODING_HEADER_SIZE: usize = 89;
+        let mut s = vec![0u8; CODING_HEADER_SIZE];
+        s[OFFSET_OF_SHRED_VARIANT] = VARIANT_LEGACY_CODE;
+        s[OFFSET_OF_SHRED_SLOT..OFFSET_OF_SHRED_SLOT + 8].copy_from_slice(&slot.to_le_bytes());
+        s[OFFSET_OF_SHRED_INDEX..OFFSET_OF_SHRED_INDEX + 4].copy_from_slice(&index.to_le_bytes());
+        s[OFFSET_OF_FEC_SET_INDEX..OFFSET_OF_FEC_SET_INDEX + 4]
+            .copy_from_slice(&fec_set_index.to_le_bytes());
+        s[83..85].copy_from_slice(&num_data_shreds.to_le_bytes());
+        s[85..87].copy_from_slice(&num_coding_shreds.to_le_bytes());
+        s[87..89].copy_from_slice(&position.to_le_bytes());
+        s.extend_from_slice(parity);
+        Bytes::from(s)
+    }
+
+    #[test]
+    fn late_real_shred_on_a_synthesized_position_is_a_race_win_not_a_duplicate() {
+        // Legacy erasure slice size (fec.rs's private LEGACY_SIZE_OF_ERASURE_ENCODED_SLICE).
+        const SHARD_SIZE: usize = 1139;
+        let slot = 950;
+        let payload = entries_payload(&[minimal_legacy_tx(21), minimal_legacy_tx(22)]);
+        let q = payload.len() / 4;
+        let d0 = legacy_data_shred_fec(slot, 0, 0, 0, &payload[..q]);
+        let d1 = legacy_data_shred_fec(slot, 1, 0, 0, &payload[q..q * 2]);
+        let d2 = legacy_data_shred_fec(slot, 2, 0, 0, &payload[q * 2..q * 3]);
+        let d3 = legacy_data_shred_fec(slot, 3, 0, LAST_IN_SLOT_FLAG, &payload[q * 3..]);
+
+        // Encode real RS parity over the same padded shards the decoder would
+        // build internally, so recovery of the withheld position 3 succeeds.
+        let mut shards: Vec<Vec<u8>> = vec![
+            pad_to_shard(&d0, SHARD_SIZE),
+            pad_to_shard(&d1, SHARD_SIZE),
+            pad_to_shard(&d2, SHARD_SIZE),
+            pad_to_shard(&d3, SHARD_SIZE),
+            vec![0u8; SHARD_SIZE],
+            vec![0u8; SHARD_SIZE],
+            vec![0u8; SHARD_SIZE],
+            vec![0u8; SHARD_SIZE],
+        ];
+        let rs = sia_reed_solomon::ReedSolomon::new(4, 4).unwrap();
+        rs.encode(&mut shards).unwrap();
+        let c0 = legacy_coding_shred_with_parity(slot, 4, 0, 4, 4, 0, &shards[4]);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(false);
+
+        // Withhold d3; 3 data + 1 coding shred is enough for RS to synthesize it.
+        let results = decoder.process_packets_arrival(&[d0, d1, d2, c0], 1_000);
+        let txs: usize = results.iter().map(|r| r.transactions.len()).sum();
+        assert_eq!(txs, 2, "recovery completes the set and decodes both txs");
+        assert_eq!(decoder.metrics().late_data_after_recovery, 0);
+
+        // The real, withheld shred arrives after recovery already filled its slot.
+        let late = decoder.process_packets_arrival(std::slice::from_ref(&d3), 2_000);
+        assert!(
+            late.iter().all(|r| r.transactions.is_empty()),
+            "already decoded — nothing new to emit"
+        );
+        assert_eq!(
+            decoder.metrics().late_data_after_recovery,
+            1,
+            "a real shred confirming a synthesized position is a race win, not plain loss"
+        );
+        assert!(decoder.metrics().duplicates_skipped >= 1);
+    }
+
+    #[test]
+    fn fec_set_completed_without_recovery_has_no_recovery_attribution() {
+        let slot = 951;
+        let payload = entries_payload(&[minimal_legacy_tx(23), minimal_legacy_tx(24)]);
+        let q = payload.len() / 4;
+        let d0 = legacy_data_shred_fec(slot, 0, 0, 0, &payload[..q]);
+        let d1 = legacy_data_shred_fec(slot, 1, 0, 0, &payload[q..q * 2]);
+        let d2 = legacy_data_shred_fec(slot, 2, 0, 0, &payload[q * 2..q * 3]);
+        let d3 = legacy_data_shred_fec(slot, 3, 0, 0, &payload[q * 3..]);
+        // No real parity needed: all 4 data shreds arrive, so the set completes
+        // by direct count and `try_fec_recovery` short-circuits on `is_complete()`.
+        let coding = legacy_coding_shred(slot, 4, 0, 4, 1, 0);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(false);
+
+        let results = decoder.process_packets_arrival(&[d0, d1, d2, d3, coding], 1_000);
+        let txs: usize = results.iter().map(|r| r.transactions.len()).sum();
+        assert_eq!(txs, 2, "all 4 data shreds decode without needing recovery");
+
+        assert_eq!(decoder.metrics().txs_delivered_via_recovery, 0);
+        assert_eq!(decoder.metrics().fec_sets_decoded_with_recovery, 0);
     }
 }

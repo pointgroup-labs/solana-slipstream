@@ -298,6 +298,10 @@ pub struct FecSet {
     data_count: u16,
     coding_count: u16,
     recovered: bool,
+    /// Positions filled by Reed-Solomon rather than wire arrival. Drives the
+    /// race-vs-loss split: a later real shred on one of these positions means
+    /// the race was won; a position never confirmed means the wire lost it.
+    synthesized: Vec<u16>,
 }
 
 impl FecSet {
@@ -319,6 +323,7 @@ impl FecSet {
             data_count: 0,
             coding_count: 0,
             recovered: false,
+            synthesized: Vec::new(),
         }
     }
 
@@ -385,6 +390,10 @@ impl FecSet {
     /// True once Reed-Solomon reconstruct has filled in ≥1 missing data shred for this set
     pub fn was_recovered(&self) -> bool {
         self.recovered
+    }
+
+    pub fn synthesized_positions(&self) -> &[u16] {
+        &self.synthesized
     }
 
     #[allow(dead_code)]
@@ -456,6 +465,7 @@ impl FecSet {
         };
 
         self.recovered = true;
+        self.synthesized = missing_before.clone();
 
         trace!(
             "FEC recovery succeeded for {:?}: recovered {} data shreds",
@@ -525,7 +535,7 @@ impl FecMetrics {
             0.0
         };
         format!(
-            "fec_sets={} attempts={} success={:.1}% recovered={}",
+            "fec_sets={} attempts={} success={:.1}% recovered_shreds={}",
             self.fec_sets_created, self.recovery_attempts, success_rate, self.shreds_recovered
         )
     }

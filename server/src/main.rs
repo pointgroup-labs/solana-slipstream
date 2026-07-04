@@ -692,7 +692,7 @@ fn run_replay_shreds(
         m.cross_fec_joins_attempted, m.cross_fec_joins_succeeded, m.cross_fec_joined_txs,
     );
     info!(
-        "FEC:      sets={} recovery_tries={} recovered={}",
+        "FEC:      sets={} recovery_tries={} recovered_sets={}",
         fec.fec_sets_created, fec.recovery_attempts, fec.recovery_successes,
     );
     let delivered_total =
@@ -1311,19 +1311,26 @@ fn report_metrics(
 
     // Delivery-level split (post-speculative-dedup): how txs actually reached the
     // consumer. `speculative` + `via_data` never depended on FEC recovery; only
-    // `via_recovery` did. `recovery_success` ≈100% means recovery is racing the
-    // wire (zero loss); <100% means the feed is dropping data shreds.
-    let recovery_success = if fec.recovery_attempts > 0 {
-        100.0 * fec.recovery_successes as f64 / fec.recovery_attempts as f64
-    } else {
-        100.0
-    };
+    // `via_recovery` did.
     info!(
-        "DELIVERED | speculative={} via_recovery={} via_data={} | recovery_success={:.1}%",
+        "DELIVERED | speculative={} via_recovery={} via_data={}",
         shred.txs_delivered_speculative,
         shred.txs_delivered_via_recovery,
         shred.txs_delivered_via_data,
-        recovery_success,
+    );
+
+    // `late_confirms` is how many synthesized positions a real wire shred later
+    // filled in anyway — each one is eager recovery racing the wire and winning,
+    // not data loss. `est_lost_shreds` lags by up to the wire-spread on a live
+    // snapshot (a late shred just hasn't arrived yet), so it reads high mid-run
+    // and only settles into a real loss estimate in an end-of-run summary.
+    info!(
+        "FEC_RACE  | sets_with_recovery={} shreds_recovered={} late_confirms={} est_lost_shreds={}",
+        shred.fec_sets_decoded_with_recovery,
+        fec.shreds_recovered,
+        shred.late_data_after_recovery,
+        fec.shreds_recovered
+            .saturating_sub(shred.late_data_after_recovery),
     );
 
     let log_all_slot_txs = env_flag("SLIPSTREAM_LOG_ALL_SLOT_TXS");

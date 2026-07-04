@@ -101,6 +101,14 @@ pub struct ShredMetrics {
     /// partition — raise `num_threads` or `input_buffer_size`. Silent before
     /// this counter existed.
     pub worker_full_drops: u64,
+    /// Real data shreds that arrived AFTER Reed-Solomon had already synthesized
+    /// their position. Each one is a race the eager recovery won — the wire did
+    /// deliver the shred, recovery was just faster. `shreds_recovered` minus the
+    /// eventual total here approximates true wire loss.
+    pub late_data_after_recovery: u64,
+    /// FEC sets decoded after Reed-Solomon filled ≥1 position (set-level view;
+    /// per-tx dependence lives in txs_*_recovery).
+    pub fec_sets_decoded_with_recovery: u64,
 }
 
 impl std::ops::AddAssign for ShredMetrics {
@@ -135,6 +143,8 @@ impl std::ops::AddAssign for ShredMetrics {
         self.cross_fec_joins_succeeded += rhs.cross_fec_joins_succeeded;
         self.cross_fec_joined_txs += rhs.cross_fec_joined_txs;
         self.worker_full_drops += rhs.worker_full_drops;
+        self.late_data_after_recovery += rhs.late_data_after_recovery;
+        self.fec_sets_decoded_with_recovery += rhs.fec_sets_decoded_with_recovery;
     }
 }
 
