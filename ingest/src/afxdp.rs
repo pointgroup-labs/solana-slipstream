@@ -41,9 +41,17 @@ const FILL_RING_FRAMES: u32 = 2048;
 /// call per drained batch, mirroring the UDP `recvmmsg` batch granularity.
 const RX_BATCH: u32 = 64;
 
-/// Idle backoff when the RX ring is empty. AF_XDP has no blocking recv with a
-/// timeout the way a UDP socket does; without an XDP program attached the ring
-/// simply never fills, so we sleep briefly rather than spin a core to 100%.
+/// Bound on how long the idle path blocks in `poll()` before re-checking the
+/// exit flag, in milliseconds. `libc::poll`'s timeout parameter is millisecond
+/// granularity, so this is also the finest exit-latency we can get from it.
+const POLL_TIMEOUT_MS: libc::c_int = 10;
+
+/// Fallback idle backoff, used only when `poll()` itself is failing (not when
+/// it times out waiting for a frame). The socket is bound with
+/// `XDP_BIND_NEED_WAKEUP`, so the driver wakes a blocked `poll()` as soon as a
+/// frame lands — normal idling costs no sleep at all. This sleep exists so a
+/// broken poll (e.g. a driver bug) degrades to spin-with-backoff instead of a
+/// tight busy loop.
 const IDLE_SLEEP: Duration = Duration::from_micros(50);
 
 #[inline]
@@ -203,7 +211,7 @@ impl QueueState {
                 &SocketConfig {
                     rx_size: std::num::NonZeroU32::new(FILL_RING_FRAMES),
                     tx_size: None,
-                    bind_flags: 0,
+                    bind_flags: SocketConfig::XDP_BIND_NEED_WAKEUP,
                 },
             )
             .map_err(|e| errno_to_io("Umem::rx_tx", e))?;
@@ -261,6 +269,10 @@ fn receiver_loop(
     // Frame offsets drained this iteration, returned to the fill ring after the
     // copy-out so the kernel can reuse them.
     let mut recycle: Vec<u64> = Vec::with_capacity(RX_BATCH as usize);
+    let rx_fd = queue.rx.as_raw_fd();
+    // Set once the first poll() failure is logged, so a stuck driver doesn't
+    // spam the log every 10ms while degraded to IDLE_SLEEP.
+    let mut poll_failure_logged = false;
 
     debug!("AF_XDP queue {} receiver started", queue.queue_id);
 
@@ -269,7 +281,31 @@ fn receiver_loop(
             if queue.device.needs_wakeup() {
                 queue.device.wake();
             }
-            thread::sleep(IDLE_SLEEP);
+            // Blocks until the driver signals a frame under NEED_WAKEUP (bound
+            // in QueueState::setup), or POLL_TIMEOUT_MS elapses so the exit
+            // flag above is re-checked. A negative return means poll() itself
+            // failed (not a timeout); fall back to the old spin-sleep for this
+            // iteration so a broken driver degrades to pre-wakeup behavior
+            // rather than busy-looping on a failing syscall.
+            let mut pfd = libc::pollfd {
+                fd: rx_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, POLL_TIMEOUT_MS) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    if !poll_failure_logged {
+                        warn!(
+                            "afxdp queue {}: poll() failed, falling back to idle sleep: {err}",
+                            queue.queue_id
+                        );
+                        poll_failure_logged = true;
+                    }
+                    thread::sleep(IDLE_SLEEP);
+                }
+            }
             continue;
         }
 

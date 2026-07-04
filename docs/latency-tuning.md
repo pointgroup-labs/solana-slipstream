@@ -180,12 +180,16 @@ stack (softirq → socket buffer → `recvmmsg` copy). Treat it as a p99/backlog
 it can remove kernel socket wait, but it cannot deliver a tx before the required
 shred bytes arrive.
 
+The socket binds with `XDP_BIND_NEED_WAKEUP`, and the idle path blocks in
+`poll()` on the XSK fd (10ms cap) instead of spin-sleeping — the driver wakes a
+blocked `poll()` as soon as a frame lands, so idling costs no added latency.
+
 > **⚠️ RUNTIME UNVERIFIED.** `ingest/src/afxdp.rs` is compile- and clippy-clean on
 > Linux under `--features afxdp` (verified on real Linux; a Codex review also
 > fixed a drop-order use-after-free and a partial-start thread leak). It has **not
 > been run against a real XDP-capable NIC** — no such hardware exists in CI or a
-> container, so the live RX path is unexercised. Validate it on the target before
-> relying on it.
+> container, so the live RX path, including the NEED_WAKEUP + `poll()` wakeup
+> path, is unexercised. Validate it on the target before relying on it.
 
 ### Prerequisites
 
