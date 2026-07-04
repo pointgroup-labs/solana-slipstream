@@ -101,3 +101,62 @@ impl Emitter for BenchEmitter {
         self.latency.drain_samples()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use solana_slipstream_decoder::{DecodeResult, DecodedTransaction};
+
+    fn tx(sig: u8, key: u8) -> DecodedTransaction {
+        DecodedTransaction {
+            data: Bytes::copy_from_slice(&[0u8; 4]),
+            signature: Bytes::copy_from_slice(&[sig; 64]),
+            account_keys: vec![Bytes::copy_from_slice(&[key; 32])],
+        }
+    }
+
+    #[test]
+    fn emit_delivers_only_filter_matching_txs() {
+        let registry = FilterRegistry::new();
+        let mut filter = std::collections::HashSet::new();
+        filter.insert([7u8; 32]);
+        let _guard = registry.register(Some(filter));
+
+        let (tx_sender, mut rx) = broadcast::channel(16);
+        let metrics = Arc::new(ServerMetrics::new());
+        let mut emitter = GrpcEmitter::new(registry, tx_sender, metrics);
+
+        emitter.emit(DecodeResult {
+            slot: 5,
+            transactions: vec![tx(1, 7), tx(2, 9)],
+            first_seen_ns: 1,
+        });
+
+        let got = rx.try_recv().expect("matching tx must be delivered");
+        assert_eq!(got.signature.as_ref(), &[1u8; 64]);
+        assert!(
+            rx.try_recv().is_err(),
+            "non-matching tx must not be delivered"
+        );
+    }
+
+    #[test]
+    fn emit_with_all_filter_delivers_everything() {
+        let registry = FilterRegistry::new();
+        let _guard = registry.register(None);
+
+        let (tx_sender, mut rx) = broadcast::channel(16);
+        let metrics = Arc::new(ServerMetrics::new());
+        let mut emitter = GrpcEmitter::new(registry, tx_sender, metrics);
+
+        emitter.emit(DecodeResult {
+            slot: 5,
+            transactions: vec![tx(1, 7), tx(2, 9)],
+            first_seen_ns: 1,
+        });
+
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+    }
+}
