@@ -135,11 +135,11 @@ impl JitoHeartbeat {
     }
 
     async fn run(self, ready_tx: mpsc::Sender<bool>) {
-        let mut ready_sent = false;
+        let mut ready_tx = Some(ready_tx);
         let mut consecutive_failures = 0u32;
 
         while !self.exit.load(Ordering::Relaxed) {
-            match self.heartbeat_session().await {
+            match self.heartbeat_session(&mut ready_tx).await {
                 Ok(()) => {
                     break;
                 }
@@ -155,23 +155,28 @@ impl JitoHeartbeat {
                     tokio::time::sleep(backoff).await;
                 }
             }
-
-            if !ready_sent {
-                let _ = ready_tx.send(true).await;
-                ready_sent = true;
-            }
         }
 
         info!("Jito heartbeat loop exiting");
     }
 
     /// Reuses cached gRPC channels instead of creating new ones.
-    async fn heartbeat_session(&self) -> anyhow::Result<()> {
+    async fn heartbeat_session(
+        &self,
+        ready_tx: &mut Option<mpsc::Sender<bool>>,
+    ) -> anyhow::Result<()> {
         let auth_channel = self.auth_channel.clone();
         let block_engine_channel = self.block_engine_channel.clone();
 
         let mut auth_client = AuthServiceClient::new(auth_channel);
         let (access_token, refresh_token) = self.authenticate(&mut auth_client).await?;
+
+        // Signal readiness on auth success — before the heartbeat loop, which
+        // never returns while healthy. `take` so we signal exactly once across
+        // retries.
+        if let Some(tx) = ready_tx.take() {
+            let _ = tx.send(true).await;
+        }
 
         info!(
             "Jito authenticated successfully, starting heartbeat for {}",
@@ -349,6 +354,10 @@ impl JitoHeartbeat {
                     // Send heartbeat at TTL/3 to have margin for retries
                     heartbeat_interval = Duration::from_millis((ttl_ms / 3).max(100) as u64);
                     successful_count += 1;
+                    // Reset the timeout window only on success; on sustained
+                    // failures `elapsed()` must be allowed to reach 30s so the
+                    // session tears down and re-authenticates.
+                    last_heartbeat = Instant::now();
 
                     if successful_count.is_multiple_of(100) {
                         debug!(
@@ -367,7 +376,6 @@ impl JitoHeartbeat {
                 }
             }
 
-            last_heartbeat = Instant::now();
             tokio::time::sleep(heartbeat_interval).await;
         }
 

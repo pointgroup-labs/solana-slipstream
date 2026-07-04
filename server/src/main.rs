@@ -456,10 +456,16 @@ fn main() -> anyhow::Result<()> {
     #[cfg(not(all(target_os = "linux", feature = "afxdp")))]
     let afxdp_active = false;
 
-    if has_jito_sources {
+    // Bind the heartbeat runtime to a variable that lives until shutdown. The
+    // heartbeat tasks are spawned onto its worker threads; dropping the Runtime
+    // cancels them, so it must survive past run_main_loop.
+    let _jito_rt = if has_jito_sources {
         let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(async { spawn_jito_heartbeats(&shred_sources, &config, exit.clone()).await })?;
-    }
+        Some(rt)
+    } else {
+        None
+    };
 
     let mut listeners = Vec::with_capacity(shred_sources.len());
     if !afxdp_active {
