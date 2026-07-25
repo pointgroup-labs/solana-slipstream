@@ -612,7 +612,13 @@ fn worker_loop(
                 compact,
                 shred_only,
             } => {
-                let arrival_ns = arrivals.iter().copied().max().unwrap_or(0);
+                // Only the split diagnostic reads this; scanning `arrivals` for a
+                // max on every batch is pure overhead when profiling is off.
+                let arrival_ns = if profile_split {
+                    arrivals.iter().copied().max().unwrap_or(0)
+                } else {
+                    0
+                };
                 let t0 = if profile_split { wall_ns() } else { 0 };
                 let results = if compact && shred_only {
                     decoder.process_compact_shreds_arrival_multi(&batch, &arrivals)
