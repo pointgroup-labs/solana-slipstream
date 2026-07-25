@@ -411,8 +411,12 @@ impl FecSet {
         (self.num_data_shreds - self.data_count) as usize
     }
 
-    /// Reuses an RS decoder + scratch buffer from `rs_cache`. Returns
-    /// recovered erasure shards indexed by their data-shred position.
+    /// Recovered erasure shards, indexed by their data-shred position.
+    ///
+    /// Present shards are handed to the codec by reference, so a recovery
+    /// allocates only the shards it rebuilds — the fork's borrowed entry point
+    /// exists for exactly this (`reconstruct_data`'s owned-`Vec` shape would
+    /// force copying all 64 positions in and the rebuilt ones back out).
     pub fn try_recover_with_cache(
         &mut self,
         rs_cache: &mut ReedSolomonCache,
@@ -430,72 +434,44 @@ impl FecSet {
         // when more shreds arrive.
         let data_count = self.num_data_shreds as usize;
         let coding_count = self.num_coding_shreds as usize;
-        let shard_size = self.erasure_slice_size;
 
-        // Snapshot which positions were missing before reconstruct rewrites them.
-        let missing_before: Vec<u16> = self
-            .data_shreds
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| s.is_none().then_some(i as u16))
-            .collect();
+        let rebuilt = {
+            let mut present: Vec<Option<&[u8]>> = Vec::with_capacity(data_count + coding_count);
+            present.extend(self.data_shreds.iter().map(|s| s.as_deref()));
+            present.extend(self.coding_shreds.iter().map(|s| s.as_deref()));
 
-        let data_shreds = &self.data_shreds;
-        let coding_shreds = &self.coding_shreds;
-        let scratch = match rs_cache.run_reconstruct(
-            data_count,
-            coding_count,
-            shard_size,
-            metrics,
-            |slots, buf_pool, shard_size| {
-                for (pos, shard_opt) in data_shreds.iter().enumerate() {
-                    if let Some(shard) = shard_opt {
-                        let mut buf = ReedSolomonCache::take_buf(buf_pool, shard_size);
-                        buf[..shard.len()].copy_from_slice(shard);
-                        slots[pos] = Some(buf);
-                    }
+            let rs = rs_cache.get_or_create(data_count, coding_count, metrics)?;
+            match rs.reconstruct_data_borrowed(&present) {
+                Ok(rebuilt) => rebuilt,
+                Err(e) => {
+                    debug!(
+                        "FEC recovery failed for {:?}: {} (had {}/{} data, {}/{} coding)",
+                        self.id, e, self.data_count, data_count, self.coding_count, coding_count
+                    );
+                    return None;
                 }
-                for (pos, shard_opt) in coding_shreds.iter().enumerate() {
-                    if let Some(shard) = shard_opt {
-                        let mut buf = ReedSolomonCache::take_buf(buf_pool, shard_size);
-                        buf[..shard.len()].copy_from_slice(shard);
-                        slots[data_count + pos] = Some(buf);
-                    }
-                }
-            },
-        ) {
-            Some(s) => s,
-            None => {
-                debug!(
-                    "FEC recovery failed for {:?}: had {}/{} data, {}/{} coding",
-                    self.id, self.data_count, data_count, self.coding_count, coding_count
-                );
-                return None;
             }
         };
 
         self.recovered = true;
-        self.synthesized = missing_before
+        self.synthesized = rebuilt
             .iter()
-            .filter(|&&pos| pos < 64)
-            .fold(0u64, |mask, &pos| mask | (1u64 << pos));
+            .filter(|&&(pos, _)| pos < 64)
+            .fold(0u64, |mask, &(pos, _)| mask | (1u64 << pos));
 
         trace!(
             "FEC recovery succeeded for {:?}: recovered {} data shreds",
             self.id,
-            missing_before.len()
+            rebuilt.len()
         );
 
-        // Bytes::copy_from_slice allocates once per recovered shred — typically
-        // 1-2 per FEC set. After reconstruct_data, every position in
-        // `missing_before` is filled by Sia; the present-flag-by-Option API
-        // means we just read each `Some` back out.
-        let mut recovered = Vec::with_capacity(missing_before.len());
-        for pos in missing_before {
-            let bytes = Bytes::copy_from_slice(scratch[pos as usize].as_ref().unwrap());
-            self.data_shreds[pos as usize] = Some(bytes.clone());
+        let mut recovered = Vec::with_capacity(rebuilt.len());
+        for (pos, shard) in rebuilt {
+            // `Bytes::from(Vec<u8>)` adopts the buffer the codec just wrote.
+            let bytes = Bytes::from(shard);
+            self.data_shreds[pos] = Some(bytes.clone());
             self.data_count += 1;
-            recovered.push((pos, bytes));
+            recovered.push((pos as u16, bytes));
         }
 
         Some(recovered)
@@ -556,37 +532,12 @@ impl FecMetrics {
 
 pub struct ReedSolomonCache {
     cache: LruCache<(usize, usize), ReedSolomon>,
-    /// Sia's `reconstruct_data` consumes `&mut [Option<Vec<u8>>]` and fills
-    /// `None` slots in place. Held here (not on `FecSet`) so the same slot
-    /// vector is reused across the decoder's lifetime.
-    scratch: Vec<Option<Vec<u8>>>,
-    /// `Vec<u8>` shard buffers recycled across recoveries. Sia allocates fresh
-    /// Vecs for missing positions inside `reconstruct_data`; on the next call
-    /// we drain the prior `scratch` back into this pool so steady-state has
-    /// zero allocations per FEC set.
-    buf_pool: Vec<Vec<u8>>,
 }
 
 impl ReedSolomonCache {
     pub fn new() -> Self {
         Self {
             cache: LruCache::new(std::num::NonZeroUsize::new(RS_CACHE_SIZE).unwrap()),
-            scratch: Vec::new(),
-            buf_pool: Vec::new(),
-        }
-    }
-
-    /// Pop a `shard_size`-sized buffer (zeroed) from the pool, or allocate one
-    /// if the pool is empty. Caller fills `buf[..shard.len()]` with shard data;
-    /// trailing bytes stay zero, matching the prior padding behavior.
-    fn take_buf(buf_pool: &mut Vec<Vec<u8>>, shard_size: usize) -> Vec<u8> {
-        match buf_pool.pop() {
-            Some(mut buf) => {
-                buf.clear();
-                buf.resize(shard_size, 0);
-                buf
-            }
-            None => vec![0u8; shard_size],
         }
     }
 
@@ -617,61 +568,6 @@ impl ReedSolomonCache {
                 })
             })
             .ok()
-    }
-
-    /// Runs Reed-Solomon data-shard reconstruction over a reused scratch
-    /// vector. The `fill` callback receives `(slots, buf_pool, shard_size)`:
-    /// for each present shard the callback should `take_buf(pool, shard_size)`,
-    /// copy the shard contents in, and place it at the corresponding `slots`
-    /// position as `Some(buf)`. Missing positions stay `None` and Sia fills
-    /// them in place. Returns the scratch on success so the caller can extract
-    /// recovered shards by index. `reconstruct_data` (not `reconstruct`) skips
-    /// rebuilding parity shards we already have — we only care about the data
-    /// side downstream.
-    pub fn run_reconstruct<F>(
-        &mut self,
-        data_count: usize,
-        parity_count: usize,
-        shard_size: usize,
-        metrics: &mut FecMetrics,
-        fill: F,
-    ) -> Option<&[Option<Vec<u8>>]>
-    where
-        F: FnOnce(&mut [Option<Vec<u8>>], &mut Vec<Vec<u8>>, usize),
-    {
-        let total = data_count + parity_count;
-
-        // Recycle prior buffers back into the pool, then reset scratch to None.
-        for buf in self.scratch.drain(..).flatten() {
-            self.buf_pool.push(buf);
-        }
-        self.scratch.resize_with(total, || None);
-
-        fill(&mut self.scratch[..total], &mut self.buf_pool, shard_size);
-
-        let key = (data_count, parity_count);
-        let was_hit = self.cache.contains(&key);
-        let rs = self
-            .cache
-            .try_get_or_insert(key, || {
-                ReedSolomon::new(data_count, parity_count).inspect_err(|e| {
-                    warn!(
-                        "Failed to create RS decoder ({}, {}): {}",
-                        data_count, parity_count, e
-                    );
-                })
-            })
-            .ok()?;
-        // Counted only past `?` so a failed RS construction doesn't inflate
-        // the miss counter with phantom inserts.
-        if was_hit {
-            metrics.rs_cache_hits += 1;
-        } else {
-            metrics.rs_cache_misses += 1;
-        }
-
-        rs.reconstruct_data(&mut self.scratch[..total]).ok()?;
-        Some(&self.scratch[..total])
     }
 }
 

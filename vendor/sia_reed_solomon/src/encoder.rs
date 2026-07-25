@@ -139,10 +139,12 @@ impl ReedSolomon {
     }
 
     /// Mirrors klauspost's `reconstruct` without the inversion-tree cache.
-    /// Data-shard recovery prefers [`reconstruct_data_small_system`]; the
-    /// k-by-k inverse below is the fallback and is recomputed on every call.
+    /// Data-shard recovery goes through [`solve_missing_data`]; callers that
+    /// already hold their shards should prefer
+    /// [`reconstruct_data_borrowed`](Self::reconstruct_data_borrowed), which
+    /// skips the copy into this method's owned-`Vec` shape.
     ///
-    /// [`reconstruct_data_small_system`]: Self::reconstruct_data_small_system
+    /// [`solve_missing_data`]: Self::solve_missing_data
     fn reconstruct_inner(&self, shards: &mut [Option<Vec<u8>>], data_only: bool) -> Result<()> {
         if shards.len() != self.total_shards() {
             return Err(Error::WrongShardCount {
@@ -183,46 +185,11 @@ impl ReedSolomon {
             });
         }
 
-        if data_missing && self.reconstruct_data_small_system(shards, shard_size)? {
-            // Fast path handled every missing data shard.
-        } else if data_missing {
-            // Take k present rows of the encoding matrix, invert that k-by-k
-            // block; each row of the inverse is the coefficient vector that
-            // recovers one missing data shard.
-            let mut sub = Matrix::zero(self.data_shards, self.data_shards);
-            let mut sub_indices = Vec::with_capacity(self.data_shards);
-            for (i, shard) in shards.iter().enumerate() {
-                if shard.is_some() && sub_indices.len() < self.data_shards {
-                    sub_indices.push(i);
-                    let row = self.matrix.row(i);
-                    let r = sub_indices.len() - 1;
-                    for (c, &v) in row.iter().take(self.data_shards).enumerate() {
-                        sub.set(r, c, v);
-                    }
-                }
-            }
-            let sub_inv = sub.invert()?;
-
-            let input_slices: Vec<&[u8]> = sub_indices
-                .iter()
-                .map(|&i| shards[i].as_ref().unwrap().as_slice())
-                .collect();
-
-            let missing_data: Vec<usize> = (0..self.data_shards)
-                .filter(|&i| shards[i].is_none())
-                .collect();
-            let coeff_rows: Vec<&[u8]> = missing_data.iter().map(|&d| sub_inv.row(d)).collect();
-
-            let mut outputs: Vec<Vec<u8>> = (0..missing_data.len())
-                .map(|_| vec![0u8; shard_size])
-                .collect();
-            {
-                let out_refs: Vec<&mut [u8]> =
-                    outputs.iter_mut().map(|s| s.as_mut_slice()).collect();
-                code_some_shards(&coeff_rows, &input_slices, out_refs);
-            }
-            for (&d, out) in missing_data.iter().zip(outputs) {
-                shards[d] = Some(out);
+        if data_missing {
+            let present: Vec<Option<&[u8]>> = shards.iter().map(|s| s.as_deref()).collect();
+            let recovered = self.solve_missing_data(&present, shard_size)?;
+            for (index, shard) in recovered {
+                shards[index] = Some(shard);
             }
         }
 
@@ -269,45 +236,53 @@ impl ReedSolomon {
     /// The recovered bytes are identical to the k-by-k route: a consistent
     /// system has one solution, so both compute the same `d_M`.
     ///
-    /// Returns `Ok(false)` when the caller must fall back to the k-by-k path.
     /// Klaus Post's Vandermonde construction guarantees any `k` rows are
     /// independent, but not that every m-by-m minor is — a singular `B` is
-    /// recoverable from a different row set, so falling back is not an error.
-    fn reconstruct_data_small_system(
+    /// still recoverable from a different row set, so that case falls back to
+    /// the k-by-k route rather than failing.
+    ///
+    /// Present shards are borrowed, so a caller holding its own buffers pays no
+    /// copy to call this; only the recovered shards are allocated.
+    fn solve_missing_data(
         &self,
-        shards: &mut [Option<Vec<u8>>],
+        present: &[Option<&[u8]>],
         shard_size: usize,
-    ) -> Result<bool> {
+    ) -> Result<Vec<(usize, Vec<u8>)>> {
         let k = self.data_shards;
-        let missing_data: Vec<usize> = (0..k).filter(|&i| shards[i].is_none()).collect();
+        let missing_data: Vec<usize> = (0..k).filter(|&i| present[i].is_none()).collect();
         let m = missing_data.len();
-
-        // At m = k nothing is known to substitute, so the system is the full
-        // k-by-k one and this path would only add overhead.
-        if m == 0 || m >= k {
-            return Ok(false);
+        if m == 0 {
+            return Ok(Vec::new());
         }
 
-        let parity_rows: Vec<usize> = (k..self.total_shards())
-            .filter(|&i| shards[i].is_some())
-            .take(m)
-            .collect();
-        if parity_rows.len() < m {
-            return Ok(false);
-        }
-
-        let mut b = Matrix::zero(m, m);
-        for (r, &j) in parity_rows.iter().enumerate() {
-            let row = self.matrix.row(j);
-            for (c, &col) in missing_data.iter().enumerate() {
-                b.set(r, c, row[col]);
+        // At m = k nothing is known to substitute, so the reduced system is the
+        // full one and the small-system route would only add overhead.
+        let small_system = if m < k {
+            let parity_rows: Vec<usize> = (k..self.total_shards())
+                .filter(|&i| present[i].is_some())
+                .take(m)
+                .collect();
+            if parity_rows.len() < m {
+                None
+            } else {
+                let mut b = Matrix::zero(m, m);
+                for (r, &j) in parity_rows.iter().enumerate() {
+                    let row = self.matrix.row(j);
+                    for (c, &col) in missing_data.iter().enumerate() {
+                        b.set(r, c, row[col]);
+                    }
+                }
+                b.invert().ok().map(|b_inv| (parity_rows, b_inv))
             }
-        }
-        let Ok(b_inv) = b.invert() else {
-            return Ok(false);
+        } else {
+            None
         };
 
-        let known_data: Vec<usize> = (0..k).filter(|&i| shards[i].is_some()).collect();
+        let Some((parity_rows, b_inv)) = small_system else {
+            return self.solve_missing_data_full(present, &missing_data, shard_size);
+        };
+
+        let known_data: Vec<usize> = (0..k).filter(|&i| present[i].is_some()).collect();
 
         // Right-hand side: `rhs_r = c_{j_r} ⊕ Σ_{i known} A[j_r][i]·d_i`. The
         // parity shard rides along as an extra input with coefficient 1, so the
@@ -320,7 +295,7 @@ impl ReedSolomon {
         let inputs: Vec<&[u8]> = known_data
             .iter()
             .chain(parity_rows.iter())
-            .map(|&i| shards[i].as_ref().unwrap().as_slice())
+            .map(|&i| present[i].unwrap())
             .collect();
         let coeff_rows: Vec<Vec<u8>> = parity_rows
             .iter()
@@ -350,10 +325,90 @@ impl ReedSolomon {
             let out_refs: Vec<&mut [u8]> = outputs.iter_mut().map(|s| s.as_mut_slice()).collect();
             code_some_shards(&solve_rows, &rhs_refs, out_refs);
         }
-        for (&d, out) in missing_data.iter().zip(outputs) {
-            shards[d] = Some(out);
+        Ok(missing_data.into_iter().zip(outputs).collect())
+    }
+
+    /// k-by-k fallback: invert the decode matrix formed by the first `k` present
+    /// rows; each row of the inverse recovers one missing data shard.
+    fn solve_missing_data_full(
+        &self,
+        present: &[Option<&[u8]>],
+        missing_data: &[usize],
+        shard_size: usize,
+    ) -> Result<Vec<(usize, Vec<u8>)>> {
+        let mut sub = Matrix::zero(self.data_shards, self.data_shards);
+        let mut sub_indices = Vec::with_capacity(self.data_shards);
+        for (i, shard) in present.iter().enumerate() {
+            if shard.is_some() && sub_indices.len() < self.data_shards {
+                sub_indices.push(i);
+                let row = self.matrix.row(i);
+                let r = sub_indices.len() - 1;
+                for (c, &v) in row.iter().take(self.data_shards).enumerate() {
+                    sub.set(r, c, v);
+                }
+            }
         }
-        Ok(true)
+        let sub_inv = sub.invert()?;
+
+        let input_slices: Vec<&[u8]> = sub_indices.iter().map(|&i| present[i].unwrap()).collect();
+        let coeff_rows: Vec<&[u8]> = missing_data.iter().map(|&d| sub_inv.row(d)).collect();
+
+        let mut outputs: Vec<Vec<u8>> = (0..missing_data.len())
+            .map(|_| vec![0u8; shard_size])
+            .collect();
+        {
+            let out_refs: Vec<&mut [u8]> = outputs.iter_mut().map(|s| s.as_mut_slice()).collect();
+            code_some_shards(&coeff_rows, &input_slices, out_refs);
+        }
+        Ok(missing_data.iter().copied().zip(outputs).collect())
+    }
+
+    /// Recovers only the missing data shards, borrowing the present ones.
+    ///
+    /// [`reconstruct_data`](Self::reconstruct_data) takes `&mut [Option<Vec<u8>>]`,
+    /// which forces a caller holding shards in its own storage to copy every
+    /// present shard into a fresh `Vec` first. This entry point reads them where
+    /// they already live and allocates only what it recovers.
+    ///
+    /// `present[i]` is the shard at index `i`, or `None` if it was not received.
+    /// Returns `(index, shard)` for each recovered data shard.
+    pub fn reconstruct_data_borrowed(
+        &self,
+        present: &[Option<&[u8]>],
+    ) -> Result<Vec<(usize, Vec<u8>)>> {
+        if present.len() != self.total_shards() {
+            return Err(Error::WrongShardCount {
+                expected: self.total_shards(),
+                actual: present.len(),
+            });
+        }
+
+        let shard_size =
+            present
+                .iter()
+                .flatten()
+                .map(|s| s.len())
+                .next()
+                .ok_or(Error::TooFewShards {
+                    present: 0,
+                    needed: self.data_shards,
+                })?;
+        if shard_size == 0 {
+            return Err(Error::EmptyShard);
+        }
+        if present.iter().flatten().any(|s| s.len() != shard_size) {
+            return Err(Error::ShardSizeMismatch);
+        }
+
+        let present_count = present.iter().filter(|s| s.is_some()).count();
+        if present_count < self.data_shards {
+            return Err(Error::TooFewShards {
+                present: present_count,
+                needed: self.data_shards,
+            });
+        }
+
+        self.solve_missing_data(present, shard_size)
     }
 }
 
