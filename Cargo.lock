@@ -7790,7 +7790,7 @@ dependencies = [
 
 [[package]]
 name = "solana-slipstream"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ahash 0.8.12",
  "anyhow",
@@ -7820,7 +7820,7 @@ dependencies = [
 
 [[package]]
 name = "solana-slipstream-decoder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahash 0.8.12",
  "anyhow",
@@ -7841,7 +7841,7 @@ dependencies = [
 
 [[package]]
 name = "solana-slipstream-ingest"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ahash 0.8.12",
  "bytes",
