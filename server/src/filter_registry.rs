@@ -18,7 +18,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
-use bytes::Bytes;
 
 #[derive(Debug)]
 pub enum UnionFilter {
@@ -38,12 +37,14 @@ impl Default for UnionFilter {
 }
 
 impl UnionFilter {
+    /// Takes borrowed keys so the producer can gate a transaction before
+    /// materializing anything — most transactions are rejected here.
     #[inline]
-    pub fn admits(&self, account_keys: &[Bytes]) -> bool {
+    pub fn admits<'a>(&self, mut account_keys: impl Iterator<Item = &'a [u8]>) -> bool {
         match self {
             UnionFilter::All => true,
-            UnionFilter::Set(s) => account_keys.iter().any(|k| {
-                let Ok(arr) = <&[u8; 32]>::try_from(k.as_ref()) else {
+            UnionFilter::Set(s) => account_keys.any(|k| {
+                let Ok(arr) = <&[u8; 32]>::try_from(k) else {
                     return false;
                 };
                 s.contains(arr)
@@ -113,7 +114,7 @@ impl FilterRegistry {
     }
 
     #[inline]
-    pub fn admits(&self, account_keys: &[Bytes]) -> bool {
+    pub fn admits<'a>(&self, account_keys: impl Iterator<Item = &'a [u8]>) -> bool {
         self.union.load().admits(account_keys)
     }
 }
@@ -137,14 +138,15 @@ mod tests {
         [b; 32]
     }
 
-    fn bkey(b: u8) -> Bytes {
-        Bytes::copy_from_slice(&[b; 32])
+    /// One borrowed 32-byte key, matching the producer-side call shape.
+    fn one(k: &[u8; 32]) -> impl Iterator<Item = &[u8]> {
+        std::iter::once(&k[..])
     }
 
     #[test]
     fn empty_registry_drops_everything() {
         let reg = FilterRegistry::new();
-        assert!(!reg.admits(&[bkey(1)]));
+        assert!(!reg.admits(one(&key(1))));
     }
 
     #[test]
@@ -152,7 +154,7 @@ mod tests {
         let reg = FilterRegistry::new();
         let _g1 = reg.register(Some([key(1)].into_iter().collect()));
         let _g2 = reg.register(None);
-        assert!(reg.admits(&[bkey(99)]));
+        assert!(reg.admits(one(&key(99))));
     }
 
     #[test]
@@ -160,9 +162,9 @@ mod tests {
         let reg = FilterRegistry::new();
         let _g1 = reg.register(Some([key(1)].into_iter().collect()));
         let _g2 = reg.register(Some([key(2)].into_iter().collect()));
-        assert!(reg.admits(&[bkey(1)]));
-        assert!(reg.admits(&[bkey(2)]));
-        assert!(!reg.admits(&[bkey(3)]));
+        assert!(reg.admits(one(&key(1))));
+        assert!(reg.admits(one(&key(2))));
+        assert!(!reg.admits(one(&key(3))));
     }
 
     #[test]
@@ -170,16 +172,16 @@ mod tests {
         let reg = FilterRegistry::new();
         {
             let _g = reg.register(None);
-            assert!(reg.admits(&[bkey(0)]));
+            assert!(reg.admits(one(&key(0))));
         }
-        assert!(!reg.admits(&[bkey(0)]));
+        assert!(!reg.admits(one(&key(0))));
     }
 
     #[test]
     fn malformed_key_does_not_match() {
         let reg = FilterRegistry::new();
         let _g = reg.register(Some([key(1)].into_iter().collect()));
-        let short = Bytes::copy_from_slice(&[1u8; 16]);
-        assert!(!reg.admits(&[short]));
+        let short = [1u8; 16];
+        assert!(!reg.admits(std::iter::once(&short[..])));
     }
 }

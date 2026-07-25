@@ -353,16 +353,12 @@ fn parse_solana_tx_from_batch(
     let signature = body.slice(sig_start..sig_start + 64);
     let tx_data = body.slice(tx_start..tx_end);
 
-    let mut account_keys = Vec::with_capacity(num_keys as usize);
-    for i in 0..num_keys as usize {
-        let start = keys_start + i * 32;
-        account_keys.push(body.slice(start..start + 32));
-    }
-
     Some(DecodedTransaction {
         data: tx_data,
         signature,
-        account_keys,
+        // `keys_start` indexes `body`; rebase onto the tx slice.
+        keys_offset: (keys_start - tx_start) as u32,
+        num_keys,
     })
 }
 

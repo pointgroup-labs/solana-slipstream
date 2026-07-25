@@ -50,17 +50,18 @@ impl Emitter for GrpcEmitter {
         self.latency.record_from_ns(result.first_seen_ns);
 
         for tx in result.transactions {
-            if !self.filter_registry.admits(&tx.account_keys) {
+            // Gate on borrowed keys: a rejected tx never materializes them.
+            if !self.filter_registry.admits(tx.account_keys()) {
                 continue;
             }
 
             let proto_tx = Transaction {
-                signature: tx.signature,
-                data: tx.data,
+                signature: tx.signature.clone(),
                 slot: result.slot,
                 unverified_match: false,
                 received_at_ns: result.first_seen_ns,
-                account_keys: tx.account_keys,
+                account_keys: tx.account_keys_bytes(),
+                data: tx.data,
             };
 
             // broadcast::send is non-blocking: returns Err only when there are
@@ -108,11 +109,13 @@ mod tests {
     use bytes::Bytes;
     use solana_slipstream_decoder::{DecodeResult, DecodedTransaction};
 
+    /// Keys are a span into `data`, so the fixture's `data` *is* the key array.
     fn tx(sig: u8, key: u8) -> DecodedTransaction {
         DecodedTransaction {
-            data: Bytes::copy_from_slice(&[0u8; 4]),
+            data: Bytes::copy_from_slice(&[key; 32]),
             signature: Bytes::copy_from_slice(&[sig; 64]),
-            account_keys: vec![Bytes::copy_from_slice(&[key; 32])],
+            keys_offset: 0,
+            num_keys: 1,
         }
     }
 

@@ -247,15 +247,12 @@ impl PrefixParser {
         if self.pos > 0 {
             let chunk: Bytes = self.buffer.split_to(self.pos).freeze();
             for (tx_start, tx_end, spans) in self.pending.drain(..) {
-                let mut account_keys = Vec::with_capacity(spans.num_keys);
-                for i in 0..spans.num_keys {
-                    let s = spans.keys_start + i * 32;
-                    account_keys.push(chunk.slice(s..s + 32));
-                }
                 out.push(DecodedTransaction {
                     data: chunk.slice(tx_start..tx_end),
                     signature: chunk.slice(spans.sig_start..spans.sig_start + 64),
-                    account_keys,
+                    // Spans are recorded against `chunk`; rebase onto the tx slice.
+                    keys_offset: (spans.keys_start - tx_start) as u32,
+                    num_keys: spans.num_keys as u16,
                 });
             }
             self.pos = 0;
@@ -1545,12 +1542,14 @@ impl ShredDecoder {
                 for _ in 0..num_txs {
                     let tx_start = pos;
                     match parse_transaction_fast(data, &mut pos) {
-                        Ok((signature, account_keys)) => {
+                        Ok((signature, keys_offset, num_keys)) => {
                             let tx_bytes = data.slice(tx_start..pos);
                             transactions.push(DecodedTransaction {
                                 data: tx_bytes,
                                 signature,
-                                account_keys,
+                                // Rebased onto `tx_bytes`, which starts at tx_start.
+                                keys_offset: (keys_offset - tx_start) as u32,
+                                num_keys: num_keys as u16,
                             });
                             tx_ends.push(pos);
                         }
@@ -2572,12 +2571,13 @@ fn skip_bytes(data: &[u8], pos: &mut usize, count: usize) -> Result<(), String> 
 
 /// Extracts only what we need from a VersionedTransaction:
 /// - First signature as zero-copy Bytes slice
-/// - Static account keys as Vec<Bytes> (zero-copy slices)
+/// - Absolute offset and count of the static account-key array
 /// - Transaction byte range (start..end) in the source buffer
 ///
 /// Avoids constructing any Solana SDK types (no `Vec<Signature>`, no `Pubkey`
-/// allocs, no `CompiledInstruction` parsing into owned types). All returned
-/// `Bytes` are O(1) sub-slices of the source buffer.
+/// allocs, no `CompiledInstruction` parsing into owned types). The signature is
+/// an O(1) sub-slice; the keys are returned as a span so the caller decides
+/// whether they ever need to exist as separate objects.
 #[doc(hidden)]
 pub fn parse_transaction_fast(
     data: &Bytes,
@@ -2585,7 +2585,8 @@ pub fn parse_transaction_fast(
 ) -> Result<
     (
         /* signature */ Bytes,
-        /* account_keys */ Vec<Bytes>,
+        /* keys_offset */ usize,
+        /* num_keys */ usize,
     ),
     String,
 > {
@@ -2635,11 +2636,7 @@ pub fn parse_transaction_fast(
         return Err("truncated account keys".to_string());
     }
 
-    let mut account_keys = Vec::with_capacity(num_keys);
-    for i in 0..num_keys {
-        let start = *pos + i * 32;
-        account_keys.push(data.slice(start..start + 32));
-    }
+    let keys_offset = *pos;
     *pos += keys_size;
 
     // Recent blockhash: 32 bytes
@@ -2679,7 +2676,7 @@ pub fn parse_transaction_fast(
         }
     }
 
-    Ok((signature, account_keys))
+    Ok((signature, keys_offset, num_keys))
 }
 
 impl Default for ShredDecoder {
@@ -3091,8 +3088,8 @@ mod tests {
         let txs = parser.parse_available();
         assert_eq!(txs.len(), 1);
         assert_eq!(txs[0].signature.as_ref(), &[42u8; 64]);
-        assert_eq!(txs[0].account_keys.len(), 1);
-        assert_eq!(txs[0].account_keys[0].as_ref(), &[2u8; 32]);
+        assert_eq!(txs[0].num_account_keys(), 1);
+        assert_eq!(txs[0].account_keys().next().unwrap(), &[2u8; 32]);
         assert!(parser.parse_available().is_empty(), "must not re-emit");
     }
 
@@ -3213,7 +3210,7 @@ mod tests {
         assert_eq!(txs.len(), 1);
         assert_eq!(txs[0].signature.as_ref(), &[55u8; 64]);
         assert_eq!(
-            txs[0].account_keys.len(),
+            txs[0].num_account_keys(),
             3,
             "ALT-looked-up keys are not part of account_keys"
         );
@@ -3233,7 +3230,7 @@ mod tests {
         assert_eq!(txs.len(), 1);
         assert_eq!(txs[0].signature.as_ref(), &[66u8; 64]);
         assert_eq!(
-            txs[0].account_keys.len(),
+            txs[0].num_account_keys(),
             3,
             "ALT-looked-up keys are not part of account_keys"
         );
