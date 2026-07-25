@@ -883,7 +883,12 @@ impl ShredDecoder {
                             .map(|progress| progress.shreds)
                             .unwrap_or(0);
                         let slot_prefix_len = if index == prev_slot_prefix_len {
-                            self.try_slot_prefix_emit(slot, arrival, &mut inline_results)
+                            self.try_slot_prefix_emit(
+                                slot,
+                                prev_slot_prefix_len,
+                                arrival,
+                                &mut inline_results,
+                            )
                         } else {
                             prev_slot_prefix_len
                         };
@@ -898,7 +903,12 @@ impl ShredDecoder {
                                 .checked_add(prev_fec_prefix_len)
                                 .is_some_and(|next_index| index == next_index)
                             {
-                                self.try_speculative_emit(fec_id, arrival, &mut inline_results);
+                                self.try_speculative_emit(
+                                    fec_id,
+                                    prev_fec_prefix_len,
+                                    arrival,
+                                    &mut inline_results,
+                                );
                             }
                         }
                         self.batch_results.append(&mut inline_results);
@@ -1596,9 +1606,12 @@ impl ShredDecoder {
     /// prefix, before the completing shred arrives. This is experimental and
     /// opt-in because a FEC prefix is not a structural proof that the parser is at
     /// an entry boundary; replay must show `dup_sigs=0` and no tx-count inflation.
+    /// `prev_len` is the caller's already-read progress count, threaded in so
+    /// this doesn't re-hash `fec_id` to fetch what the caller just looked up.
     fn try_speculative_emit(
         &mut self,
         fec_id: FecSetId,
+        prev_len: u32,
         arrival_ns: u64,
         out: &mut Vec<DecodeResult>,
     ) {
@@ -1610,12 +1623,7 @@ impl ShredDecoder {
         // skip_speculative and records its own emissions, so pre-coding speculation
         // can never double-emit. Sets whose coding never arrives are covered by the
         // full-slot / slot-prefix fallbacks, both of which dedup the same way.
-        let prev_len = self
-            .speculative_emitted
-            .get(&fec_id)
-            .map(|progress| progress.shreds)
-            .unwrap_or(0);
-
+        //
         // Disjoint-field borrows: the payload walk reads `slots` while appending
         // into `speculative_emitted`, so no intermediate `Vec<Bytes>` (and its
         // per-shred clone/drop refcount traffic) is needed to separate them.
@@ -1670,20 +1678,18 @@ impl ShredDecoder {
     /// hole is left for the full decode. Dedups via `emitted_sigs`, so the FEC-set /
     /// full-slot / cross-join paths never re-emit what this delivered early. This is
     /// what salvages txs from a partially-received slot the other paths yield 0 from.
+    /// `prev_len` is the caller's already-read progress count — see
+    /// [`try_speculative_emit`](Self::try_speculative_emit).
     fn try_slot_prefix_emit(
         &mut self,
         slot: Slot,
+        prev_len: u32,
         arrival_ns: u64,
         out: &mut Vec<DecodeResult>,
     ) -> u32 {
         if self.decoded_slots.contains(&slot) {
             return 0;
         }
-        let prev_len = self
-            .slot_prefix_emitted
-            .get(&slot)
-            .map(|progress| progress.shreds)
-            .unwrap_or(0);
 
         // Disjoint-field borrows — see `try_speculative_emit`.
         let Self {
