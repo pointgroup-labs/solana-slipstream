@@ -298,10 +298,12 @@ pub struct FecSet {
     data_count: u16,
     coding_count: u16,
     recovered: bool,
-    /// Positions filled by Reed-Solomon rather than wire arrival. Drives the
-    /// race-vs-loss split: a later real shred on one of these positions means
-    /// the race was won; a position never confirmed means the wire lost it.
-    synthesized: Vec<u16>,
+    /// Bitmask of positions filled by Reed-Solomon rather than wire arrival.
+    /// Drives the race-vs-loss split: a later real shred on one of these
+    /// positions means the race was won; a position never confirmed means the
+    /// wire lost it. A mask is exact here because `parse_coding_shred` rejects
+    /// `num_data_shreds > 64`, so no position can exceed bit 63.
+    synthesized: u64,
 }
 
 impl FecSet {
@@ -323,7 +325,7 @@ impl FecSet {
             data_count: 0,
             coding_count: 0,
             recovered: false,
-            synthesized: Vec::new(),
+            synthesized: 0,
         }
     }
 
@@ -392,8 +394,16 @@ impl FecSet {
         self.recovered
     }
 
-    pub fn synthesized_positions(&self) -> &[u16] {
-        &self.synthesized
+    pub fn synthesized_mask(&self) -> u64 {
+        self.synthesized
+    }
+
+    /// Takes a `u32` so callers pass a raw `index - fec_set_index` delta without
+    /// a narrowing cast: a delta above 64 is simply not synthesized, whereas
+    /// `as u16` could wrap a large delta onto a live position.
+    #[inline]
+    pub fn is_synthesized(&self, position: u32) -> bool {
+        position < 64 && self.synthesized & (1u64 << position) != 0
     }
 
     #[allow(dead_code)]
@@ -465,7 +475,10 @@ impl FecSet {
         };
 
         self.recovered = true;
-        self.synthesized = missing_before.clone();
+        self.synthesized = missing_before
+            .iter()
+            .filter(|&&pos| pos < 64)
+            .fold(0u64, |mask, &pos| mask | (1u64 << pos));
 
         trace!(
             "FEC recovery succeeded for {:?}: recovered {} data shreds",

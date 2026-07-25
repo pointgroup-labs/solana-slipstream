@@ -998,9 +998,7 @@ impl ShredDecoder {
                     fec_set_index,
                 };
                 if self.fec_sets.get(&fec_id).is_some_and(|s| {
-                    index >= fec_set_index
-                        && s.synthesized_positions()
-                            .contains(&((index - fec_set_index) as u16))
+                    index >= fec_set_index && s.is_synthesized(index - fec_set_index)
                 }) {
                     self.metrics.late_data_after_recovery += 1;
                 }
@@ -1095,31 +1093,40 @@ impl ShredDecoder {
         self.slot_stats_mut(coding_info.slot).coding_shreds_seen += 1;
         self.record_fec_set_seen(coding_info.slot, coding_info.fec_set_index);
 
-        let fec_set = self.fec_sets.entry(fec_id).or_insert_with(|| {
-            self.fec_metrics.fec_sets_created += 1;
-            FecSet::new(
-                fec_id,
-                coding_info.num_data_shreds,
-                coding_info.num_coding_shreds,
-                coding_info.erasure_slice_size,
-                coding_info.data_shred_erasure_offset,
-            )
-        });
+        let (fec_set, created) = match self.fec_sets.entry(fec_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => (entry.into_mut(), false),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                self.fec_metrics.fec_sets_created += 1;
+                (
+                    entry.insert(FecSet::new(
+                        fec_id,
+                        coding_info.num_data_shreds,
+                        coding_info.num_coding_shreds,
+                        coding_info.erasure_slice_size,
+                        coding_info.data_shred_erasure_offset,
+                    )),
+                    true,
+                )
+            }
+        };
 
         fec_set.add_coding_shred(&coding_info);
         self.updated_fec_sets.insert(fec_id);
 
-        // Data shreds may have arrived before the coding shreds; backfill them now.
-        // Range-probe the contiguous fec_start..fec_end indices directly rather
-        // than iterating the whole slot — the slot can hold hundreds of shreds
-        // while a FEC set spans at most 64.
-        let fec_start = coding_info.fec_set_index;
-        let fec_end = fec_start + coding_info.num_data_shreds as u32;
-        if let Some(slot_data) = self.slots.get(&coding_info.slot) {
-            for shred_index in fec_start..fec_end {
-                if let Some(shred_info) = slot_data.shreds.get(&shred_index) {
-                    let position = (shred_index - fec_start) as u16;
-                    fec_set.add_data_shred(position, shred_info.raw_data.clone());
+        // Data shreds that arrived before any coding shred defined this set were
+        // never routed into it (`num_data_shreds` was unknown), so backfill once
+        // at creation. Every later data shred lands in the set directly via
+        // `process_data_shred_inner`, so repeating this per coding shred would
+        // re-probe and re-clone all 64 positions for nothing — ~32× per set.
+        if created {
+            let fec_start = coding_info.fec_set_index;
+            let fec_end = fec_start + coding_info.num_data_shreds as u32;
+            if let Some(slot_data) = self.slots.get(&coding_info.slot) {
+                for shred_index in fec_start..fec_end {
+                    if let Some(shred_info) = slot_data.shreds.get(&shred_index) {
+                        let position = (shred_index - fec_start) as u16;
+                        fec_set.add_data_shred(position, shred_info.raw_data.clone());
+                    }
                 }
             }
         }
@@ -1416,14 +1423,23 @@ impl ShredDecoder {
 
         self.metrics.slot_decode_attempts += 1;
 
-        // Count instead of collecting missing indices — avoids a Vec allocation
-        // on the hot path.
-        let mut missing_count: u32 = 0;
-        for i in 0..=complete_index {
-            if !slot_data.shreds.contains_key(&i) {
-                missing_count += 1;
-            }
-        }
+        // Stored indices are unique and never exceed `max_index`, so counting
+        // settles completeness without probing each index: `have == need` with
+        // `max_index <= complete_index` proves the 0..=complete_index run is
+        // hole-free, and `have < need` proves it is not. Only a stray shred
+        // indexed past complete_index leaves the counts ambiguous, and only that
+        // case pays the O(complete_index) probe.
+        let have = slot_data.shreds.len() as u64;
+        let need = complete_index as u64 + 1;
+        let missing_count: u64 = if have < need {
+            need - have
+        } else if slot_data.max_index <= complete_index {
+            0
+        } else {
+            (0..=complete_index)
+                .filter(|i| !slot_data.shreds.contains_key(i))
+                .count() as u64
+        };
 
         if missing_count > 0 {
             let have_count = slot_data.shreds.len();
@@ -1564,15 +1580,17 @@ impl ShredDecoder {
     fn skip_speculative(
         &self,
         slot: Slot,
-        txs: Vec<DecodedTransaction>,
+        mut txs: Vec<DecodedTransaction>,
     ) -> Vec<DecodedTransaction> {
-        match self.emitted_sigs.get(&slot) {
-            Some(seen) if !seen.is_empty() => txs
-                .into_iter()
-                .filter(|tx| !seen.contains(&tx.signature))
-                .collect(),
-            _ => txs,
+        // `retain` in place: the overwhelmingly common outcome is that nothing is
+        // filtered, and collecting into a fresh Vec would allocate and move every
+        // survivor for that no-op.
+        if let Some(seen) = self.emitted_sigs.get(&slot)
+            && !seen.is_empty()
+        {
+            txs.retain(|tx| !seen.contains(&tx.signature));
         }
+        txs
     }
 
     /// Speculatively emit a FEC set's transactions from its contiguous data-shred
@@ -1599,37 +1617,34 @@ impl ShredDecoder {
             .map(|progress| progress.shreds)
             .unwrap_or(0);
 
-        let slot_data = match self.slots.get(&fec_id.slot) {
-            Some(s) => s,
-            None => return,
+        // Disjoint-field borrows: the payload walk reads `slots` while appending
+        // into `speculative_emitted`, so no intermediate `Vec<Bytes>` (and its
+        // per-shred clone/drop refcount traffic) is needed to separate them.
+        let Self {
+            slots,
+            speculative_emitted,
+            ..
+        } = self;
+        let Some(slot_data) = slots.get(&fec_id.slot) else {
+            return;
         };
-        let mut prefix_len = prev_len;
-        while slot_data
+        // Probe before `entry`, so a call with nothing new doesn't materialize an
+        // empty progress record for a set that may never be speculated again.
+        if !slot_data
             .shreds
-            .contains_key(&(fec_id.fec_set_index + prefix_len))
+            .contains_key(&(fec_id.fec_set_index + prev_len))
         {
-            prefix_len += 1;
-        }
-        if prefix_len <= prev_len {
             return; // no new contiguous shred → nothing to re-parse
         }
 
-        let payloads: Vec<Bytes> = (prev_len..prefix_len)
-            .filter_map(|i| {
-                slot_data
-                    .shreds
-                    .get(&(fec_id.fec_set_index + i))
-                    .map(|shred| shred.payload.clone())
-            })
-            .collect();
-        if payloads.len() != (prefix_len - prev_len) as usize {
-            return;
+        let progress = speculative_emitted.entry(fec_id).or_default();
+        let mut prefix_len = prev_len;
+        while let Some(shred) = slot_data.shreds.get(&(fec_id.fec_set_index + prefix_len)) {
+            progress.parser.append(&shred.payload);
+            prefix_len += 1;
         }
-
-        let progress = self.speculative_emitted.entry(fec_id).or_default();
-        for payload in payloads {
-            progress.parser.append(&payload);
-        }
+        // Kept in lockstep with the appends above: `shreds` must always be the
+        // count whose bytes the parser has consumed, or a later call re-appends.
         progress.shreds = prefix_len;
         let new_txs = progress.parser.parse_available();
         let new_txs = self.skip_speculative(fec_id.slot, new_txs);
@@ -1671,28 +1686,24 @@ impl ShredDecoder {
             .map(|progress| progress.shreds)
             .unwrap_or(0);
 
-        let slot_data = match self.slots.get(&slot) {
-            Some(s) => s,
-            None => return 0,
+        // Disjoint-field borrows — see `try_speculative_emit`.
+        let Self {
+            slots,
+            slot_prefix_emitted,
+            ..
+        } = self;
+        let Some(slot_data) = slots.get(&slot) else {
+            return 0;
         };
+        if !slot_data.shreds.contains_key(&prev_len) {
+            return prev_len; // no new contiguous shred from index 0 → nothing to re-parse
+        }
+
+        let progress = slot_prefix_emitted.entry(slot).or_default();
         let mut prefix_len = prev_len;
-        while slot_data.shreds.contains_key(&prefix_len) {
+        while let Some(shred) = slot_data.shreds.get(&prefix_len) {
+            progress.parser.append(&shred.payload);
             prefix_len += 1;
-        }
-        if prefix_len <= prev_len {
-            return prefix_len; // no new contiguous shred from index 0 → nothing to re-parse
-        }
-
-        let payloads: Vec<Bytes> = (prev_len..prefix_len)
-            .filter_map(|i| slot_data.shreds.get(&i).map(|shred| shred.payload.clone()))
-            .collect();
-        if payloads.len() != (prefix_len - prev_len) as usize {
-            return prefix_len;
-        }
-
-        let progress = self.slot_prefix_emitted.entry(slot).or_default();
-        for payload in payloads {
-            progress.parser.append(&payload);
         }
         progress.shreds = prefix_len;
         let new_txs = progress.parser.parse_available();
@@ -1749,7 +1760,7 @@ impl ShredDecoder {
         let num_data = fec_set.num_data_shreds as u32;
         // Was this set completed via Reed-Solomon recovery
         let used_fec_recovery = fec_set.was_recovered();
-        let synthesized: Vec<u16> = fec_set.synthesized_positions().to_vec();
+        let synthesized = fec_set.synthesized_mask();
 
         self.metrics.fec_set_decode_attempts += 1;
         self.slot_stats_mut(fec_id.slot).fec_set_attempts += 1;
@@ -1812,7 +1823,7 @@ impl ShredDecoder {
                 Some(shred) => {
                     let start = payload.len();
                     payload.extend_from_slice(&shred.payload);
-                    if synthesized.contains(&(i as u16)) {
+                    if i < 64 && synthesized & (1u64 << i) != 0 {
                         synth_ranges.push((start, payload.len()));
                     }
                 }
