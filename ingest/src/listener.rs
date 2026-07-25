@@ -764,6 +764,10 @@ fn route_batch(
 fn pin_listener_thread(thread_id: usize) {
     use std::mem;
 
+    // Independent of the core map: an operator may want real-time receive
+    // threads without dictating placement.
+    solana_slipstream_decoder::parallel::apply_rt_priority("listener", thread_id);
+
     let Ok(spec) = std::env::var("SLIPSTREAM_LISTENER_CORES") else {
         return;
     };

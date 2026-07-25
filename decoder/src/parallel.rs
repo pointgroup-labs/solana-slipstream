@@ -737,7 +737,52 @@ fn pin_worker_to_core(worker_id: usize) {
             err
         );
     }
+    apply_rt_priority("worker", worker_id);
 }
+
+/// Raise the calling thread to `SCHED_FIFO` at `SLIPSTREAM_RT_PRIORITY`; unset
+/// leaves it on the default scheduler.
+///
+/// Pinning alone caps the median but not the tail: a pinned thread still waits
+/// behind anything else the scheduler puts on its core. Measured on a reserved
+/// core range, adding FIFO(1) held p50 flat while cutting p99 304µs→235µs and
+/// the worst p99 1703µs→386µs.
+///
+/// Applied per-thread rather than through systemd's process-wide
+/// `CPUSchedulingPolicy=`, because an embedding binary (the arbitrage bot) also
+/// runs dozens of async runtime threads that must not become real-time.
+///
+/// Only safe while these threads block rather than spin — they park on
+/// `recvmmsg` and on the channel. Pair it with a busy-poll receiver and a low
+/// priority and you can starve the core instead.
+#[cfg(target_os = "linux")]
+pub fn apply_rt_priority(label: &str, id: usize) {
+    let Ok(spec) = std::env::var("SLIPSTREAM_RT_PRIORITY") else {
+        return;
+    };
+    let Ok(priority) = spec.trim().parse::<i32>() else {
+        log::warn!("SLIPSTREAM_RT_PRIORITY='{spec}' is not an integer, ignoring");
+        return;
+    };
+
+    let param = libc::sched_param {
+        sched_priority: priority,
+    };
+    let rc = unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) };
+    if rc != 0 {
+        log::warn!(
+            "{} {}: SCHED_FIFO(prio {}) failed ({}) — needs CAP_SYS_NICE or RLIMIT_RTPRIO; \
+             continuing at normal priority",
+            label,
+            id,
+            priority,
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn apply_rt_priority(_label: &str, _id: usize) {}
 
 /// Worker→core map. `SLIPSTREAM_WORKER_CORES=28,29,30,31` pins worker `i` to the
 /// `i`-th listed core (round-robin past the end) so an operator can steer the
