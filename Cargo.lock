@@ -5491,8 +5491,6 @@ checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 [[package]]
 name = "sia_reed_solomon"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "967b01469aa6c06d6206051341e13559fff7888f5689ff4992f5110cdbda2009"
 dependencies = [
  "cfg-if",
  "thiserror 2.0.18",

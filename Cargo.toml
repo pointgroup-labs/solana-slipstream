@@ -1,6 +1,13 @@
 [workspace]
 resolver = "3"
 members = ["proto", "decoder", "ingest", "server", "bench"]
+exclude = ["vendor/sia_reed_solomon"]
+
+# Local fork of the upstream 0.3.0 crate. Recovery must stay byte-identical to
+# Solana's Vandermonde GF(2^8) encoding, so the fork only adds a decode fast
+# path — `decoder/tests/sia_compat.rs` is the byte-identity gate.
+[patch.crates-io]
+sia_reed_solomon = { path = "vendor/sia_reed_solomon" }
 
 [workspace.dependencies]
 ahash = "0.8"
