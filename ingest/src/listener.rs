@@ -354,9 +354,6 @@ fn receiver_loop_single(
                     continue;
                 }
 
-                if batch_start.is_none() {
-                    batch_start = Some(std::time::Instant::now());
-                }
                 let arrival = wall_clock_ns();
                 let packet = packet_from_recv_buffer(&mut recv_buffer, size);
                 if settings
@@ -365,6 +362,10 @@ fn receiver_loop_single(
                     .is_some_and(|race| !race.should_forward(settings.source_id, &packet, arrival))
                 {
                     continue;
+                }
+                // Stamped after the race filter — see the mmsg loop for why.
+                if batch_start.is_none() {
+                    batch_start = Some(std::time::Instant::now());
                 }
                 batch.push(packet);
                 arrivals.push(arrival);
@@ -633,9 +634,6 @@ fn receiver_loop_mmsg(
             } else {
                 wall_clock_ns()
             };
-            if batch_start.is_none() {
-                batch_start = Some(std::time::Instant::now());
-            }
             let packet = packet_from_recv_buffer(&mut slots[i], size);
             // Re-point this slot's iovec after packet handoff; large datagrams
             // replace the slot allocation, while small shreds reuse it.
@@ -646,6 +644,16 @@ fn receiver_loop_mmsg(
                 .is_some_and(|race| !race.should_forward(settings.source_id, &packet, arrival))
             {
                 continue;
+            }
+            // Stamped only for packets that actually enter the batch. Stamping
+            // before the race filter leaks across drains: a drain of pure
+            // duplicates leaves `batch` empty, so the flush below is skipped and
+            // nothing clears the stamp, and the next forwarded packet then reports
+            // an age covering every duplicate-only drain since. Under multi-source
+            // racing most drains are duplicates, which is how a `batch_size=1`
+            // listener reported a 269µs mean pooling delay.
+            if batch_start.is_none() {
+                batch_start = Some(std::time::Instant::now());
             }
             batch.push(packet);
             arrivals.push(arrival);
