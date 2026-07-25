@@ -5489,14 +5489,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
-name = "sia_reed_solomon"
-version = "0.3.0"
-dependencies = [
- "cfg-if",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "signal-hook"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7841,8 +7833,8 @@ dependencies = [
  "lru 0.18.0",
  "pcap",
  "serde",
- "sia_reed_solomon",
  "solana-sdk",
+ "solana-slipstream-reed-solomon",
  "subtle",
  "tokio",
 ]
@@ -7870,6 +7862,15 @@ dependencies = [
  "tonic 0.14.6",
  "tonic-prost",
  "tonic-prost-build",
+]
+
+[[package]]
+name = "solana-slipstream-reed-solomon"
+version = "0.1.0"
+dependencies = [
+ "cfg-if",
+ "rayon",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

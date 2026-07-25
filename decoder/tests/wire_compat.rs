@@ -1,8 +1,11 @@
-//! Regression test: Sia's Vandermonde GF(2^8) Reed-Solomon encoder must
-//! continue producing byte-identical parity to what Solana writes on the
-//! wire. A failure here means a Sia point-release changed its construction
-//! (primitive element, row ordering, matrix shape) and our FEC recovery
-//! would start emitting silently-wrong shreds.
+//! Regression test: `solana-slipstream-reed-solomon`'s Vandermonde GF(2^8)
+//! encoder must keep producing byte-identical parity to what Solana writes on
+//! the wire. A failure means our construction drifted (primitive element, row
+//! ordering, matrix shape) and FEC recovery would emit silently-wrong shreds.
+//!
+//! We own this codec now, so the drift risk moved from "upstream published a
+//! point release" to "we edited the encoder" — which is exactly why this runs
+//! against captured shreds rather than against another implementation.
 //!
 //! Reads two corpora:
 //!   1. `bench/fixtures/*.bin` — vendored fixtures (always present in-tree).
@@ -19,7 +22,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use bytes::Bytes;
-use sia_reed_solomon::ReedSolomon as SiaRs;
+use slipstream_reed_solomon::ReedSolomon as WireRs;
 use solana_slipstream_decoder::{
     ParsedShredHeader,
     fec::{ShredType, parse_coding_shred},
@@ -226,7 +229,7 @@ fn run_diff(shreds: Vec<Bytes>, label: &str) -> Tally {
             shards.push(vec![0u8; meta.slice_size]);
         }
 
-        let rs = SiaRs::new(meta.num_data as usize, meta.num_coding as usize)
+        let rs = WireRs::new(meta.num_data as usize, meta.num_coding as usize)
             .expect("Sia::new failed for valid (D, P)");
         rs.encode(&mut shards).expect("Sia encode failed");
 

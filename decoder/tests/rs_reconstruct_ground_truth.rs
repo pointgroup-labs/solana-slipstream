@@ -1,8 +1,8 @@
-//! Ground-truth guard for the vendored Sia fork's m-by-m decode fast path
-//! (`vendor/sia_reed_solomon`, wired via `[patch.crates-io]`).
+//! Ground-truth guard for the m-by-m decode fast path in
+//! `solana-slipstream-reed-solomon`.
 //!
-//! The fork solves for the `m` missing data shards directly instead of
-//! inverting the k-by-k decode matrix. Both routes must yield the same bytes,
+//! It solves for the `m` missing data shards directly instead of inverting the
+//! k-by-k decode matrix. Both routes must yield the same bytes,
 //! so every case here encodes known data, erases shards, reconstructs, and
 //! compares against the original — a wrong solve cannot hide behind a
 //! self-consistent parity check.
@@ -10,7 +10,7 @@
 //! Coverage spans the fast path (`m < k`), the k-by-k fallback (`m == k`), and
 //! the minimum-parity boundary where exactly `m` parity shards survive.
 
-use sia_reed_solomon::ReedSolomon;
+use slipstream_reed_solomon::ReedSolomon;
 
 /// xorshift64* — deterministic fill so a failure reproduces exactly.
 struct Rng(u64);

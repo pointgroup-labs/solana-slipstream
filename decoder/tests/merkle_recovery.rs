@@ -5,7 +5,7 @@
 //! fire on a Merkle set rather than a legacy one.
 
 use bytes::Bytes;
-use sia_reed_solomon::ReedSolomon;
+use slipstream_reed_solomon::ReedSolomon;
 use solana_slipstream_decoder::ShredDecoder;
 
 const SIZE_OF_DATA_SHRED_HEADERS: usize = 88;

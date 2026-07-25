@@ -16,7 +16,7 @@ bytes = { workspace = true }
 crossbeam-channel = { workspace = true }
 log = { workspace = true }
 lru = { workspace = true }
-sia_reed_solomon = { workspace = true }
+solana-slipstream-reed-solomon = { workspace = true }
 serde = { workspace = true }
 solana-sdk = { workspace = true }
 subtle = { workspace = true }
@@ -28,7 +28,7 @@ tokio = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }
 
-# Pcap is dev-only — the differential test (tests/sia_compat.rs) reads
+# Pcap is dev-only — the differential test (tests/wire_compat.rs) reads
 # tmp/shreds*.pcap to validate that swapping Reed-Solomon backends doesn't
 # silently corrupt recovered shreds. Production never reads pcap files.
 [dev-dependencies]

@@ -21,7 +21,7 @@
 use bytes::Bytes;
 use log::{debug, trace, warn};
 use lru::LruCache;
-use sia_reed_solomon::ReedSolomon;
+use slipstream_reed_solomon::ReedSolomon;
 
 /// Coding shred header offsets (from Solana protocol).
 const SIZE_OF_CODING_SHRED_HEADERS: usize = 89;

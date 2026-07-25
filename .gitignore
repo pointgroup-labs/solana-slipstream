@@ -52,7 +52,3 @@ CLAUDE.md
 /docs/superpowers
 
 /plans
-
-# The vendored fork is a path dependency; the workspace lock governs its
-# resolution, so its own lock is regenerated noise whenever cargo runs there.
-vendor/*/Cargo.lock

@@ -3478,7 +3478,7 @@ mod tests {
             vec![0u8; SHARD_SIZE],
             vec![0u8; SHARD_SIZE],
         ];
-        let rs = sia_reed_solomon::ReedSolomon::new(4, 4).unwrap();
+        let rs = slipstream_reed_solomon::ReedSolomon::new(4, 4).unwrap();
         rs.encode(&mut shards).unwrap();
         let c0 = legacy_coding_shred_with_parity(slot, 4, 0, 4, 4, 0, &shards[4]);
 

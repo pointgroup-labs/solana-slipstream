@@ -1,8 +1,14 @@
 //! Reed-Solomon erasure coding over GF(2^8). In-memory, no streaming API.
-//! Wire-compatible with klauspost/reedsolomon's default `New()`.
+//! Wire-compatible with klauspost/reedsolomon's default `New()`, which is what
+//! Solana encodes shreds with — recovery here must stay byte-identical to it,
+//! and `decoder/tests/wire_compat.rs` checks that against captured shreds.
+//!
+//! Forked from `sia_reed_solomon` 0.3.0 (MIT, The Sia Foundation). The addition
+//! is [`ReedSolomon::reconstruct_data_borrowed`] and the m-by-m decode path
+//! behind it; see `encoder::solve_missing_data`.
 //!
 //! ```
-//! use sia_reed_solomon::ReedSolomon;
+//! use slipstream_reed_solomon::ReedSolomon;
 //!
 //! let rs = ReedSolomon::new(4, 2).unwrap();
 //! let mut shards: Vec<Vec<u8>> = vec![
@@ -23,9 +29,10 @@
 //! assert_eq!(opt.iter().map(|s| s.clone().unwrap()).collect::<Vec<_>>(), shards);
 //! ```
 //!
-//! The default `parallel` feature enables [rayon](https://docs.rs/rayon)
-//! parallelism across blocks (encoder) or output shards (reconstruct).
-//! Disable for `wasm32-unknown-unknown` and other single-threaded targets.
+//! The optional `parallel` feature enables [rayon](https://docs.rs/rayon)
+//! parallelism across blocks (encoder) or output shards (reconstruct). It is
+//! off by default here: the decoder already runs a worker per slot shard, so an
+//! inner pool would oversubscribe the core that worker is pinned to.
 
 mod encoder;
 mod error;
