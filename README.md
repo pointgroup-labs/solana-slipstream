@@ -40,7 +40,7 @@ For embedded bots, use `solana-slipstream-ingest` with `solana-slipstream-decode
 
 ## Requirements
 
-- Rust 1.95+ (edition 2024)
+- Rust 1.97+ (edition 2024; the pinned toolchain lives in `rust-toolchain.toml`)
 - Linux for `bind_device` / DoubleZero multicast (needs `CAP_NET_RAW` or root); macOS works for plain UDP sources
 - For Jito ShredStream: a Solana keypair allowlisted by Jito. Generate one with `solana-keygen new -o jito_auth_keypair.json`, then request allowlisting via Jito's onboarding.
 - For DoubleZero: the GRE tunnel (`doublezero1`) configured and up.
@@ -56,7 +56,7 @@ $EDITOR config.toml
 ./target/release/solana_slipstream -c config.toml
 ```
 
-The committed `.cargo/config.toml` pins `x86-64-v3` (Haswell-2013 baseline: AVX2 + BMI2 + FMA) for Linux release builds — no extra flags required, and the resulting binary still runs on any modern server CPU. The Reed-Solomon backend (`sia_reed_solomon`) does its own runtime CPUID/HWCAP dispatch into AVX2/GFNI/NEON, so the RS hot path is at SIMD ceiling regardless. The binary defaults to jemalloc — see [`BENCHMARKS.md`](BENCHMARKS.md#production-build) for the full reasoning and opt-out flag.
+The committed `.cargo/config.toml` pins `x86-64-v3` (Haswell-2013 baseline: AVX2 + BMI2 + FMA) for Linux release builds — no extra flags required, and the resulting binary still runs on any modern server CPU. The Reed-Solomon backend (`solana-slipstream-reed-solomon`) does its own runtime CPUID/HWCAP dispatch into AVX2/GFNI/NEON, so the RS hot path is at SIMD ceiling regardless. The binary defaults to jemalloc — see [`BENCHMARKS.md`](BENCHMARKS.md#production-build) for the full reasoning and opt-out flag.
 
 You'll know it's alive when log lines like this start scrolling:
 
@@ -137,6 +137,8 @@ Defaults favor correctness and predictable latency:
 - `raw_shreds_only = true` per source, or `RAW_SHREDS_ONLY=1` globally, skips gateway batch-format detection in routing/decode. Use only for raw-shred feeds such as Jito ShredStream, passive validator UDP, or DoubleZero; leave it off for feeds that may send pre-extracted transaction batches or QUIC frames.
 - `--features afxdp` builds Linux AF_XDP ingest. Treat it as a tail/backlog tool until measurement proves the kernel socket path is your bottleneck; it does not remove FEC byte-arrival wait.
 - `SLIPSTREAM_LISTENER_CORES=6,7` pins listener receiver thread `i` to the `i`-th listed core (Linux only). A p99/tail lever, meaningful only under Tier-1 core isolation; unset leaves listener threads unpinned. Use cores distinct from the decoder workers' `SLIPSTREAM_WORKER_CORES` unless measurement says otherwise.
+- Pinning pays only on cores nothing else can schedule onto. Against merely-idle shared cores it has measured **worse p99** than no pinning at all, because a pinned thread cannot migrate away when a co-tenant lands on its core. Reserve the range first — a systemd `AllowedCPUs=` cpuset on the co-tenant is enough, and needs no reboot.
+- `SLIPSTREAM_RT_PRIORITY=1` raises decode workers and listener threads to `SCHED_FIFO` at that priority (Linux only; needs `CAP_SYS_NICE` or an `RLIMIT_RTPRIO` allowance). It buys no median — what it buys is a bounded tail. Applied per-thread rather than via systemd's process-wide `CPUSchedulingPolicy=`, so an embedding binary's async runtime threads stay ordinary. Safe only because these threads block (`recvmmsg`, channel park); do not combine it with a busy-polling receiver or you will starve the core.
 
 The standalone server is convenient for remote subscribers. For the fastest bot integration, embed `solana-slipstream-ingest` + `solana-slipstream-decoder` and emit directly through `CallbackEmitter`; see [`ingest/README.md`](ingest/README.md).
 
@@ -213,7 +215,31 @@ Replay prints a slot-by-slot transaction count, FEC-set census, and the full met
 
 Microbenchmarks for the decoder hot paths live under `bench/benches/decode.rs` (workspace member `slipstream-bench`). Run with `cargo bench -p slipstream-bench`. Includes a head-to-head against `solana_ledger::shred::layout::get_slot`. See [`BENCHMARKS.md`](BENCHMARKS.md) for what's measured, what isn't, and reference numbers.
 
-No end-to-end latency number is quoted here. Wall-clock NIC-to-subscriber latency depends on hardware, leader proximity, upstream source, and capture method — quoting a single sub-100µs figure without that context would be marketing, not measurement. `BENCHMARKS.md` calls this out explicitly under "Tier 2 — what's missing".
+Absolute latency numbers off a real deployment (EPYC 9474F, live mainnet feed, reserved cores) are in [`BENCHMARKS.md`](BENCHMARKS.md#production-hardware) and summarised under [Roadmap](#roadmap). They are this decoder's own numbers, not a comparison: a wall-clock figure against the reference implementation needs both running in parallel on the same upstream, which `BENCHMARKS.md` still lists under "Tier 2 — what's still missing". Treat any single sub-100µs figure quoted without its hardware, source and capture method as marketing rather than measurement.
+
+## Roadmap
+
+Ordered by measured value, not by appeal. Anything claiming a number here was A/B'd; anything without one is a hypothesis.
+
+**Shipped.** Measured on an AMD EPYC 9474F against real mainnet shreds, with decoded output byte-identical throughout:
+
+- Decode throughput **+35.1%** (−26.0% CPU) on that hardware. The largest single win was Reed-Solomon: solving the m-by-m system for the `m` missing shards instead of inverting the full k-by-k decode matrix (`Matrix::invert` 22.8% → 5.8% of decode CPU), plus a borrowed-shard entry point that stopped copying every present shard in and every rebuilt shard back out. Later work (account-key spans, allocation removal in the speculative path) is laptop-measured only and takes the cumulative figure to −42.5% CPU there.
+- Delivery latency **p50 45.5 → 33 µs, p99 694 → 235 µs, p99-worst 1571 → 386 µs**, via `SLIPSTREAM_WORKER_CORES` + `SLIPSTREAM_LISTENER_CORES` + `SLIPSTREAM_RT_PRIORITY` — but only after making the cores genuinely exclusive with a cpuset carve-out. Pinning to merely-idle shared cores measured *worse* p99 than no pinning.
+
+**Open, in the order worth attempting:**
+
+1. **PGO / BOLT.** Untried. This is a branch-heavy parser, the shape that profile-guided optimisation usually rewards; it is the largest remaining code-side lever.
+2. **Does eager FEC recovery pay?** ~98% of sets complete via Reed-Solomon, and nearly all synthesized shreds are later confirmed by a real wire arrival — so recovery may be racing shreds that were about to land anyway, on the same thread that must drain the burst. Needs a live A/B, not an argument.
+3. **Reception, not decoding.** Extraction is at the practical maximum for what arrives; what is missing is unrecoverable from the packets. More transactions come from more/better sources, not a faster decoder.
+
+**Ruled out, with the reason** — so they are not re-attempted:
+
+| | why not |
+|---|---|
+| Consolidating the per-slot maps | Built and measured: **slower**. Those lookups hit small L1-resident maps; merging fattened the hot `SlotData` and the cache cost exceeded the saving. |
+| Reed-Solomon inversion caching | 0% hit rate. Erasure patterns don't recur — with ~14 of 32 shards missing the pattern space is `C(32,14)`. |
+| Run-to-completion (no worker channel) | Measured worse: one thread cannot `recvmmsg` and decode at once, so it falls behind during bursts. |
+| AF_XDP on a shared NIC | Intercepts validator consensus traffic; upside is bounded by the ~5 µs kernel wait, which is not the bottleneck. |
 
 ## Layout
 
