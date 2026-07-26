@@ -97,13 +97,13 @@ batch_detect/hash_only_50_entries          1.236 ns
 batch_parse/hash_only_10_entries          19.41 ns       (1.94 ns/entry)
 batch_parse/hash_only_50_entries          74.49 ns       (1.49 ns/entry)
 batch_parse/hash_only_200_entries        296.9 ns        (1.48 ns/entry)
-extract_slot/legacy_shred                  1.384 ns
+extract_slot/legacy_shred                  1.247 ns
 extract_slot/batch_packet                  1.379 ns
-extract_slot_compare/slipstream            1.393 ns
+extract_slot_compare/slipstream            1.245 ns
 extract_slot_compare/solana_ledger       747 ps
-extract_slot_real/slipstream             144.7 ns/100    (~1.45 ns/shred)
-extract_slot_real/slipstream_shred_only   68.9 ns/100    (~0.69 ns/shred)
-extract_slot_real/solana_ledger           67.6 ns/100    (~0.68 ns/shred)
+extract_slot_real/slipstream              85.8 ns/100    (~0.86 ns/shred)
+extract_slot_real/slipstream_shred_only   62.5 ns/100    (~0.63 ns/shred)
+extract_slot_real/solana_ledger           63.0 ns/100    (~0.63 ns/shred)
 parse_header_real/slipstream             276.0 ns/100    (~2.76 ns/shred)
 parse_header_real/solana_ledger          582.2 ns/100    (~5.82 ns/shred)
 parse_tx_real/legacy_3_keys                8.870 ns
@@ -155,16 +155,19 @@ This is the answer to "is slipstream faster at decoding shreds." At the operatio
 
 ### extract_slot (slot-only fast path)
 
-`solana_ledger::shred::layout::get_slot` is what `jito-shredstream-proxy` calls to partition shreds by slot — the same role slipstream's `extract_slot` plays.
+`solana_ledger::shred::layout::get_slot` is what `jito-shredstream-proxy` calls to partition shreds by slot — the same role slipstream's `extract_slot` plays. Both end at the same 8-byte read at offset 65; the difference is what each does *before* it.
 
-Result: **solana-ledger is ~1.9–2.1× faster per call** (747 ps vs 1.39 ns on synth shred; 0.68 ns vs 1.45 ns on real shreds). The gap is real and reflects a design difference, not an implementation gap on slipstream's side:
+| on 100 real shreds | per shred | vs solana-ledger |
+|---|---|---|
+| `extract_slot_shred_only` | **0.63 ns** | parity (0.63 ns) |
+| `extract_slot` (source-agnostic) | 0.86 ns | 1.36× slower |
+| `solana_ledger::layout::get_slot` | 0.63 ns | — |
 
-- `solana_ledger::shred::layout::get_slot` only ever handles one wire format (raw shred). It goes straight to the 8-byte read at offset 65.
-- `solana_slipstream_decoder::extract_slot` first runs `batch::detect_batch` to identify pre-extracted batch packets that some gateways (e.g. Bloxroute / Helius BDN) send instead of raw shreds, then falls through to the same 8-byte read. The batch-detect heuristic costs ~600 ps on this machine.
+`get_slot` handles exactly one wire format, so it goes straight to the read. `extract_slot` must also recognise the pre-extracted batch packets some gateways send (Bloxroute / Helius BDN), so it pays one dispatch first. That dispatch now tests the shred *variant byte* (one byte, one lookup in a 256-entry table) rather than running the batch heuristic (three `u64` loads plus range checks), which cut the source-agnostic path from 1.45 ns to 0.86 ns — the gap against solana-ledger narrowed from ~2.1× to ~1.36×.
 
-That dispatch is mandatory for slipstream's source-agnostic design — without it, batch-packet sources wouldn't decode. The cost only matters relative to the rest of the pipeline: a UDP `recv()` is hundreds of nanoseconds, FEC recovery is microseconds. A ~600 ps routing surcharge per packet is invisible end-to-end. But it's honest to report it.
+The remaining ~0.23 ns is the dispatch itself, and it is not removable while supporting two wire formats: you cannot be faster than a function that does strictly less work. What you *can* do is opt out of the dispatch when the source is homogeneous — `raw_shreds_only` on a source (or `RAW_SHREDS_ONLY=1`) routes through `extract_slot_shred_only`, which is at parity with `get_slot`.
 
-For homogeneous shred-only sources, `extract_slot_shred_only` skips the batch-detect branch and lands at **0.69 ns/shred — parity with `solana_ledger::shred::layout::get_slot` (0.68 ns)**, within run-to-run noise. Use it when the source is guaranteed to deliver raw shreds (e.g. direct turbine/repair); use `extract_slot` when you need source-agnostic routing.
+Testing the variant byte first is also the more robust order: a shred whose first eight bytes happened to fall in the batch slot range would previously have been misread as a batch. The inverse misread — a batch packet whose byte 64 lands on a valid variant — costs only slot affinity, because batch packets carry their own transactions and decode correctly on whichever worker receives them.
 
 ### parse_tx_real — account-key count no longer costs anything
 

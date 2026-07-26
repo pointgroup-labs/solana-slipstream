@@ -2694,21 +2694,28 @@ impl Default for ShredDecoder {
 /// Extract the slot number from a raw shred packet without full parsing.
 /// O(1), no allocation — reads 8 bytes at the known slot offset. Used for
 /// slot-based partitioning in the parallel decoder pipeline.
+///
+/// The shred variant byte is tested before the batch heuristic: it is one byte
+/// and one table lookup, against three `u64` loads and four range checks. It is
+/// also the stronger signal — a shred whose first eight bytes happen to fall in
+/// the batch slot range would otherwise be misread as a batch. The inverse
+/// misread (a batch whose byte 64 lands on a valid variant) only costs slot
+/// affinity: batch packets carry their own transactions and are decoded
+/// correctly by whichever worker receives them.
 #[inline]
 pub fn extract_slot(packet: &[u8]) -> Option<Slot> {
-    // Batch format: slot at offset 0.
-    if let Some(slot) = batch::detect_batch(packet) {
-        return Some(slot);
+    // Standard shred: variant at offset 64, slot at offset 65.
+    if packet.len() >= SIZE_OF_DATA_SHRED_HEADERS
+        && VARIANT_KIND_LUT[packet[OFFSET_OF_SHRED_VARIANT] as usize] != 0
+    {
+        let bytes: [u8; 8] = packet[OFFSET_OF_SHRED_SLOT..OFFSET_OF_SHRED_SLOT + 8]
+            .try_into()
+            .ok()?;
+        return Some(u64::from_le_bytes(bytes));
     }
 
-    // Standard shred: slot at offset 65.
-    if packet.len() < SIZE_OF_DATA_SHRED_HEADERS {
-        return None;
-    }
-    let bytes: [u8; 8] = packet[OFFSET_OF_SHRED_SLOT..OFFSET_OF_SHRED_SLOT + 8]
-        .try_into()
-        .ok()?;
-    Some(u64::from_le_bytes(bytes))
+    // Batch format: slot at offset 0.
+    batch::detect_batch(packet)
 }
 
 /// Eagerly-parsed shred header, returned by [`parse_shred_header`]. The
