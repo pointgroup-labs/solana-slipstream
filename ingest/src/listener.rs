@@ -10,7 +10,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, UdpSocket},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -41,6 +41,15 @@ const SMALL_DATAGRAM_COPY_SIZE: usize = 2048;
 
 /// Minimum accepted packet size. Filters out noise/probes.
 const MIN_PACKET_SIZE: usize = 64;
+
+/// Process-global spawn counter used to deal listener threads across
+/// `SLIPSTREAM_LISTENER_CORES`. See `pin_listener_thread` for why this cannot be
+/// the per-listener `thread_id`.
+///
+/// Only the Linux `pin_listener_thread` reads this, so it is dead code against
+/// the stub on other targets — same situation as `parse_core_spec` below.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+static LISTENER_PIN_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// Kernel receive buffer (16MB) to absorb bursts without drops. Matches the
 /// production bot's `SO_RCVBUF`; the box's `rmem_max` already permits it.
@@ -753,8 +762,20 @@ fn route_batch(
 
 /// Pin the calling receiver thread to a single CPU core so recv and the
 /// decode worker it feeds share a hot core (no cross-core cache-line
-/// migration, no cross-core futex wake on the channel send). Thread `i` →
-/// `SLIPSTREAM_LISTENER_CORES` entry `i`, round-robin past the end.
+/// migration, no cross-core futex wake on the channel send). Threads are dealt
+/// across `SLIPSTREAM_LISTENER_CORES` round-robin in spawn order.
+///
+/// The round-robin counter is process-global on purpose. Keying it on the
+/// per-listener `thread_id` instead looks equivalent but is not once a process
+/// runs several listeners with *different* thread counts: every listener starts
+/// again at `thread_id` 0, so the head of the core list collects one thread from
+/// every listener while the tail only gets threads from the widest ones.
+///
+/// Measured on a box racing 8 shred sources over 4 cores — thread counts
+/// 4/4/4/4/2/2/2/1 — cores held 8, 7, 4 and 4 listener threads, and their
+/// scheduler wait share tracked that exactly: 68.9%, 59.1%, 11.0%, 4.3%. The
+/// busiest source's first thread sits on the most contended core, so the skew
+/// lands hardest on the feed that wins the most races.
 ///
 /// Unset ⇒ unpinned, today's behavior. Unlike the decoder worker map, there is
 /// no identity-map fallback: floating is the safe default on a box shared with
@@ -775,7 +796,8 @@ fn pin_listener_thread(thread_id: usize) {
     if cores.is_empty() {
         return;
     }
-    let core = cores[thread_id % cores.len()];
+    let seq = LISTENER_PIN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let core = pinned_core_for(&cores, seq);
 
     let cpuset_bytes = std::mem::size_of::<libc::cpu_set_t>();
     let mut cpuset: libc::cpu_set_t = unsafe { mem::zeroed() };
@@ -800,6 +822,12 @@ fn pin_listener_thread(thread_id: usize) {
 #[cfg(not(target_os = "linux"))]
 fn pin_listener_thread(_thread_id: usize) {}
 
+/// Core for the `seq`-th listener thread spawned in this process.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn pinned_core_for(cores: &[usize], seq: usize) -> usize {
+    cores[seq % cores.len()]
+}
+
 // Only `pin_listener_thread`'s Linux path calls this outside tests, so it
 // reads as dead code on the non-Linux `pin_listener_thread` stub above.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -812,6 +840,39 @@ fn parse_core_spec(spec: &str) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counts of listener threads per core for a set of listeners, dealt either
+    /// by a process-global spawn counter or by each listener's own thread_id.
+    fn spread(cores: &[usize], per_listener_threads: &[usize], global: bool) -> Vec<usize> {
+        let mut counts = vec![0usize; cores.len()];
+        let mut seq = 0usize;
+        for &n in per_listener_threads {
+            for thread_id in 0..n {
+                let key = if global { seq } else { thread_id };
+                let core = pinned_core_for(cores, key);
+                counts[cores.iter().position(|c| *c == core).unwrap()] += 1;
+                seq += 1;
+            }
+        }
+        counts
+    }
+
+    #[test]
+    fn listener_threads_spread_evenly_whatever_the_per_source_thread_counts() {
+        let cores = [44, 45, 46, 47];
+        // The production shape: eight racing shred sources, four of them 4-wide
+        // and the rest narrower.
+        let sources = [4, 4, 4, 4, 2, 2, 2, 1];
+
+        // Keying on each listener's own thread_id restarts at 0 per source, so
+        // the head of the core list collects a thread from every source. These
+        // are the counts measured on the box, whose scheduler wait shares were
+        // 68.9% / 59.1% / 11.0% / 4.3% in the same order.
+        assert_eq!(spread(&cores, &sources, false), vec![8, 7, 4, 4]);
+
+        // A process-global counter deals the same 23 threads evenly.
+        assert_eq!(spread(&cores, &sources, true), vec![6, 6, 6, 5]);
+    }
 
     #[test]
     fn channel_full_drops_are_visible_in_metrics_immediately() {
