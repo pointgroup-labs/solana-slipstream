@@ -7,6 +7,7 @@
 pub mod listener;
 pub mod listener_metrics;
 pub mod race;
+pub mod retransmit;
 
 #[cfg(all(target_os = "linux", feature = "afxdp"))]
 pub mod afxdp;
@@ -19,4 +20,5 @@ pub use listener_metrics::{ListenerMetrics, ListenerSnapshot};
 // resolving; it moved down into the decoder because the emitters that record
 // into it are defined there, and this crate depends on that one.
 pub use race::{RaceSnapshot, RaceSourceSnapshot, ShredRaceTracker};
+pub use retransmit::{RetransmitSnapshot, ShredRetransmitter};
 pub use solana_slipstream_decoder::LatencyTracker;

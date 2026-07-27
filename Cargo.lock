@@ -7820,7 +7820,7 @@ dependencies = [
 
 [[package]]
 name = "solana-slipstream-decoder"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ahash 0.8.12",
  "anyhow",

@@ -21,7 +21,9 @@ use crossbeam_channel::Sender;
 use log::{debug, error, info, trace};
 use socket2::{Domain, Protocol, Socket, Type};
 
-use crate::{listener_metrics::ListenerMetrics, race::ShredRaceTracker};
+use crate::{
+    listener_metrics::ListenerMetrics, race::ShredRaceTracker, retransmit::ShredRetransmitter,
+};
 use solana_slipstream_decoder::parallel::{WorkerRequest, WorkerRouting, route_to_workers};
 
 /// Receive buffer per datagram: 65536 bytes (max UDP payload + 1).
@@ -113,6 +115,10 @@ pub struct ListenerConfig {
     /// Optional shared first-arrival deduper. Share one tracker across listeners
     /// that race the same shred feed; leave `None` for current pass-through mode.
     pub race: Option<Arc<ShredRaceTracker>>,
+    /// Optional mirror of the deduplicated stream into a co-located validator's
+    /// TVU. Share one across all listeners. Only meaningful together with
+    /// `race`: without it each source offers its own copy of every shred.
+    pub retransmit: Option<Arc<ShredRetransmitter>>,
 }
 
 impl Default for ListenerConfig {
@@ -130,6 +136,7 @@ impl Default for ListenerConfig {
             raw_shreds_only: false,
             source_id: 0,
             race: None,
+            retransmit: None,
         }
     }
 }
@@ -146,6 +153,7 @@ struct ReceiverSettings {
     source_id: usize,
     raw_shreds_only: bool,
     race: Option<Arc<ShredRaceTracker>>,
+    retransmit: Option<Arc<ShredRetransmitter>>,
 }
 
 impl ShredListener {
@@ -187,6 +195,7 @@ impl ShredListener {
                 source_id: config.source_id,
                 raw_shreds_only: config.raw_shreds_only,
                 race: config.race.clone(),
+                retransmit: config.retransmit.clone(),
             };
 
             let handle = thread::Builder::new()
@@ -371,6 +380,12 @@ fn receiver_loop_single(
                     .is_some_and(|race| !race.should_forward(settings.source_id, &packet, arrival))
                 {
                     continue;
+                }
+                // Past the race filter this packet is a first arrival, which is
+                // exactly what a co-located validator wants: one copy, at the
+                // earliest time any source delivered it.
+                if let Some(rt) = &settings.retransmit {
+                    rt.offer(&packet);
                 }
                 // Stamped after the race filter — see the mmsg loop for why.
                 if batch_start.is_none() {
@@ -653,6 +668,10 @@ fn receiver_loop_mmsg(
                 .is_some_and(|race| !race.should_forward(settings.source_id, &packet, arrival))
             {
                 continue;
+            }
+            // See the single-recv loop: first arrivals only, one copy each.
+            if let Some(rt) = &settings.retransmit {
+                rt.offer(&packet);
             }
             // Stamped only for packets that actually enter the batch. Stamping
             // before the race filter leaks across drains: a drain of pure
