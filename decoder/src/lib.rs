@@ -9,9 +9,12 @@ use bytes::Bytes;
 pub mod batch;
 mod engine;
 pub mod fec;
+pub mod latency;
 pub mod metrics;
 pub mod parallel;
 mod types;
+
+pub use latency::LatencyTracker;
 
 pub use engine::{
     DEFAULT_CLEANUP_BATCH_INTERVAL, DEFAULT_SLOT_LOOKBACK, MAX_CLEANUP_BATCH_INTERVAL,

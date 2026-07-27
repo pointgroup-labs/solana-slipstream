@@ -80,17 +80,33 @@ impl Emitter for NoopEmitter {
 /// ```
 pub struct CallbackEmitter<F: FnMut(DecodeResult) + Send + 'static> {
     on_result: F,
+    latency: crate::LatencyTracker,
 }
 
 impl<F: FnMut(DecodeResult) + Send + 'static> CallbackEmitter<F> {
     pub fn new(on_result: F) -> Self {
-        Self { on_result }
+        Self {
+            on_result,
+            latency: crate::LatencyTracker::new(),
+        }
     }
 }
 
 impl<F: FnMut(DecodeResult) + Send + 'static> Emitter for CallbackEmitter<F> {
     fn emit(&mut self, result: DecodeResult) {
+        // Sampled here, before the handler runs, so the figure means the same
+        // thing as the gRPC emitter's: wire arrival → delivery to the consumer,
+        // excluding whatever the consumer then does with it.
+        //
+        // Without this an embedded consumer inherits `drain_latency`'s empty
+        // default and reports `samples=0` forever — i.e. the delivery path that
+        // matters most in-process is the one with no latency visibility at all.
+        self.latency.record_from_ns(result.first_seen_ns);
         (self.on_result)(result);
+    }
+
+    fn drain_latency(&mut self) -> Vec<u64> {
+        self.latency.drain_samples()
     }
 }
 

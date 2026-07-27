@@ -37,6 +37,9 @@ mod listener {
 }
 mod listener_metrics {
     pub use solana_slipstream_ingest::listener_metrics::*;
+    // Moved down into the decoder (the emitters that record into it live
+    // there); named explicitly so the glob above still covers this path.
+    pub use solana_slipstream_ingest::LatencyTracker;
 }
 mod replay;
 mod server;
