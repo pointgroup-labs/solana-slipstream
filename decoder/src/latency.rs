@@ -8,8 +8,30 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Ring buffer size for latency samples.
-const LATENCY_RING_SIZE: usize = 1024;
+/// Default ring capacity, in samples.
+///
+/// 1024 was too small to characterise production: a busy worker fills it well
+/// inside one metrics interval, and because the ring overwrites, the drain then
+/// returns only the most RECENT 1024 — a recency-biased slice, not a sample of
+/// the window. p99 computed from that misses any burst that happened early.
+/// 64Ki costs 512 KiB per worker, which is nothing next to being able to trust
+/// the tail.
+const DEFAULT_LATENCY_RING_SIZE: usize = 65_536;
+
+/// `SLIPSTREAM_LATENCY_RING` overrides the capacity, so an operator can trade
+/// memory for tail fidelity (or shrink it on a tiny box) without a rebuild.
+/// Parsed once; invalid or zero values fall back to the default.
+fn latency_ring_size() -> usize {
+    use std::sync::OnceLock;
+    static SIZE: OnceLock<usize> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::env::var("SLIPSTREAM_LATENCY_RING")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(DEFAULT_LATENCY_RING_SIZE)
+    })
+}
 
 /// Lightweight pipeline latency tracker using a ring buffer.
 ///
@@ -24,14 +46,38 @@ pub struct LatencyTracker {
     samples: Vec<u64>,
     /// Current write position in the ring buffer.
     write_pos: usize,
+    /// Capacity this ring was built with; cached so the hot path never re-reads
+    /// the env lookup.
+    capacity: usize,
+    /// Samples recorded since the last drain, including any the ring overwrote.
+    /// Not plumbed through the metrics channel: with the default capacity a
+    /// drained length at the cap is itself the saturation signal, and widening
+    /// `collect_metrics` for it would not earn its keep. Exposed for callers
+    /// that want the exact figure.
+    recorded: u64,
 }
 
 impl LatencyTracker {
     pub fn new() -> Self {
+        Self::with_capacity(latency_ring_size())
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
         Self {
-            samples: Vec::with_capacity(LATENCY_RING_SIZE),
+            samples: Vec::with_capacity(capacity),
             write_pos: 0,
+            capacity,
+            recorded: 0,
         }
+    }
+
+    /// Samples recorded since the last drain. Exceeds the drained length exactly
+    /// when the ring wrapped, i.e. when the percentiles cover only a suffix of
+    /// the interval.
+    #[inline]
+    pub fn recorded_since_drain(&self) -> u64 {
+        self.recorded
     }
 
     /// `first_seen_ns` is nanoseconds since Unix epoch.
@@ -59,21 +105,27 @@ impl LatencyTracker {
     /// Record a raw latency in microseconds.
     #[inline]
     pub fn record_us(&mut self, latency_us: u64) {
-        if self.samples.len() < LATENCY_RING_SIZE {
+        self.recorded += 1;
+        if self.samples.len() < self.capacity {
             self.samples.push(latency_us);
         } else {
             self.samples[self.write_pos] = latency_us;
         }
-        self.write_pos = (self.write_pos + 1) % LATENCY_RING_SIZE;
+        self.write_pos = (self.write_pos + 1) % self.capacity;
     }
 
-    /// Drain the sample ring into a fresh `Vec`, resetting the ring to empty.
+    /// Drain the sample ring, resetting it to empty but keeping its capacity.
     /// Workers call this on each `MetricsRequest` so samples flow back through
     /// the metrics channel instead of being held behind a lock on the hot path.
+    ///
+    /// The replacement is pre-allocated deliberately. `mem::take` leaves a
+    /// zero-capacity `Vec`, which put the regrowth — log2(capacity) reallocation
+    /// plus memcpy steps — back on the recording path after every single drain.
     #[inline]
     pub fn drain_samples(&mut self) -> Vec<u64> {
-        let out = std::mem::take(&mut self.samples);
+        let out = std::mem::replace(&mut self.samples, Vec::with_capacity(self.capacity));
         self.write_pos = 0;
+        self.recorded = 0;
         out
     }
 
@@ -127,11 +179,32 @@ mod tests {
 
     #[test]
     fn ring_wraps_without_growing() {
-        let mut t = LatencyTracker::new();
-        for i in 0..LATENCY_RING_SIZE as u64 * 2 {
+        let mut t = LatencyTracker::with_capacity(1024);
+        for i in 0..2048u64 {
             t.record_us(i);
         }
-        assert_eq!(t.drain_samples().len(), LATENCY_RING_SIZE);
+        assert_eq!(t.drain_samples().len(), 1024);
+    }
+
+    #[test]
+    fn a_wrapped_ring_reports_more_recorded_than_it_returns() {
+        let mut t = LatencyTracker::with_capacity(8);
+        for i in 0..20u64 {
+            t.record_us(i);
+        }
+        assert_eq!(t.recorded_since_drain(), 20, "every record counts");
+        assert_eq!(t.drain_samples().len(), 8, "only the ring survives");
+        assert_eq!(t.recorded_since_drain(), 0, "drain resets the counter");
+    }
+
+    #[test]
+    fn drain_keeps_capacity_so_recording_never_regrows_the_buffer() {
+        let mut t = LatencyTracker::with_capacity(1024);
+        t.record_us(1);
+        let _ = t.drain_samples();
+        // A zero-capacity replacement would push the doubling reallocations back
+        // onto the hot path after every metrics interval.
+        assert!(t.samples.capacity() >= 1024);
     }
 
     #[test]
