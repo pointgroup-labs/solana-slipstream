@@ -28,6 +28,7 @@ use xdpilone::xdp::XdpDesc;
 use xdpilone::{BufIdx, IfInfo, Socket, SocketConfig, Umem, UmemConfig};
 
 use crate::listener_metrics::ListenerMetrics;
+use crate::xdp_loader::XdpShredRedirect;
 use solana_slipstream_decoder::parallel::{WorkerRequest, WorkerRouting, route_to_workers};
 
 /// Minimum accepted frame size, matching the UDP path's `MIN_PACKET_SIZE`.
@@ -72,7 +73,21 @@ fn errno_to_io(label: &str, e: xdpilone::Errno) -> io::Error {
 pub struct AfXdpReceiver {
     handles: Vec<JoinHandle<()>>,
     exit: Arc<AtomicBool>,
+    /// Held for its lifetime, not its value: dropping it detaches the XDP
+    /// program. Tying that to the receiver means a NIC can never be left
+    /// redirecting into rings that no longer have a reader.
+    _xdp: Option<XdpShredRedirect>,
 }
+
+/// The compiled XDP redirect program, built from `bpf/` and embedded so a
+/// deployment is one binary rather than a binary plus a file someone has to
+/// remember to ship. Agave does the same for its own `agave_xdp`.
+///
+/// Rebuild with `cargo +nightly build --release` inside `bpf/` and copy the
+/// artifact over `bpf/prebuilt/xdp_shred_redirect`; the crate needs nightly and
+/// `bpf-linker`, which is why it is not a build-script dependency of every
+/// build of this crate.
+pub const XDP_PROGRAM: &[u8] = include_bytes!("../../bpf/prebuilt/xdp_shred_redirect");
 
 impl AfXdpReceiver {
     /// Start one receiver thread per RX queue `[0, num_queues)`. Each thread owns
@@ -82,9 +97,14 @@ impl AfXdpReceiver {
     ///
     /// Returns the first per-queue setup error rather than starting a partial set:
     /// a half-bound NIC is a misconfiguration the operator must see at launch.
+    /// `divert_ports` are the UDP destination ports to take over. They are set
+    /// **last**, after every queue is bound: until a port is in the table the
+    /// program passes everything, so ordering it this way means no frame is ever
+    /// redirected at a queue whose reader has not started.
     pub fn new(
         iface: &str,
         num_queues: u32,
+        divert_ports: &[u16],
         worker_senders: Vec<Sender<WorkerRequest>>,
         num_workers: usize,
         exit: Arc<AtomicBool>,
@@ -95,10 +115,18 @@ impl AfXdpReceiver {
             iface, num_queues, num_workers
         );
 
+        // Attach before any socket exists. The program passes every frame until
+        // a port is set, so this is inert — and it has to happen first, because
+        // binding an XSK to an interface requires a program already attached.
+        let mut xdp = XdpShredRedirect::attach(XDP_PROGRAM, iface)?;
+
         let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(num_queues as usize);
 
         for queue_id in 0..num_queues {
             let started = QueueState::setup(iface, queue_id).and_then(|queue| {
+                // Register the socket before handing the state to its thread:
+                // afterwards the queue has a single owner and no accessor.
+                xdp.bind_queue(queue_id, queue.rx_fd())?;
                 let worker_senders = worker_senders.clone();
                 let exit = exit.clone();
                 let metrics = metrics.clone();
@@ -124,7 +152,16 @@ impl AfXdpReceiver {
             }
         }
 
-        Ok(Self { handles, exit })
+        // Every reader is up; only now does traffic actually move.
+        for &port in divert_ports {
+            xdp.add_port(port)?;
+        }
+
+        Ok(Self {
+            handles,
+            exit,
+            _xdp: Some(xdp),
+        })
     }
 
     pub fn shutdown(self) {
@@ -144,6 +181,30 @@ impl AfXdpReceiver {
 /// Page-aligned UMEM backing store. `xdpilone` requires the area to outlive the
 /// `Umem` and to be page-aligned; a boxed over-aligned struct satisfies both, and
 /// boxing keeps the address stable when the owner moves into the thread.
+/// The UMEM backing store, on the heap with this type's own layout.
+///
+/// NOT `Box::new(UmemArea([0u8; UMEM_LEN]))`: that materialises all 8 MiB as a
+/// stack temporary before moving it into the box, overflowing the default 8 MiB
+/// stack and aborting the process — the receiver could never have started.
+///
+/// NOT `vec![0u8; UMEM_LEN].into_boxed_slice()` cast to the type either: the
+/// area is `align(4096)` because xdpilone requires a page-aligned UMEM, and a
+/// boxed slice promises only byte alignment. `Layout::new::<UmemArea>()` carries
+/// the alignment along with the size, and `alloc_zeroed` takes pages that the
+/// kernel already zeroed rather than writing 8 MiB here.
+fn alloc_umem_area() -> Box<UmemArea> {
+    let layout = std::alloc::Layout::new::<UmemArea>();
+    // SAFETY: the layout is non-zero-sized, and the allocation is immediately
+    // handed to `Box` under the exact type the layout was computed from.
+    unsafe {
+        let ptr = std::alloc::alloc_zeroed(layout) as *mut UmemArea;
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Box::from_raw(ptr)
+    }
+}
+
 #[repr(C, align(4096))]
 struct UmemArea([u8; UMEM_LEN]);
 
@@ -172,8 +233,15 @@ struct QueueState {
 unsafe impl Send for QueueState {}
 
 impl QueueState {
+    /// The XSK socket's file descriptor, for registering this queue in the XDP
+    /// program's `XSKS_MAP`. Must be read before the state is moved into its
+    /// receiver thread — after that the socket has one owner and no accessor.
+    fn rx_fd(&self) -> i32 {
+        self.rx.as_raw_fd()
+    }
+
     fn setup(iface: &str, queue_id: u32) -> io::Result<Self> {
-        let mut area = Box::new(UmemArea([0u8; UMEM_LEN]));
+        let mut area = alloc_umem_area();
         let ptr = NonNull::new(area.0.as_mut_ptr()).expect("boxed array is non-null");
         let mem = NonNull::slice_from_raw_parts(ptr, UMEM_LEN);
 
@@ -433,5 +501,24 @@ fn pin_thread_to_core(core_id: usize) {
             "afxdp-rx: sched_setaffinity(core {core_id}) failed ({}), running unpinned",
             io::Error::last_os_error()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression: the first version of this built the array on the stack and
+    /// aborted before any socket was opened. Reaching the assertions at all is
+    /// most of the test; the alignment check covers the second trap, that the
+    /// obvious `vec![0u8; N]` replacement satisfies the size but not the
+    /// `align(4096)` xdpilone needs.
+    #[test]
+    fn umem_area_is_heap_allocated_and_page_aligned() {
+        let area = alloc_umem_area();
+        assert_eq!(core::mem::size_of::<UmemArea>(), UMEM_LEN);
+        assert_eq!(area.0.len(), UMEM_LEN);
+        assert_eq!(area.as_ref() as *const UmemArea as usize % 4096, 0);
+        assert!(area.0.iter().all(|&b| b == 0));
     }
 }

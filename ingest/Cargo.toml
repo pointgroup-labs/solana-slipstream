@@ -32,3 +32,17 @@ aya = { version = "0.14", optional = true }
 
 [dev-dependencies]
 env_logger = "0.11"
+
+# The XDP examples only exist behind `afxdp` — without the feature the loader
+# type is not compiled, so `--all-targets` on a non-Linux host would fail here.
+[[example]]
+name = "xdp_smoke"
+required-features = ["afxdp"]
+
+[[example]]
+name = "xdp_live_noop"
+required-features = ["afxdp"]
+
+[[example]]
+name = "afxdp_order"
+required-features = ["afxdp"]

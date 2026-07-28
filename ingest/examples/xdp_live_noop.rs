@@ -14,12 +14,19 @@ fn main() -> std::io::Result<()> {
     let mut a = std::env::args().skip(1);
     let obj = std::fs::read(a.next().expect("usage: <object> <iface> <secs>"))?;
     let iface = a.next().expect("iface");
-    let secs: u64 = a.next().unwrap_or_else(|| "30".into()).parse().unwrap_or(30);
+    let secs: u64 = a
+        .next()
+        .unwrap_or_else(|| "30".into())
+        .parse()
+        .unwrap_or(30);
 
     let x = XdpShredRedirect::attach(&obj, &iface)?;
     println!("ATTACHED {iface}, port table empty; holding {secs}s");
     std::thread::sleep(Duration::from_secs(secs));
-    println!("redirected on q0: {} (must be 0 — no port configured)", x.redirected(0)?);
+    println!(
+        "redirected on q0: {} (must be 0 — no port configured)",
+        x.redirected(0)?
+    );
     drop(x);
     println!("DETACHED {iface}");
     Ok(())

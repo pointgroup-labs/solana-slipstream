@@ -29,7 +29,7 @@ use std::io;
 use aya::{
     Ebpf,
     maps::{Array, PerCpuArray, XskMap},
-    programs::{Xdp, XdpMode},
+    programs::{Xdp, XdpMode, links::Link, xdp::XdpLinkId},
 };
 
 /// Section name of the program in the compiled object.
@@ -40,9 +40,39 @@ const PROG_NAME: &str = "xdp_shred_redirect";
 /// Dropping this detaches the program and frees the maps, which is the desired
 /// failure mode: if the process dies, the NIC goes back to the plain kernel path
 /// rather than redirecting into rings nobody is draining.
+///
+/// aya already does this when the `Ebpf` drops; `Drop` is spelled out anyway so
+/// that a detach failure is logged with the manual cleanup command instead of
+/// being swallowed. A program left attached to a validator's NIC is not
+/// something to discover later.
 pub struct XdpShredRedirect {
     bpf: Ebpf,
     iface: String,
+    link: Option<XdpLinkId>,
+}
+
+impl Drop for XdpShredRedirect {
+    fn drop(&mut self) {
+        let Some(id) = self.link.take() else { return };
+        let Some(prog) = self.bpf.program_mut(PROG_NAME) else {
+            return;
+        };
+        let Ok(prog) = <&mut Xdp>::try_from(prog) else {
+            return;
+        };
+        match prog.take_link(id).map(|link| link.detach()) {
+            Ok(_) => log::info!("XDP detached from {}", self.iface),
+            // Worth shouting about: the interface is still diverting frames into
+            // rings this process is no longer draining. The program's XSKMAP
+            // entries die with our sockets so it falls back to `XDP_PASS`, but
+            // the program itself has to be removed by hand.
+            Err(e) => log::error!(
+                "XDP left attached to {} ({e}); remove it with `ip link set dev {} xdp off`",
+                self.iface,
+                self.iface
+            ),
+        }
+    }
 }
 
 impl XdpShredRedirect {
@@ -52,28 +82,54 @@ impl XdpShredRedirect {
     /// frame arrives on a slave, and 802.3ad hashes it across them, so attaching
     /// to the bond device alone would see none of it.
     ///
-    /// Tries native (driver) mode first and falls back to SKB mode, because
-    /// native is the whole point — SKB mode runs after the kernel has already
-    /// built an `sk_buff`, which is most of the cost this is meant to avoid.
+    /// Native (driver) mode only. There is deliberately no fallback to SKB
+    /// mode: SKB runs after the kernel has already allocated and filled an
+    /// `sk_buff`, which is the bulk of the 36.8us this exists to remove. Falling
+    /// back would leave the operator with a feature reporting itself as enabled
+    /// and delivering nothing — worse than a refusal, because it does not
+    /// prompt anyone to look at the driver.
+    ///
+    /// `attach_skb` is available for tests on virtual interfaces.
     pub fn attach(object: &[u8], iface: &str) -> io::Result<Self> {
+        Self::attach_mode(object, iface, XdpMode::Driver)
+    }
+
+    /// SKB (generic) mode, for interfaces without native XDP — dummy devices in
+    /// tests, mostly. Gives correctness, not speed; do not use it in production.
+    pub fn attach_skb(object: &[u8], iface: &str) -> io::Result<Self> {
+        log::warn!("XDP on {iface} in SKB mode: correctness only, none of the latency benefit");
+        Self::attach_mode(object, iface, XdpMode::Skb)
+    }
+
+    fn attach_mode(object: &[u8], iface: &str, mode: XdpMode) -> io::Result<Self> {
         let mut bpf = Ebpf::load(object).map_err(to_io)?;
 
         let prog: &mut Xdp = bpf
             .program_mut(PROG_NAME)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no program {PROG_NAME} in object")))?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no program {PROG_NAME} in object"),
+                )
+            })?
             .try_into()
             .map_err(to_io)?;
         prog.load().map_err(to_io)?;
 
-        match prog.attach(iface, XdpMode::Driver) {
-            Ok(_) => log::info!("XDP attached to {iface} in driver mode"),
-            Err(e) => {
-                log::warn!("XDP driver mode unavailable on {iface} ({e}); falling back to SKB mode, which forfeits most of the benefit");
-                prog.attach(iface, XdpMode::Skb).map_err(to_io)?;
-            }
-        }
+        let link = prog.attach(iface, mode).map_err(|e| {
+            io::Error::other(format!(
+                "XDP {mode:?}-mode attach to {iface} failed: {e}. Native XDP needs driver support \
+                 (mlx5, ice, i40e, bnxt_en, ena); check `ethtool -i {iface}` and that the \
+                 interface is a physical device, not a bond or vlan"
+            ))
+        })?;
+        log::info!("XDP attached to {iface} in {mode:?} mode");
 
-        Ok(Self { bpf, iface: iface.to_string() })
+        Ok(Self {
+            bpf,
+            iface: iface.to_string(),
+            link: Some(link),
+        })
     }
 
     /// Divert this UDP destination port. Until a port is set the program is a
@@ -96,9 +152,12 @@ impl XdpShredRedirect {
     /// disabling are the same write with a different value — there is no insert
     /// or remove, and therefore no state where a port is half-configured.
     fn set_port(&mut self, port: u16, on: u8) -> io::Result<()> {
-        let mut table: Array<_, u8> =
-            Array::try_from(self.bpf.map_mut("PORT_TABLE").ok_or_else(no_map("PORT_TABLE"))?)
-                .map_err(to_io)?;
+        let mut table: Array<_, u8> = Array::try_from(
+            self.bpf
+                .map_mut("PORT_TABLE")
+                .ok_or_else(no_map("PORT_TABLE"))?,
+        )
+        .map_err(to_io)?;
         table.set(port as u32, on, 0).map_err(to_io)
     }
 
@@ -106,11 +165,17 @@ impl XdpShredRedirect {
     /// to. Frames on a queue with no entry here are passed through, so this is
     /// what actually switches a queue over.
     pub fn bind_queue(&mut self, queue: u32, xsk_fd: i32) -> io::Result<()> {
-        let mut xsks: XskMap<_> =
-            XskMap::try_from(self.bpf.map_mut("XSKS_MAP").ok_or_else(no_map("XSKS_MAP"))?)
-                .map_err(to_io)?;
+        let mut xsks: XskMap<_> = XskMap::try_from(
+            self.bpf
+                .map_mut("XSKS_MAP")
+                .ok_or_else(no_map("XSKS_MAP"))?,
+        )
+        .map_err(to_io)?;
         xsks.set(queue, xsk_fd, 0).map_err(to_io)?;
-        log::info!("XDP on {}: queue {queue} bound to an XSK socket", self.iface);
+        log::info!(
+            "XDP on {}: queue {queue} bound to an XSK socket",
+            self.iface
+        );
         Ok(())
     }
 
@@ -121,16 +186,24 @@ impl XdpShredRedirect {
     /// The counter is per-CPU so the data path never shares a cache line across
     /// cores; the total is only assembled here, off the hot path.
     pub fn redirected(&self, queue: u32) -> io::Result<u64> {
-        let counts: PerCpuArray<_, u64> =
-            PerCpuArray::try_from(self.bpf.map("REDIRECT_COUNT").ok_or_else(no_map("REDIRECT_COUNT"))?)
-                .map_err(to_io)?;
+        let counts: PerCpuArray<_, u64> = PerCpuArray::try_from(
+            self.bpf
+                .map("REDIRECT_COUNT")
+                .ok_or_else(no_map("REDIRECT_COUNT"))?,
+        )
+        .map_err(to_io)?;
         let per_cpu = counts.get(&queue, 0).map_err(to_io)?;
         Ok(per_cpu.iter().sum())
     }
 }
 
 fn no_map(name: &'static str) -> impl Fn() -> io::Error {
-    move || io::Error::new(io::ErrorKind::NotFound, format!("map {name} missing from object"))
+    move || {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("map {name} missing from object"),
+        )
+    }
 }
 
 fn to_io<E: std::fmt::Display>(e: E) -> io::Error {
