@@ -13,7 +13,12 @@ pub mod retransmit;
 pub mod afxdp;
 
 #[cfg(all(target_os = "linux", feature = "afxdp"))]
+pub mod xdp_loader;
+
+#[cfg(all(target_os = "linux", feature = "afxdp"))]
 pub use afxdp::AfXdpReceiver;
+#[cfg(all(target_os = "linux", feature = "afxdp"))]
+pub use xdp_loader::XdpShredRedirect;
 pub use listener::{ListenerConfig, ShredListener};
 pub use listener_metrics::{ListenerMetrics, ListenerSnapshot};
 // Re-exported so existing `solana_slipstream_ingest::LatencyTracker` imports keep
