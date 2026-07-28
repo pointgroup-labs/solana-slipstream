@@ -1013,6 +1013,8 @@ fn run_bench_live(bind_addr: &str, duration_secs: u64, num_workers: usize) -> an
         raw_shreds_only: false,
         source_id: 0,
         race: None,
+        // Benchmarks measure this process, not a validator's block completeness.
+        retransmit: None,
     };
 
     let listener = ShredListener::new(
