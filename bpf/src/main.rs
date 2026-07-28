@@ -14,6 +14,10 @@
 //!   1. its destination port is present in `SHRED_PORTS`
 //!   2. an XSK socket is bound to its RX queue in `XSKS_MAP`
 //!
+//! and a *tunnelled* frame must clear a third: its inner destination address is
+//! in `TUNNEL_DST_TABLE`. A tunnel carries everything its peer sends, so the
+//! port alone is too blunt a key there.
+//!
 //! The port is read from the UDP header whether that header sits directly under
 //! IPv4 or inside a GRE tunnel — the DoubleZero feed arrives encapsulated, and
 //! reading only the outer header would leave the tunnel entirely on the kernel
@@ -42,7 +46,7 @@
 use aya_ebpf::{
     bindings::xdp_action,
     macros::{map, xdp},
-    maps::{Array, PerCpuArray, XskMap},
+    maps::{Array, HashMap, PerCpuArray, XskMap},
     programs::XdpContext,
 };
 use core::mem;
@@ -81,6 +85,24 @@ static PORT_TABLE: Array<u8> = Array::with_max_entries(65536, 0);
 /// increment bouncing the same line between cores — false sharing on a counter
 /// that exists only to be read occasionally. Per-CPU gives each core its own
 /// copy; the reader sums them.
+/// Inner IPv4 destinations to divert, for tunnelled traffic only.
+///
+/// A tunnel carries everything its peer sends, so the port alone is too blunt a
+/// key there: the DoubleZero tunnel carries three multicast groups on the same
+/// port, of which one wins 43% of the first-arrival races and the other two win
+/// under 3% between them. Diverting by port would take all three and collapse
+/// them into one source, losing the per-group attribution that showed which is
+/// worth taking in the first place.
+///
+/// A hash rather than an array because the key is a 32-bit address: an array
+/// over that space is not an option, and this lookup only happens for frames
+/// that already matched the port on the tunnel path.
+///
+/// Empty means no tunnelled frame is ever diverted, which is the safe default —
+/// plain UDP is unaffected either way.
+#[map]
+static TUNNEL_DST_TABLE: HashMap<u32, u8> = HashMap::with_max_entries(64, 0);
+
 #[map]
 static REDIRECT_COUNT: PerCpuArray<u64> = PerCpuArray::with_max_entries(64, 0);
 
@@ -193,6 +215,16 @@ fn gre_inner_udp_offset(ctx: &XdpContext, gre_at: usize) -> Option<usize> {
     if unsafe { (*inner).proto } != IpProto::Udp {
         return None;
     }
+
+    // The tunnel's own gate. Everything the peer sends arrives here, so an
+    // explicit destination list is what keeps this from swallowing flows that
+    // were never meant to leave the kernel.
+    let dst = unsafe { (*inner).dst_addr };
+    // SAFETY: read-only lookup in our own map; the pointer is not retained.
+    if unsafe { TUNNEL_DST_TABLE.get(&dst) }.is_none() {
+        return None;
+    }
+
     let inner_ihl = unsafe { (*inner).ihl() } as usize;
     if !(5..=15).contains(&inner_ihl) {
         return None;

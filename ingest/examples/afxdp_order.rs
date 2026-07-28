@@ -14,6 +14,7 @@ fn main() {
             iface,
             queues: vec![0],
             divert_ports: vec![7733],
+            tunnel_dsts: vec![],
             source_id: 0,
             race: None,
             retransmit: None,

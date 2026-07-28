@@ -141,6 +141,10 @@ pub struct AfXdpConfig {
     pub queues: Vec<u32>,
     /// UDP destination ports to take over. Set last, after every queue is bound.
     pub divert_ports: Vec<u16>,
+    /// Inner IPv4 destinations to take over inside a GRE tunnel. A tunnelled
+    /// frame needs both its port and its inner destination listed; plain UDP
+    /// ignores this. Empty means no tunnelled frame is ever diverted.
+    pub tunnel_dsts: Vec<std::net::Ipv4Addr>,
     /// Identifies this feed to the race tracker, as for a UDP source.
     pub source_id: usize,
     pub race: Option<Arc<ShredRaceTracker>>,
@@ -194,6 +198,7 @@ impl AfXdpReceiver {
             iface,
             queues,
             divert_ports,
+            tunnel_dsts,
             source_id,
             race,
             retransmit,
@@ -257,6 +262,13 @@ impl AfXdpReceiver {
                     return Err(e);
                 }
             }
+        }
+
+        // Tunnel destinations before ports, keeping the port the last switch
+        // thrown: a tunnelled frame needs both, so listing a destination while
+        // its port is still absent moves nothing.
+        for &dst in &tunnel_dsts {
+            xdp.add_tunnel_dst(dst)?;
         }
 
         // Every reader is up; only now does traffic actually move.

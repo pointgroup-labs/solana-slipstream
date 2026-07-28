@@ -25,10 +25,11 @@
 //! kernel path with no detach.
 
 use std::io;
+use std::net::Ipv4Addr;
 
 use aya::{
     Ebpf,
-    maps::{Array, PerCpuArray, XskMap},
+    maps::{Array, HashMap, PerCpuArray, XskMap},
     programs::{Xdp, XdpMode, links::Link, xdp::XdpLinkId},
 };
 
@@ -159,6 +160,54 @@ impl XdpShredRedirect {
         )
         .map_err(to_io)?;
         table.set(port as u32, on, 0).map_err(to_io)
+    }
+
+    /// Divert tunnelled traffic addressed to `dst` (the *inner* destination).
+    ///
+    /// The port gate alone is too blunt inside a tunnel, which carries whatever
+    /// its peer sends: the DoubleZero tunnel puts three multicast groups on one
+    /// port, and only one of them is worth taking. A tunnelled frame is diverted
+    /// only if its inner destination is listed here, so the rest stay on the
+    /// kernel path with their own sockets and their own race attribution.
+    ///
+    /// Plain (non-tunnelled) UDP is unaffected by this table either way.
+    pub fn add_tunnel_dst(&mut self, dst: Ipv4Addr) -> io::Result<()> {
+        self.set_tunnel_dst(dst, Some(1))?;
+        log::info!(
+            "XDP on {}: diverting tunnelled traffic to {dst}",
+            self.iface
+        );
+        Ok(())
+    }
+
+    /// Stop diverting tunnelled traffic to `dst`; it reverts to the kernel path
+    /// on the next frame, with the program left attached.
+    pub fn remove_tunnel_dst(&mut self, dst: Ipv4Addr) -> io::Result<()> {
+        self.set_tunnel_dst(dst, None)?;
+        log::info!("XDP on {}: {dst} back to the kernel path", self.iface);
+        Ok(())
+    }
+
+    /// The key is the address exactly as it sits in the header — the program
+    /// reads `dst_addr` without byte-swapping, so this must not swap either.
+    fn set_tunnel_dst(&mut self, dst: Ipv4Addr, on: Option<u8>) -> io::Result<()> {
+        let mut table: HashMap<_, u32, u8> = HashMap::try_from(
+            self.bpf
+                .map_mut("TUNNEL_DST_TABLE")
+                .ok_or_else(no_map("TUNNEL_DST_TABLE"))?,
+        )
+        .map_err(to_io)?;
+        let key = u32::from_ne_bytes(dst.octets());
+        match on {
+            Some(v) => table.insert(key, v, 0).map_err(to_io),
+            None => match table.remove(&key) {
+                Ok(()) => Ok(()),
+                // Removing something that was never added is the desired
+                // end state, not a failure.
+                Err(aya::maps::MapError::KeyNotFound) => Ok(()),
+                Err(e) => Err(to_io(e)),
+            },
+        }
     }
 
     /// Register an XSK socket's file descriptor against the RX queue it is bound
