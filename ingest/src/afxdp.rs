@@ -15,7 +15,7 @@ use std::io;
 use std::ptr::NonNull;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -151,6 +151,34 @@ pub struct AfXdpConfig {
     pub retransmit: Option<Arc<ShredRetransmitter>>,
 }
 
+/// Per-queue counters, designed backwards from the two ways this has actually
+/// failed in production — both silent, neither visible in any existing metric.
+///
+/// A stalled UMEM shows as `redirected` climbing while `drained` does not: the
+/// program is still taking frames, the reader has stopped. A parser that
+/// disagrees with the program shows as `drained` climbing with `unparseable`
+/// equal to it: every frame arrives and every frame is thrown away. That second
+/// one cost a whole feed for a measurement round, reading 0.0% of first
+/// arrivals with nothing logged.
+#[derive(Default)]
+pub struct QueueCounters {
+    /// Descriptors taken off the RX ring.
+    pub drained: AtomicU64,
+    /// Frames `udp_payload` refused. Non-zero at all means the program and the
+    /// receiver disagree about what is ours; equal to `drained` means the feed
+    /// is gone.
+    pub unparseable: AtomicU64,
+}
+
+/// A queue's counters plus what the program itself has redirected onto it.
+pub struct QueueStats {
+    pub iface: String,
+    pub queue: u32,
+    pub redirected: u64,
+    pub drained: u64,
+    pub unparseable: u64,
+}
+
 pub struct AfXdpReceiver {
     handles: Vec<JoinHandle<()>>,
     exit: Arc<AtomicBool>,
@@ -158,6 +186,30 @@ pub struct AfXdpReceiver {
     /// program. Tying that to the receiver means a NIC can never be left
     /// redirecting into rings that no longer have a reader.
     _xdp: Option<XdpShredRedirect>,
+    iface: String,
+    counters: Vec<(u32, Arc<QueueCounters>)>,
+}
+
+impl AfXdpReceiver {
+    /// One entry per bound queue. `redirected` comes from the program's own
+    /// per-CPU counter, so comparing it against `drained` compares what the
+    /// kernel handed over with what this process actually took.
+    pub fn stats(&self) -> Vec<QueueStats> {
+        self.counters
+            .iter()
+            .map(|(queue, c)| QueueStats {
+                iface: self.iface.clone(),
+                queue: *queue,
+                redirected: self
+                    ._xdp
+                    .as_ref()
+                    .and_then(|x| x.redirected(*queue).ok())
+                    .unwrap_or(0),
+                drained: c.drained.load(Ordering::Relaxed),
+                unparseable: c.unparseable.load(Ordering::Relaxed),
+            })
+            .collect()
+    }
 }
 
 /// The compiled XDP redirect program, built from `bpf/` and embedded so a
@@ -216,6 +268,7 @@ impl AfXdpReceiver {
         let mut xdp = XdpShredRedirect::attach(XDP_PROGRAM, iface)?;
 
         let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(queues.len());
+        let mut counters: Vec<(u32, Arc<QueueCounters>)> = Vec::with_capacity(queues.len());
 
         for &queue_id in &queues {
             let started = QueueState::setup(iface, queue_id).and_then(|queue| {
@@ -227,6 +280,8 @@ impl AfXdpReceiver {
                 let metrics = metrics.clone();
                 let race = race.clone();
                 let retransmit = retransmit.clone();
+                let queue_counters = Arc::new(QueueCounters::default());
+                counters.push((queue_id, queue_counters.clone()));
                 thread::Builder::new()
                     .name(format!("afxdp-rx-{queue_id}"))
                     .spawn(move || {
@@ -246,6 +301,7 @@ impl AfXdpReceiver {
                             retransmit,
                             exit,
                             metrics,
+                            counters: queue_counters,
                         });
                     })
             });
@@ -280,6 +336,8 @@ impl AfXdpReceiver {
             handles,
             exit,
             _xdp: Some(xdp),
+            iface: iface.to_string(),
+            counters,
         })
     }
 
@@ -463,6 +521,7 @@ struct ReceiverLoop {
     retransmit: Option<Arc<ShredRetransmitter>>,
     exit: Arc<AtomicBool>,
     metrics: Arc<ListenerMetrics>,
+    counters: Arc<QueueCounters>,
 }
 
 fn receiver_loop(loop_state: ReceiverLoop) {
@@ -475,6 +534,7 @@ fn receiver_loop(loop_state: ReceiverLoop) {
         retransmit,
         exit,
         metrics,
+        counters,
     } = loop_state;
     let frame_size = UMEM_FRAME_SIZE;
     let frame_count = queue.umem.len_frames();
@@ -591,6 +651,7 @@ fn receiver_loop(loop_state: ReceiverLoop) {
                 // the decoder reads 42 bytes of Ethernet/IP/UDP as shred bytes.
                 let frame = frame_slice(&queue.umem, desc, frame_size);
                 let Some(payload) = udp_payload(frame) else {
+                    counters.unparseable.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
 
@@ -633,6 +694,7 @@ fn receiver_loop(loop_state: ReceiverLoop) {
             metrics
                 .packets_received
                 .fetch_add(received, Ordering::Relaxed);
+            counters.drained.fetch_add(received, Ordering::Relaxed);
         }
 
         // Return drained frames to the fill ring before routing, so the kernel

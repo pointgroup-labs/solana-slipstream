@@ -16,7 +16,7 @@ pub mod afxdp;
 pub mod xdp_loader;
 
 #[cfg(all(target_os = "linux", feature = "afxdp"))]
-pub use afxdp::{AfXdpConfig, AfXdpReceiver};
+pub use afxdp::{AfXdpConfig, AfXdpReceiver, QueueStats};
 pub use listener::{ListenerConfig, ShredListener};
 pub use listener_metrics::{ListenerMetrics, ListenerSnapshot};
 #[cfg(all(target_os = "linux", feature = "afxdp"))]
