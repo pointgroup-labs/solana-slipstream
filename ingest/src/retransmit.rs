@@ -1,4 +1,4 @@
-//! Mirror the deduplicated shred stream into a local validator's TVU socket.
+//! Mirror the deduplicated shred stream into one or more validator TVU sockets.
 //!
 //! A node that races several shred providers holds every shred well before
 //! turbine walks it down the retransmit tree. Handing that stream to a
@@ -28,7 +28,9 @@
 //!   `try_send`. It never syscalls, never allocates, and never blocks — a full
 //!   queue drops and is counted.
 //! - Sending happens on one dedicated thread, batched through `sendmmsg`, so
-//!   ~4k packets/s cost ~130 syscalls/s rather than 4k.
+//!   ~4k packets/s cost ~130 syscalls/s per destination rather than 4k. Extra
+//!   destinations cost the sender thread only; the receive path is unchanged
+//!   because every destination is served from the same queued copy.
 //! - That thread is deliberately left at normal scheduling priority so it can
 //!   never preempt a listener or decode worker, and `SLIPSTREAM_RETRANSMIT_CORES`
 //!   pins it away from their cores. Unpinned it is free to land on one of them,
@@ -90,20 +92,34 @@ pub struct ShredRetransmitter {
 }
 
 impl ShredRetransmitter {
-    pub fn new(dest: SocketAddr, exit: Arc<AtomicBool>) -> io::Result<Arc<Self>> {
-        Self::with_queue_depth(dest, DEFAULT_QUEUE_DEPTH, exit)
+    pub fn new(dests: &[SocketAddr], exit: Arc<AtomicBool>) -> io::Result<Arc<Self>> {
+        Self::with_queue_depth(dests, DEFAULT_QUEUE_DEPTH, exit)
     }
 
     pub fn with_queue_depth(
-        dest: SocketAddr,
+        dests: &[SocketAddr],
         queue_depth: usize,
         exit: Arc<AtomicBool>,
     ) -> io::Result<Arc<Self>> {
-        // Bind unspecified: the destination is normally loopback, and letting the
-        // kernel pick the source keeps this working for a remote TVU too.
-        // `connect` lets the send path omit the destination per datagram.
-        let socket = UdpSocket::bind(("0.0.0.0", 0))?;
-        socket.connect(dest)?;
+        if dests.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "retransmit needs at least one destination",
+            ));
+        }
+
+        // One connected socket per destination. Connecting lets the send path
+        // omit the address per datagram, which is what keeps the batch a single
+        // `sendmmsg` per destination; binding unspecified lets the kernel pick a
+        // source, so a remote TVU works the same as loopback.
+        let sockets = dests
+            .iter()
+            .map(|d| {
+                let s = UdpSocket::bind(("0.0.0.0", 0))?;
+                s.connect(d)?;
+                Ok(s)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
 
         let (tx, rx) = bounded::<Bytes>(queue_depth.max(1));
         let this = Arc::new(Self {
@@ -118,10 +134,10 @@ impl ShredRetransmitter {
             .name("shred-retransmit".into())
             .spawn(move || {
                 pin_retransmit_thread();
-                sender_loop(socket, rx, worker, exit);
+                sender_loop(sockets, rx, worker, exit);
             })?;
 
-        info!("Retransmitting deduplicated shreds to {dest}");
+        info!("Retransmitting deduplicated shreds to {dests:?}");
         Ok(this)
     }
 
@@ -195,7 +211,7 @@ fn pin_retransmit_thread() {
 fn pin_retransmit_thread() {}
 
 fn sender_loop(
-    socket: UdpSocket,
+    sockets: Vec<UdpSocket>,
     rx: Receiver<Bytes>,
     metrics: Arc<ShredRetransmitter>,
     exit: Arc<AtomicBool>,
@@ -218,24 +234,28 @@ fn sender_loop(
             }
         }
 
-        match send_batch(&socket, &batch) {
-            Ok(n) => {
-                metrics.sent.fetch_add(n as u64, Ordering::Relaxed);
-                if n < batch.len() {
+        // Every destination gets the whole batch. One wedged peer must not cost
+        // the others their copy, so each is sent and accounted independently.
+        for socket in &sockets {
+            match send_batch(socket, &batch) {
+                Ok(n) => {
+                    metrics.sent.fetch_add(n as u64, Ordering::Relaxed);
+                    if n < batch.len() {
+                        metrics
+                            .send_errors
+                            .fetch_add((batch.len() - n) as u64, Ordering::Relaxed);
+                    }
+                }
+                Err(e) => {
                     metrics
                         .send_errors
-                        .fetch_add((batch.len() - n) as u64, Ordering::Relaxed);
-                }
-            }
-            Err(e) => {
-                metrics
-                    .send_errors
-                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
-                if !warned {
-                    // Once: a wedged destination would otherwise flood the log at
-                    // several thousand lines a second.
-                    warn!("retransmit send failed ({e}); further errors are counted only");
-                    warned = true;
+                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    if !warned {
+                        // Once: a wedged destination would otherwise flood the
+                        // log at several thousand lines a second.
+                        warn!("retransmit send failed ({e}); further errors are counted only");
+                        warned = true;
+                    }
                 }
             }
         }
@@ -314,7 +334,7 @@ mod tests {
     fn offered_packets_reach_the_destination() {
         let (rx_sock, addr) = recv_socket(Duration::from_secs(2));
         let exit = Arc::new(AtomicBool::new(false));
-        let r = ShredRetransmitter::new(addr, exit.clone()).unwrap();
+        let r = ShredRetransmitter::new(&[addr], exit.clone()).unwrap();
 
         r.offer(&Bytes::from_static(b"a-shred-sized-payload"));
 
@@ -328,7 +348,7 @@ mod tests {
     fn a_whole_batch_is_delivered_in_order() {
         let (rx_sock, addr) = recv_socket(Duration::from_secs(2));
         let exit = Arc::new(AtomicBool::new(false));
-        let r = ShredRetransmitter::new(addr, exit.clone()).unwrap();
+        let r = ShredRetransmitter::new(&[addr], exit.clone()).unwrap();
 
         // More than one batch worth, to exercise the drain loop's boundary.
         let total = SEND_BATCH + 5;
@@ -347,10 +367,55 @@ mod tests {
     }
 
     #[test]
+    fn every_destination_gets_its_own_copy() {
+        let (a_sock, a) = recv_socket(Duration::from_secs(2));
+        let (b_sock, b) = recv_socket(Duration::from_secs(2));
+        let exit = Arc::new(AtomicBool::new(false));
+        let r = ShredRetransmitter::new(&[a, b], exit.clone()).unwrap();
+
+        r.offer(&Bytes::from_static(b"one-shred"));
+
+        for sock in [&a_sock, &b_sock] {
+            let mut buf = [0u8; 2048];
+            let n = sock.recv(&mut buf).expect("both destinations receive");
+            assert_eq!(&buf[..n], b"one-shred");
+        }
+        exit.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn an_unreachable_destination_does_not_starve_a_healthy_one() {
+        let (good_sock, good) = recv_socket(Duration::from_secs(2));
+        // Nothing is bound here; on loopback the ICMP unreachable turns into an
+        // error on a *connected* UDP socket, which is the failure mode a wedged
+        // peer would produce.
+        let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let exit = Arc::new(AtomicBool::new(false));
+        let r = ShredRetransmitter::new(&[dead, good], exit.clone()).unwrap();
+
+        for _ in 0..3 {
+            r.offer(&Bytes::from_static(b"still-delivered"));
+        }
+
+        let mut buf = [0u8; 2048];
+        let n = good_sock
+            .recv(&mut buf)
+            .expect("a dead peer must not cost the healthy one its copy");
+        assert_eq!(&buf[..n], b"still-delivered");
+        exit.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn no_destinations_is_rejected_rather_than_silently_doing_nothing() {
+        let exit = Arc::new(AtomicBool::new(false));
+        assert!(ShredRetransmitter::new(&[], exit).is_err());
+    }
+
+    #[test]
     fn oversized_datagrams_are_not_forwarded() {
         let (rx_sock, addr) = recv_socket(Duration::from_millis(200));
         let exit = Arc::new(AtomicBool::new(false));
-        let r = ShredRetransmitter::new(addr, exit.clone()).unwrap();
+        let r = ShredRetransmitter::new(&[addr], exit.clone()).unwrap();
 
         // A gateway batch packet, not a shred: a TVU would only discard it.
         r.offer(&Bytes::from(vec![7u8; MAX_SHRED_DATAGRAM + 1]));
@@ -367,7 +432,7 @@ mod tests {
     fn offering_never_blocks_and_a_dead_mirror_is_counted() {
         let (_rx_sock, addr) = recv_socket(Duration::from_millis(50));
         let exit = Arc::new(AtomicBool::new(true)); // sender exits immediately
-        let r = ShredRetransmitter::with_queue_depth(addr, 1, exit.clone()).unwrap();
+        let r = ShredRetransmitter::with_queue_depth(&[addr], 1, exit.clone()).unwrap();
         thread::sleep(Duration::from_millis(150));
 
         let p = Bytes::from_static(b"shred");
