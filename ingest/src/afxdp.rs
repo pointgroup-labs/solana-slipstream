@@ -582,9 +582,21 @@ fn receiver_loop(loop_state: ReceiverLoop) {
                     continue;
                 };
 
-                // One copy out of the UMEM into an owned `Bytes`. v1 keeps it
-                // simple; a ref-counted UMEM-backed `Bytes` (returning the frame
-                // to the fill ring on drop) would remove this memcpy.
+                // One copy out of the UMEM into an owned `Bytes`. This is
+                // deliberate and it is not the next optimisation — it is what
+                // decouples frame lifetime from decoder retention.
+                //
+                // A UMEM-backed `Bytes` returning its frame to the fill ring on
+                // drop would tie the pool to how long the decoder holds a shred,
+                // and the decoder holds them for a long time: shreds live in FEC
+                // sets across ~50 tracked slots, plus the cross-FEC join and
+                // unparseable-payload maps. That is tens of thousands of live
+                // `Bytes` against UMEM_FRAME_COUNT frames — the fill ring would
+                // starve within a second, which is the stall this file has
+                // already been taken down by twice.
+                //
+                // The memcpy is ~1.2KB, tens of nanoseconds, against a target
+                // measured in tens of microseconds.
                 let packet = Bytes::copy_from_slice(payload);
 
                 // Same order as the UDP listener: the race filter decides
