@@ -17,5 +17,6 @@ fn main() -> std::io::Result<()> {
     println!("port added; still redirected: {} (no XSK bound yet)", x.redirected(0)?);
     x.remove_port(7733)?;
     println!("port removed");
+    if std::env::var("HOLD").is_ok() { std::thread::sleep(std::time::Duration::from_secs(6)); }
     Ok(())
 }

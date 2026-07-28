@@ -28,7 +28,7 @@ use std::io;
 
 use aya::{
     Ebpf,
-    maps::{Array, HashMap as AyaHashMap, XskMap},
+    maps::{Array, PerCpuArray, XskMap},
     programs::{Xdp, XdpMode},
 };
 
@@ -76,13 +76,10 @@ impl XdpShredRedirect {
         Ok(Self { bpf, iface: iface.to_string() })
     }
 
-    /// Divert this UDP destination port. Until a port is added the program is a
+    /// Divert this UDP destination port. Until a port is set the program is a
     /// no-op, whatever else is configured.
     pub fn add_port(&mut self, port: u16) -> io::Result<()> {
-        let mut ports: AyaHashMap<_, u16, u8> =
-            AyaHashMap::try_from(self.bpf.map_mut("SHRED_PORTS").ok_or_else(no_map("SHRED_PORTS"))?)
-                .map_err(to_io)?;
-        ports.insert(port, 1, 0).map_err(to_io)?;
+        self.set_port(port, 1)?;
         log::info!("XDP on {}: diverting udp/{port}", self.iface);
         Ok(())
     }
@@ -90,12 +87,19 @@ impl XdpShredRedirect {
     /// Stop diverting a port. Takes effect on the next frame; the program stays
     /// attached, so this is the fast way back to the kernel path.
     pub fn remove_port(&mut self, port: u16) -> io::Result<()> {
-        let mut ports: AyaHashMap<_, u16, u8> =
-            AyaHashMap::try_from(self.bpf.map_mut("SHRED_PORTS").ok_or_else(no_map("SHRED_PORTS"))?)
-                .map_err(to_io)?;
-        ports.remove(&port).map_err(to_io)?;
+        self.set_port(port, 0)?;
         log::info!("XDP on {}: udp/{port} back to the kernel path", self.iface);
         Ok(())
+    }
+
+    /// The port table is an array indexed by port number, so enabling and
+    /// disabling are the same write with a different value — there is no insert
+    /// or remove, and therefore no state where a port is half-configured.
+    fn set_port(&mut self, port: u16, on: u8) -> io::Result<()> {
+        let mut table: Array<_, u8> =
+            Array::try_from(self.bpf.map_mut("PORT_TABLE").ok_or_else(no_map("PORT_TABLE"))?)
+                .map_err(to_io)?;
+        table.set(port as u32, on, 0).map_err(to_io)
     }
 
     /// Register an XSK socket's file descriptor against the RX queue it is bound
@@ -113,11 +117,15 @@ impl XdpShredRedirect {
     /// Frames diverted on `queue` since load. Zero while the program is attached
     /// but not yet steering, which is exactly what should be observed during the
     /// no-op phase of a rollout.
+    ///
+    /// The counter is per-CPU so the data path never shares a cache line across
+    /// cores; the total is only assembled here, off the hot path.
     pub fn redirected(&self, queue: u32) -> io::Result<u64> {
-        let counts: Array<_, u64> =
-            Array::try_from(self.bpf.map("REDIRECT_COUNT").ok_or_else(no_map("REDIRECT_COUNT"))?)
+        let counts: PerCpuArray<_, u64> =
+            PerCpuArray::try_from(self.bpf.map("REDIRECT_COUNT").ok_or_else(no_map("REDIRECT_COUNT"))?)
                 .map_err(to_io)?;
-        counts.get(&queue, 0).map_err(to_io)
+        let per_cpu = counts.get(&queue, 0).map_err(to_io)?;
+        Ok(per_cpu.iter().sum())
     }
 }
 

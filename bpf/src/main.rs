@@ -37,7 +37,7 @@
 use aya_ebpf::{
     bindings::xdp_action,
     macros::{map, xdp},
-    maps::{Array, HashMap, XskMap},
+    maps::{Array, PerCpuArray, XskMap},
     programs::XdpContext,
 };
 use core::mem;
@@ -52,14 +52,25 @@ use network_types::{
 #[map]
 static XSKS_MAP: XskMap = XskMap::with_max_entries(64, 0);
 
-/// UDP destination ports to divert, as a set (the value is unused).
+/// Port table: one byte per UDP destination port, non-zero meaning "divert".
+///
+/// An array rather than a hash because this lookup happens for every UDP frame
+/// that reaches it — most of which are not ours — and an array is a bounds check
+/// plus a load where a hash is a helper call, a hash and a bucket walk. 64 KiB
+/// of kernel memory buys the whole port space with no collision behaviour to
+/// reason about.
 #[map]
-static SHRED_PORTS: HashMap<u16, u8> = HashMap::with_max_entries(16, 0);
+static PORT_TABLE: Array<u8> = Array::with_max_entries(65536, 0);
 
-/// Diverted frames per queue. Lets an operator confirm the program is doing
-/// something before trusting it with the real feed.
+/// Diverted frames per queue.
+///
+/// Per-CPU, not a plain array. Queues write distinct indices, but eight u64s
+/// share one 64-byte cache line, so a plain array would have every queue's
+/// increment bouncing the same line between cores — false sharing on a counter
+/// that exists only to be read occasionally. Per-CPU gives each core its own
+/// copy; the reader sums them.
 #[map]
-static REDIRECT_COUNT: Array<u64> = Array::with_max_entries(64, 0);
+static REDIRECT_COUNT: PerCpuArray<u64> = PerCpuArray::with_max_entries(64, 0);
 
 #[xdp]
 pub fn xdp_shred_redirect(ctx: XdpContext) -> u32 {
@@ -108,8 +119,11 @@ fn try_redirect(ctx: &XdpContext) -> Option<u32> {
     let udp: *const UdpHdr = ptr_at(ctx, EthHdr::LEN + ihl * 4)?;
     let dport = u16::from_be(unsafe { (*udp).dest });
 
-    // Gate 1: a port we were told to take.
-    SHRED_PORTS.get_ptr(&dport)?;
+    // Gate 1: a port we were told to take. `get` bounds-checks the index, and
+    // `dport` is a u16 against a 65536-entry table, so it can never miss.
+    if PORT_TABLE.get(dport as u32).copied().unwrap_or(0) == 0 {
+        return None;
+    }
 
     // Gate 2: something is actually listening on this queue. Redirecting into
     // an empty XSKMAP slot drops the frame, so a consumer that has not started
@@ -117,8 +131,8 @@ fn try_redirect(ctx: &XdpContext) -> Option<u32> {
     let q = unsafe { (*ctx.ctx).rx_queue_index };
 
     if let Some(n) = REDIRECT_COUNT.get_ptr_mut(q) {
-        // SAFETY: `get_ptr_mut` returned a pointer into our own array map, and
-        // XDP runs single-threaded per queue, so a plain increment is sound.
+        // SAFETY: the pointer is into this CPU's own slot of our own map, and
+        // XDP runs single-threaded per queue, so nothing else can touch it.
         unsafe { *n += 1 };
     }
 
