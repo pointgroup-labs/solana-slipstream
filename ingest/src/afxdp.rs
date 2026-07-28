@@ -697,13 +697,18 @@ fn frame_base(desc: XdpDesc, frame_size: u64) -> u64 {
 /// only until the `Bytes::copy_from_slice` that immediately consumes it, well
 /// before the frame is returned to the fill ring.
 #[inline]
-/// UDP payload of an Ethernet frame, or `None` if it is not IPv4/UDP.
+/// UDP payload of an Ethernet frame, or `None` if it is not IPv4/UDP —
+/// following the payload into a GRE tunnel when there is one.
 ///
-/// Deliberately the same walk as the XDP program in `bpf/`: EtherType, then
-/// `ihl` for the variable IPv4 header, then a fixed 8-byte UDP header. It only
-/// re-derives offsets — the program already decided the frame is ours — but it
-/// re-checks rather than trusting, because a mismatch here reads header bytes
-/// as shred bytes rather than failing.
+/// Deliberately the same walk as the XDP program in `bpf/`, and it has to stay
+/// that way: the program decides what to redirect, this decides what to read,
+/// and a frame the program takes but this rejects is silently dropped. That is
+/// not hypothetical — GRE parsing was added to the program first, and the
+/// DoubleZero feed vanished the moment it was diverted, because this function
+/// still stopped at proto 47.
+///
+/// It re-checks rather than trusting the program, because a mismatch here reads
+/// header bytes as shred bytes instead of failing.
 ///
 /// The length is taken from the UDP header, not from the frame: Ethernet pads
 /// short frames to 60 bytes, and that padding would otherwise be appended to
@@ -712,29 +717,77 @@ fn udp_payload(frame: &[u8]) -> Option<&[u8]> {
     const ETH_HDR_LEN: usize = 14;
     const ETHERTYPE_IPV4: u16 = 0x0800;
     const IPPROTO_UDP: u8 = 17;
+    const IPPROTO_GRE: u8 = 47;
     const UDP_HDR_LEN: usize = 8;
 
     if u16::from_be_bytes([*frame.get(12)?, *frame.get(13)?]) != ETHERTYPE_IPV4 {
         return None;
     }
 
-    let ip = frame.get(ETH_HDR_LEN..)?;
-    let version_ihl = *ip.first()?;
-    if version_ihl >> 4 != 4 {
-        return None;
-    }
-    // `ihl` is in 32-bit words and comes off the wire; a value below 5 would
-    // point the UDP header inside the IP header.
-    let ihl = (version_ihl & 0x0f) as usize * 4;
-    if ihl < 20 || *ip.get(9)? != IPPROTO_UDP {
-        return None;
-    }
+    let (ip, after_gre) = {
+        let outer = frame.get(ETH_HDR_LEN..)?;
+        match ipv4_payload(outer)? {
+            (IPPROTO_UDP, rest) => (rest, false),
+            (IPPROTO_GRE, gre) => (gre_inner_ipv4(gre)?, true),
+            _ => return None,
+        }
+    };
+    let udp = if after_gre {
+        match ipv4_payload(ip)? {
+            (IPPROTO_UDP, rest) => rest,
+            _ => return None,
+        }
+    } else {
+        ip
+    };
 
-    let udp = ip.get(ihl..)?;
     let udp_len = u16::from_be_bytes([*udp.get(4)?, *udp.get(5)?]) as usize;
     let payload = udp.get(UDP_HDR_LEN..)?;
     // A frame truncated in flight would claim more than it carries.
     payload.get(..udp_len.checked_sub(UDP_HDR_LEN)?)
+}
+
+/// `(protocol, payload)` of an IPv4 packet.
+///
+/// `ihl` is in 32-bit words and comes off the wire; below 5 it would point the
+/// payload inside the header itself.
+fn ipv4_payload(ip: &[u8]) -> Option<(u8, &[u8])> {
+    let version_ihl = *ip.first()?;
+    if version_ihl >> 4 != 4 {
+        return None;
+    }
+    let ihl = (version_ihl & 0x0f) as usize * 4;
+    if ihl < 20 {
+        return None;
+    }
+    Some((*ip.get(9)?, ip.get(ihl..)?))
+}
+
+/// Inner IPv4 packet of a GRE header, or `None` if it carries something else.
+///
+/// The optional fields are each four bytes and selected by the flags: checksum
+/// (RFC 2784), key and sequence (RFC 2890). The observed DoubleZero tunnel sets
+/// none of them and carries a bare 4-byte header, but reading the flags costs
+/// nothing and a tunnel that changes underneath us would otherwise be read at
+/// the wrong offset.
+fn gre_inner_ipv4(gre: &[u8]) -> Option<&[u8]> {
+    const GRE_BASE_LEN: usize = 4;
+    const FLAG_CHECKSUM: u16 = 0x8000;
+    const FLAG_KEY: u16 = 0x2000;
+    const FLAG_SEQUENCE: u16 = 0x1000;
+
+    let flags = u16::from_be_bytes([*gre.first()?, *gre.get(1)?]);
+    if u16::from_be_bytes([*gre.get(2)?, *gre.get(3)?]) != 0x0800 {
+        return None;
+    }
+
+    let mut len = GRE_BASE_LEN;
+    for flag in [FLAG_CHECKSUM, FLAG_KEY, FLAG_SEQUENCE] {
+        if flags & flag != 0 {
+            len += 4;
+        }
+    }
+    gre.get(len..)
 }
 
 fn frame_slice(umem: &Umem, desc: XdpDesc, frame_size: u64) -> &[u8] {
@@ -814,6 +867,70 @@ mod tests {
     fn udp_payload_ignores_ethernet_padding() {
         let short = [9u8; 4];
         assert_eq!(udp_payload(&frame(&short, 5, 24)).unwrap(), &short[..]);
+    }
+
+    /// GRE-encapsulated frame: Ethernet, outer IPv4 (proto 47), a GRE header
+    /// whose optional fields are selected by `flags`, then inner IPv4/UDP.
+    fn gre_frame(payload: &[u8], flags: u16) -> Vec<u8> {
+        let gre_len = 4 + 4
+            * ((flags & 0x8000 != 0) as usize
+                + (flags & 0x2000 != 0) as usize
+                + (flags & 0x1000 != 0) as usize);
+        let mut f = vec![0u8; 14 + 20 + gre_len + 20 + 8 + payload.len()];
+        f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        f[14] = 0x45;
+        f[14 + 9] = 47; // GRE
+        let gre = 14 + 20;
+        f[gre..gre + 2].copy_from_slice(&flags.to_be_bytes());
+        f[gre + 2..gre + 4].copy_from_slice(&0x0800u16.to_be_bytes());
+        let inner = gre + gre_len;
+        f[inner] = 0x45;
+        f[inner + 9] = 17; // UDP
+        let udp = inner + 20;
+        f[udp + 4..udp + 6].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        f[udp + 8..udp + 8 + payload.len()].copy_from_slice(payload);
+        f
+    }
+
+    /// Regression: the XDP program learned to follow GRE before this did, and
+    /// the DoubleZero feed vanished the instant it was diverted — every frame
+    /// the program redirected was dropped here as "not UDP". The two walks have
+    /// to move together.
+    #[test]
+    fn udp_payload_follows_gre() {
+        let shred = [11u8; 1203];
+        assert_eq!(udp_payload(&gre_frame(&shred, 0x0000)).unwrap(), &shred[..]);
+    }
+
+    /// The optional GRE fields shift the inner packet by four bytes each; read
+    /// at a fixed offset the payload would start inside the inner IP header.
+    #[test]
+    fn udp_payload_follows_gre_with_optional_fields() {
+        let shred = [12u8; 300];
+        for flags in [0x8000u16, 0x2000, 0x1000, 0xB000] {
+            assert_eq!(
+                udp_payload(&gre_frame(&shred, flags)).unwrap(),
+                &shred[..],
+                "flags {flags:#06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn udp_payload_rejects_gre_carrying_something_else() {
+        let mut f = gre_frame(&[1u8; 64], 0x0000);
+        // GRE protocol type -> not IPv4
+        f[14 + 20 + 2..14 + 20 + 4].copy_from_slice(&0x86DDu16.to_be_bytes());
+        assert!(udp_payload(&f).is_none(), "GRE carrying non-IPv4");
+
+        let mut g = gre_frame(&[1u8; 64], 0x0000);
+        g[14 + 20 + 4 + 9] = 6; // inner proto TCP
+        assert!(udp_payload(&g).is_none(), "GRE carrying TCP");
+
+        assert!(
+            udp_payload(&gre_frame(&[1u8; 64], 0x0000)[..30]).is_none(),
+            "truncated tunnel"
+        );
     }
 
     #[test]
