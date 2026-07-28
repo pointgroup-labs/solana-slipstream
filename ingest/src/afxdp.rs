@@ -74,6 +74,33 @@ const IDLE_SLEEP: Duration = Duration::from_micros(50);
 /// blocking behaviour for a box that would rather have the core back.
 const DEFAULT_SPIN_US: u64 = 50;
 
+/// `XDP_ZEROCOPY` from the kernel uapi. `xdpilone` only exposes
+/// `XDP_BIND_NEED_WAKEUP`, and `bind_flags` is a raw `u16`, so this is spelled
+/// out here.
+///
+/// Asked for explicitly rather than left to the kernel. With neither
+/// `XDP_ZEROCOPY` nor `XDP_COPY` set the kernel tries zero-copy and **silently
+/// falls back to copy mode** — where the driver copies every frame into the UMEM,
+/// which is a large part of the work the bypass exists to avoid. Silently getting
+/// the slow mode while believing otherwise is precisely the failure this whole
+/// effort has already been bitten by twice.
+const XDP_ZEROCOPY: u16 = 1 << 2;
+
+/// Zero-copy unless the operator has explicitly accepted copy mode. Refusing by
+/// default matches the driver-mode-only rule for the XDP attach: a feature that
+/// reports itself enabled while delivering the slow path is worse than one that
+/// refuses to start.
+fn zerocopy_flag() -> u16 {
+    if std::env::var("SLIPSTREAM_AFXDP_ALLOW_COPY").is_ok() {
+        warn!(
+            "AF_XDP: copy mode accepted by SLIPSTREAM_AFXDP_ALLOW_COPY — the driver will copy every frame into the UMEM"
+        );
+        0
+    } else {
+        XDP_ZEROCOPY
+    }
+}
+
 fn spin_budget() -> Duration {
     Duration::from_micros(
         std::env::var("SLIPSTREAM_AFXDP_SPIN_US")
@@ -382,10 +409,16 @@ impl QueueState {
                 &SocketConfig {
                     rx_size: std::num::NonZeroU32::new(FILL_RING_FRAMES),
                     tx_size: None,
-                    bind_flags: SocketConfig::XDP_BIND_NEED_WAKEUP,
+                    bind_flags: SocketConfig::XDP_BIND_NEED_WAKEUP | zerocopy_flag(),
                 },
             )
-            .map_err(|e| errno_to_io("Umem::rx_tx", e))?;
+            .map_err(|e| {
+                errno_to_io(
+                    "Umem::rx_tx (zero-copy requested; set SLIPSTREAM_AFXDP_ALLOW_COPY=1 to \
+                     accept the driver's copy mode instead)",
+                    e,
+                )
+            })?;
 
         let rx = rxtx.map_rx().map_err(|e| errno_to_io("User::map_rx", e))?;
 
