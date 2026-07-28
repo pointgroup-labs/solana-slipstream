@@ -14,6 +14,11 @@
 //!   1. its destination port is present in `SHRED_PORTS`
 //!   2. an XSK socket is bound to its RX queue in `XSKS_MAP`
 //!
+//! The port is read from the UDP header whether that header sits directly under
+//! IPv4 or inside a GRE tunnel — the DoubleZero feed arrives encapsulated, and
+//! reading only the outer header would leave the tunnel entirely on the kernel
+//! path.
+//!
 //! Either map empty means every frame passes through untouched. That gives a
 //! verifiable rollout: attach with both maps empty, confirm nothing changed,
 //! then populate. It is a no-op until the moment it is not, and removing a port
@@ -46,6 +51,13 @@ use network_types::{
     ip::{IpProto, Ipv4Hdr},
     udp::UdpHdr,
 };
+
+/// GRE header: 2 bytes of flags, 2 of protocol type, then optional 4-byte
+/// fields selected by the flags (RFC 2784 checksum, RFC 2890 key and sequence).
+const GRE_BASE_LEN: usize = 4;
+const GRE_FLAG_CHECKSUM: u16 = 0x8000;
+const GRE_FLAG_KEY: u16 = 0x2000;
+const GRE_FLAG_SEQUENCE: u16 = 0x1000;
 
 /// One entry per RX queue that has an XSK socket bound. `afxdp.rs` binds one
 /// socket per queue, each pinned to its own core.
@@ -104,19 +116,27 @@ fn try_redirect(ctx: &XdpContext) -> Option<u32> {
     }
 
     let ip: *const Ipv4Hdr = ptr_at(ctx, EthHdr::LEN)?;
-    if unsafe { (*ip).proto } != IpProto::Udp {
-        return None;
-    }
+    let proto = unsafe { (*ip).proto };
 
     // `ihl` is in 32-bit words and comes off the wire, so clamp it before it is
     // used as an offset — the verifier rejects the program otherwise, and a
-    // bogus value would point the UDP read anywhere.
+    // bogus value would point the read anywhere.
     let ihl = unsafe { (*ip).ihl() } as usize;
     if !(5..=15).contains(&ihl) {
         return None;
     }
 
-    let udp: *const UdpHdr = ptr_at(ctx, EthHdr::LEN + ihl * 4)?;
+    // Plain UDP, or UDP inside a GRE tunnel. The tunnel case exists because the
+    // DoubleZero feed reaches the NIC encapsulated: without this it is proto 47
+    // here, falls through, and the whole feed stays on the kernel path — and it
+    // is one of the two feeds that actually wins the first-arrival race.
+    let udp_offset = match proto {
+        IpProto::Udp => EthHdr::LEN + ihl * 4,
+        IpProto::Gre => EthHdr::LEN + ihl * 4 + gre_inner_udp_offset(ctx, EthHdr::LEN + ihl * 4)?,
+        _ => return None,
+    };
+
+    let udp: *const UdpHdr = ptr_at(ctx, udp_offset)?;
     let dport = u16::from_be(unsafe { (*udp).dest });
 
     // Gate 1: a port we were told to take. `get` bounds-checks the index, and
@@ -139,6 +159,46 @@ fn try_redirect(ctx: &XdpContext) -> Option<u32> {
     // `XDP_PASS` as the flags argument is the fallback the kernel applies when
     // the map slot turns out to be empty between our check and the redirect.
     Some(XSKS_MAP.redirect(q, xdp_action::XDP_PASS as u64).unwrap_or(xdp_action::XDP_PASS))
+}
+
+/// Offset from the start of a GRE header to the UDP header it carries, or
+/// `None` if it is not carrying IPv4/UDP.
+///
+/// Every length here is bounded before it is added: the verifier has to see that
+/// the final offset cannot run away, and a header field off the wire is exactly
+/// the kind of value that would.
+#[inline(always)]
+fn gre_inner_udp_offset(ctx: &XdpContext, gre_at: usize) -> Option<usize> {
+    let flags_ptr: *const u16 = ptr_at(ctx, gre_at)?;
+    let flags = u16::from_be(unsafe { *flags_ptr });
+
+    let proto_ptr: *const u16 = ptr_at(ctx, gre_at + 2)?;
+    if u16::from_be(unsafe { *proto_ptr }) != 0x0800 {
+        return None;
+    }
+
+    // At most 4+4+4+4 = 16, so the sum below is bounded by construction.
+    let mut gre_len = GRE_BASE_LEN;
+    if flags & GRE_FLAG_CHECKSUM != 0 {
+        gre_len += 4;
+    }
+    if flags & GRE_FLAG_KEY != 0 {
+        gre_len += 4;
+    }
+    if flags & GRE_FLAG_SEQUENCE != 0 {
+        gre_len += 4;
+    }
+
+    let inner: *const Ipv4Hdr = ptr_at(ctx, gre_at + gre_len)?;
+    if unsafe { (*inner).proto } != IpProto::Udp {
+        return None;
+    }
+    let inner_ihl = unsafe { (*inner).ihl() } as usize;
+    if !(5..=15).contains(&inner_ihl) {
+        return None;
+    }
+
+    Some(gre_len + inner_ihl * 4)
 }
 
 #[cfg(not(test))]
