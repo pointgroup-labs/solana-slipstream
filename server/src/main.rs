@@ -41,6 +41,7 @@ mod listener_metrics {
 mod replay;
 mod server;
 mod server_metrics;
+mod tx_source;
 
 #[cfg(all(target_os = "linux", feature = "afxdp"))]
 mod afxdp {
@@ -82,7 +83,7 @@ use solana_slipstream_decoder::{
     ShredDecoder, batch,
     parallel::{DecoderRetentionConfig, ParallelDecoder},
 };
-use solana_slipstream_ingest::ShredRaceTracker;
+use solana_slipstream_ingest::{ShredRaceTracker, TxRaceTracker};
 
 use crate::{
     config::Config,
@@ -93,6 +94,9 @@ use crate::{
     proto::Transaction,
     server::spawn_grpc_server,
     server_metrics::ServerMetrics,
+    tx_source::{
+        TxSourceCtx, build_tx_ready_sources, count_enabled_tx_ready,
+    },
 };
 
 #[derive(Parser, Debug)]
@@ -363,8 +367,50 @@ fn main() -> anyhow::Result<()> {
     let listener_metrics = Arc::new(ListenerMetrics::new());
     let server_metrics = Arc::new(ServerMetrics::new());
     let filter_registry = FilterRegistry::new();
+
+    // Permanent shred-path account filter from `account_include`. It registers
+    // as a standing entry in the same union the gRPC subscribers feed, so a
+    // transaction touching a configured account is forwarded even with no
+    // subscriber connected — which is what makes a shred-vs-tx-ready race on the
+    // same program id observable without a client attached. Held for the whole
+    // process: its `RegistrationGuard` unregisters on drop, so it must outlive
+    // run_main_loop (same lifetime discipline as `_jito_rt`). Empty list ⇒ no
+    // guard ⇒ the shred path is gated solely by live subscribers, as before.
+    let _config_filter_guard = match config.decoded_account_include() {
+        Some(accounts) => {
+            info!(
+                "Shred-path account filter: {} configured account(s) registered",
+                accounts.len()
+            );
+            Some(filter_registry.register(Some(accounts)))
+        }
+        None => {
+            info!("No account_include configured; shred path gated by subscribers only");
+            None
+        }
+    };
+
     let (tx_sender, _) =
         broadcast::channel::<Arc<Transaction>>(config.server.broadcast_buffer_size);
+
+    // Transaction-level race across every enabled tx-ready source. The race has
+    // one slot per competitor: src0 = the slipstream shred pipeline, then one
+    // slot per configured source (assigned by `build_tx_ready_sources`).
+    // `slot_retention` = 64 covers cross-source slot skew so a late loser is
+    // still recognized as a duplicate, not a fresh win.
+    //
+    // With zero enabled tx-ready sources there is no race (`tx_race = None`) and
+    // the shred path delivers unraced — identical to the pre-tx-race behavior. A
+    // single `[[shreder]]` yields `TxRaceTracker::new(2, 64)`, byte-for-byte the
+    // previous single-shreder wiring.
+    //
+    // The tracker must be sized before the sources are built (they clone a ctx
+    // holding it), so its width comes from the same enabled-source count the
+    // factory will use — one race slot per enabled source plus slot 0 for the
+    // shred pipeline.
+    let enabled_tx_ready = count_enabled_tx_ready(&config);
+    let tx_race = (enabled_tx_ready > 0)
+        .then(|| Arc::new(TxRaceTracker::new(1 + enabled_tx_ready, 64)));
 
     info!("Starting gRPC server...");
     let grpc_handle = spawn_grpc_server(
@@ -392,6 +438,7 @@ fn main() -> anyhow::Result<()> {
                     filter_registry.clone(),
                     tx_sender.clone(),
                     server_metrics.clone(),
+                    tx_race.clone(),
                 )) as Box<dyn solana_slipstream_decoder::parallel::Emitter>
             })
             .collect(),
@@ -467,6 +514,37 @@ fn main() -> anyhow::Result<()> {
         None
     };
 
+    // tx-ready source runtime: same lifetime pattern as `_jito_rt`. Every
+    // configured source's reconnect loop is spawned onto this one runtime and
+    // forwards winning transactions straight to the broadcast channel; dropping
+    // the Runtime on shutdown cancels them all, so it must outlive
+    // run_main_loop. Guarded on `tx_race` — it exists iff at least one tx-ready
+    // source is enabled (both derive from the same enabled count above).
+    //
+    // `race_names` (["slipstream", <source.name()>...]) feeds the TX_RACE metrics
+    // columns; when there is no race it collapses to just ["slipstream"], unused.
+    let (tx_race_source_names, _tx_ready_rt) = match tx_race.clone() {
+        Some(tx_race) => {
+            let ctx = TxSourceCtx {
+                tx_race,
+                tx_sender: tx_sender.clone(),
+                filter_registry: filter_registry.clone(),
+                server_metrics: server_metrics.clone(),
+                exit: exit.clone(),
+            };
+            let sources = build_tx_ready_sources(&config, &ctx);
+            // Column names come straight from the built sources, so they can
+            // never drift from the race indices the factory just assigned.
+            let names = crate::tx_source::race_source_names(&sources);
+            let rt = tokio::runtime::Runtime::new()?;
+            for source in sources {
+                rt.spawn(async move { source.run().await });
+            }
+            (names, Some(rt))
+        }
+        None => (vec!["slipstream".to_string()], None),
+    };
+
     let mut listeners = Vec::with_capacity(shred_sources.len());
     if !afxdp_active {
         info!("Starting UDP listeners...");
@@ -506,6 +584,8 @@ fn main() -> anyhow::Result<()> {
         server_metrics.clone(),
         race_tracker.clone(),
         race_source_names,
+        tx_race.clone(),
+        tx_race_source_names,
         metrics_interval,
     );
 
@@ -1158,6 +1238,8 @@ fn run_main_loop(
     server_metrics: Arc<ServerMetrics>,
     race_tracker: Option<Arc<ShredRaceTracker>>,
     race_source_names: Vec<String>,
+    tx_race_tracker: Option<Arc<TxRaceTracker>>,
+    tx_race_source_names: Vec<String>,
     metrics_interval: Option<Duration>,
 ) -> ParallelDecoder {
     let Some(metrics_interval) = metrics_interval else {
@@ -1178,6 +1260,8 @@ fn run_main_loop(
                 &server_metrics,
                 race_tracker.as_deref(),
                 &race_source_names,
+                tx_race_tracker.as_deref(),
+                &tx_race_source_names,
             );
             last_report = Instant::now();
             continue;
@@ -1195,6 +1279,8 @@ fn run_main_loop(
         &server_metrics,
         race_tracker.as_deref(),
         &race_source_names,
+        tx_race_tracker.as_deref(),
+        &tx_race_source_names,
     );
     // Returned, not shut down here: the listeners hold clones of the worker
     // senders, so workers won't see channel disconnect until the listeners stop.
@@ -1285,6 +1371,8 @@ fn report_metrics(
     server: &ServerMetrics,
     race: Option<&ShredRaceTracker>,
     race_source_names: &[String],
+    tx_race: Option<&TxRaceTracker>,
+    tx_race_source_names: &[String],
 ) {
     let (shred, fec, tracked_slots, tracked_fec_sets, highest_slot, latency_samples, slot_stats) =
         decoder.collect_metrics();
@@ -1387,6 +1475,35 @@ fn report_metrics(
         info!(
             "RACE | tracked={} highest={} | {}",
             snap.tracked_shreds, snap.highest_slot, sources
+        );
+    }
+
+    if let Some(tx_race) = tx_race {
+        let snap = tx_race.snapshot();
+        let mut sources = String::new();
+        for source in snap.sources {
+            if !sources.is_empty() {
+                sources.push(' ');
+            }
+            // No `mismatch` here: a signature already pins the transaction bytes,
+            // so a payload mismatch is not a meaningful concept on the tx race.
+            let _ = write!(
+                sources,
+                "src{}({}) first={} dup={} dup_mean={}us dup_max={}us",
+                source.source_id,
+                tx_race_source_names
+                    .get(source.source_id)
+                    .map(String::as_str)
+                    .unwrap_or("unknown"),
+                source.first,
+                source.duplicate,
+                source.duplicate_delta_mean_us,
+                source.duplicate_delta_max_us,
+            );
+        }
+        info!(
+            "TX_RACE | tracked={} highest={} | {}",
+            snap.tracked_txs, snap.highest_slot, sources
         );
     }
 }

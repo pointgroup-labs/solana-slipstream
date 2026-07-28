@@ -7,6 +7,7 @@
 pub mod listener;
 pub mod listener_metrics;
 pub mod race;
+pub mod tx_race;
 
 #[cfg(all(target_os = "linux", feature = "afxdp"))]
 pub mod afxdp;
@@ -16,3 +17,4 @@ pub use afxdp::AfXdpReceiver;
 pub use listener::{ListenerConfig, ShredListener};
 pub use listener_metrics::{LatencyTracker, ListenerMetrics, ListenerSnapshot};
 pub use race::{RaceSnapshot, RaceSourceSnapshot, ShredRaceTracker};
+pub use tx_race::{TxRaceSnapshot, TxRaceSourceSnapshot, TxRaceTracker};

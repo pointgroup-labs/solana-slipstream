@@ -7,6 +7,27 @@
 metrics_interval_secs = 10
 
 
+# Base58 program/account IDs to monitor — the single, shared set of accounts of
+# interest. There is NO hardcoded default; if this is empty and no gRPC client
+# is connected, the shred path forwards nothing.
+#   - Shred path: registered as a standing filter (unioned with any live gRPC
+#     subscriber filters), so a matching transaction is forwarded even with no
+#     client attached.
+#   - tx-ready sources: each source inherits THIS list as its `account_include`
+#     unless it sets its own, so both paths race on the same program id.
+# Malformed / non-32-byte entries are ignored.
+#
+# NOTE: this is a TOP-LEVEL key, so it MUST appear before any [table] header —
+# TOML would otherwise fold it into the preceding table.
+account_include = [
+  "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",  # Raydium AMM v4
+  "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",  # Raydium CLMM
+  "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",  # Orca Whirlpool
+  "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",  # Meteora DLMM
+  "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",  # PumpSwap
+]
+
+
 # Jito Block Engine — authenticated ShredStream.
 [[shred_sources]]
 name = "jito"
@@ -90,6 +111,38 @@ broadcast_buffer_size = 10000
 # cleartext.
 # tls_cert_path = "/path/to/cert.pem"
 # tls_key_path  = "/path/to/key.pem"
+
+
+# tx-ready sources: providers that stream already-decoded transactions (rather
+# than raw shreds). This is the tx-ready analogue of [[shred_sources]] — one flat
+# list where each entry's `type` field picks the provider. Each enabled source is
+# a first-class race competitor against the shred-decode pipeline (src0 =
+# "slipstream") on the transaction signature: the first source to produce a
+# signature wins and is forwarded to clients; every other copy is dropped.
+# Per-source stats print on the TX_RACE metrics line (first / dup / dup_mean_us),
+# one column per source.
+#
+# `type = "shreder"` = shreder.xyz binary-transaction gRPC. Any number of entries
+# can run in parallel; each gets its own race column. `name` labels the column
+# (defaults to the type, or "shreder-N" for several unnamed same-type entries).
+# [[tx_ready_sources]]
+# type = "shreder"
+# name = "shreder-fra"
+# enabled = true
+# endpoint = "http://fra.binary.shreder.xyz:9991"
+# x_token = ""                       # optional; sent as the x-token metadata header
+# account_include omitted => inherit the top-level `account_include` (races the
+# shred path on the same set). Set a per-source list here to override it.
+# reconnect_backoff_ms = 500
+# max_backoff_ms = 10000
+# connect_timeout_ms = 5000
+#
+# A second endpoint is simply another [[tx_ready_sources]] block. Future
+# providers (e.g. type = "helius") slot into the same list:
+# [[tx_ready_sources]]
+# type = "shreder"
+# name = "shreder-ams"
+# endpoint = "http://ams.binary.shreder.xyz:9991"
 
 
 [logging]

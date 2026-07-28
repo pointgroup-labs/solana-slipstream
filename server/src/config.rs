@@ -1,6 +1,7 @@
 //! Configuration for the transaction streamer.
 
 use std::{
+    collections::HashSet,
     net::{Ipv4Addr, SocketAddr},
     path::Path,
     time::Duration,
@@ -15,6 +16,7 @@ use solana_slipstream_decoder::{
 
 use crate::listener::ListenerConfig;
 use crate::server::ServerConfig;
+use crate::tx_source::config::TxReadySourceConfig;
 
 /// Jito Block Engine authentication and heartbeat parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +91,31 @@ pub struct Config {
     #[serde(default)]
     pub server: ServerConfigFile,
 
+    /// Base58 program/account IDs to monitor, shared by BOTH paths so a run can
+    /// be tested on the same set. It is the single source of accounts of
+    /// interest — there is no hardcoded default anywhere.
+    ///
+    /// - Shred path: registered as a permanent [`FilterRegistry`] entry (unioned
+    ///   with live gRPC subscriber filters), so a matching transaction is
+    ///   forwarded even with no subscriber connected. Empty ⇒ the shred path
+    ///   admits nothing on its own and relies solely on subscribers.
+    /// - tx-ready sources: the default `account_include` any source inherits when
+    ///   it does not set its own (see [`TxReadySourceConfig`]). A source with its
+    ///   own list overrides this entirely.
+    ///
+    /// [`FilterRegistry`]: crate::filter_registry::FilterRegistry
+    #[serde(default)]
+    pub account_include: Vec<String>,
+
+    /// tx-ready sources: providers that stream already-decoded transactions
+    /// (rather than raw shreds). The tx-ready analogue of `shred_sources` — one
+    /// flat list whose `type` field picks the provider (e.g. `type = "shreder"`).
+    /// Each enabled entry is a first-class tx-ready source whose decoded
+    /// transactions race the shred pipeline (and each other) on their signatures.
+    /// Empty ⇒ no tx race, shred path delivers unraced.
+    #[serde(default)]
+    pub tx_ready_sources: Vec<TxReadySourceConfig>,
+
     #[serde(default)]
     pub logging: LoggingConfig,
 
@@ -107,6 +134,8 @@ impl Default for Config {
             shred_sources: Vec::new(),
             decoder: DecoderConfigFile::default(),
             server: ServerConfigFile::default(),
+            account_include: Vec::new(),
+            tx_ready_sources: Vec::new(),
             logging: LoggingConfig::default(),
             metrics_interval_secs: default_metrics_interval(),
         }
@@ -184,6 +213,30 @@ impl Config {
         DecoderConfig {
             num_threads: self.decoder.num_threads,
         }
+    }
+
+    /// Decode `account_include` (base58 strings) into raw `[u8; 32]` keys for
+    /// the shred-path [`FilterRegistry`] registration. Uses the exact same
+    /// `bs58::decode → len == 32` pipeline the gRPC server applies to subscriber
+    /// filters, so config keys and subscriber keys are byte-identical and match
+    /// the same transactions. Malformed or wrong-length entries are silently
+    /// dropped (they can never match a real 32-byte pubkey).
+    pub fn decoded_account_include(&self) -> Option<HashSet<[u8; 32]>> {
+        if self.account_include.is_empty() {
+            return None;
+        }
+        let set: HashSet<[u8; 32]> = self
+            .account_include
+            .iter()
+            .filter_map(|s| bs58::decode(s).into_vec().ok())
+            .filter(|v| v.len() == 32)
+            .map(|v| {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&v);
+                arr
+            })
+            .collect();
+        Some(set)
     }
 
     pub fn to_server_config(&self) -> ServerConfig {
@@ -571,6 +624,130 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_config_without_tx_ready_defaults_empty() {
+        // No [[tx_ready_sources]] ⇒ empty Vec ⇒ no tx race, shred path unraced.
+        let toml_str = r#"
+            [server]
+            bind_addr = "0.0.0.0:50051"
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert!(config.tx_ready_sources.is_empty());
+    }
+
+    #[test]
+    fn test_parse_single_shreder_source() {
+        // A single shreder entry reproduces the previous single-shreder wiring:
+        // one enabled tx-ready source ⇒ TxRaceTracker::new(2, 64). The `type`
+        // tag selects the shreder variant; the rest are ShrederConfig fields.
+        let toml_str = r#"
+            [[tx_ready_sources]]
+            type = "shreder"
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.tx_ready_sources.len(), 1);
+        let TxReadySourceConfig::Shreder(shreder) = &config.tx_ready_sources[0];
+        assert!(shreder.enabled); // defaults to true
+        assert_eq!(shreder.name, None);
+        assert_eq!(shreder.endpoint, "http://fra.binary.shreder.xyz:9991");
+        // Omitted account_include ⇒ None ⇒ inherits the top-level list. There is
+        // no hardcoded default set anymore.
+        assert_eq!(shreder.account_include, None);
+    }
+
+    #[test]
+    fn test_top_level_account_include_defaults_empty() {
+        // No top-level account_include ⇒ empty ⇒ decoded helper yields None, so
+        // the shred path registers no standing filter (subscriber-only gating).
+        let toml_str = r#"
+            [server]
+            bind_addr = "0.0.0.0:50051"
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert!(config.account_include.is_empty());
+        assert!(config.decoded_account_include().is_none());
+    }
+
+    #[test]
+    fn test_decoded_account_include_parses_base58() {
+        // Valid base58 32-byte keys decode; a malformed/short entry is dropped.
+        let toml_str = r#"
+            account_include = [
+                "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
+                "not-valid-base58!!",
+            ]
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let decoded = config.decoded_account_include().expect("non-empty");
+        // Only the well-formed 32-byte key survives.
+        assert_eq!(decoded.len(), 1);
+    }
+
+    #[test]
+    fn test_shreder_account_include_override_parses() {
+        // A per-source account_include is Some(list) and overrides inheritance.
+        let toml_str = r#"
+            account_include = ["675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"]
+
+            [[tx_ready_sources]]
+            type = "shreder"
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+            account_include = ["CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"]
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let TxReadySourceConfig::Shreder(shreder) = &config.tx_ready_sources[0];
+        assert_eq!(
+            shreder.account_include.as_deref(),
+            Some(["CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK".to_string()].as_slice())
+        );
+    }
+
+    #[test]
+    fn test_parse_multiple_shreder_sources() {
+        // Multiple entries run in parallel; each keeps its own name and the
+        // per-entry `enabled` toggle controls whether it takes a race slot.
+        let toml_str = r#"
+            [[tx_ready_sources]]
+            type = "shreder"
+            name = "shreder-fra"
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+
+            [[tx_ready_sources]]
+            type = "shreder"
+            name = "shreder-ams"
+            endpoint = "http://ams.binary.shreder.xyz:9991"
+            enabled = false
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.tx_ready_sources.len(), 2);
+        assert_eq!(
+            config.tx_ready_sources[0].name(),
+            Some("shreder-fra")
+        );
+        assert!(config.tx_ready_sources[0].enabled());
+        assert_eq!(
+            config.tx_ready_sources[1].name(),
+            Some("shreder-ams")
+        );
+        assert!(!config.tx_ready_sources[1].enabled());
+
+        // Only enabled entries take a race slot: here 1, so the race would be
+        // built with width 1 + 1 = 2.
+        let enabled = config
+            .tx_ready_sources
+            .iter()
+            .filter(|s| s.enabled())
+            .count();
+        assert_eq!(enabled, 1);
+    }
+
+    #[test]
     fn test_parse_config_with_jito_source() {
         let toml_str = r#"
             [[shred_sources]]
@@ -644,6 +821,9 @@ mod tests {
 
     // Asserts the repo's annotated example deserializes against the current
     // schema. Field renames or removals that orphan the example break here.
+    // Also guards the TOML top-level-key placement gotcha: `account_include`
+    // must sit before any [table] header, or it silently folds into that table
+    // and this assertion (non-empty + all keys 32 bytes) fails.
     #[test]
     fn test_example_file_parses() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -652,5 +832,28 @@ mod tests {
         let config = Config::from_file(&path)
             .unwrap_or_else(|e| panic!("config.example.toml failed to parse: {e}"));
         assert!(!config.shred_sources.is_empty());
+        let decoded = config
+            .decoded_account_include()
+            .expect("example account_include must land at top level and be non-empty");
+        // Every listed key is a valid 32-byte base58 pubkey (none silently dropped).
+        assert_eq!(decoded.len(), config.account_include.len());
+    }
+
+    // Guards the shipped tx-race config the same way: it parses, its top-level
+    // `account_include` decodes cleanly, and the single shreder source inherits
+    // that list (sets no per-source override).
+    #[test]
+    fn test_tx_race_file_parses() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("tx-race.toml");
+        let config = Config::from_file(&path)
+            .unwrap_or_else(|e| panic!("tx-race.toml failed to parse: {e}"));
+        let decoded = config
+            .decoded_account_include()
+            .expect("tx-race account_include must land at top level and be non-empty");
+        assert_eq!(decoded.len(), config.account_include.len());
+        let TxReadySourceConfig::Shreder(shreder) = &config.tx_ready_sources[0];
+        assert_eq!(shreder.account_include, None);
     }
 }

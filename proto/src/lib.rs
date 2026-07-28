@@ -8,6 +8,14 @@ pub mod slipstream {
     tonic::include_proto!("slipstream");
 }
 
+/// shreder.xyz binary transaction stream (client-only). Consumed by the server
+/// crate's `shreder` source to race decoded transactions against the shred
+/// pipeline.
+#[allow(dead_code)]
+pub mod shreder_binary {
+    tonic::include_proto!("shreder_binary");
+}
+
 #[allow(dead_code)]
 pub mod jito {
     pub mod auth {

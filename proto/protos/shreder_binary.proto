@@ -1,0 +1,53 @@
+syntax = "proto3";
+
+package shreder_binary;
+
+// shreder.xyz binary transaction stream.
+//
+// Unlike a raw ShredStream, the server reassembles and decodes shreds itself
+// and pushes back already-bincode-serialized `VersionedTransaction`s. A client
+// opens the bidirectional stream, sends one filter request, and then only
+// reads — every response carries one transaction plus its slot.
+//
+// Field numbers match the upstream `shreder-rust-example` proto so this stays
+// wire-compatible. The upstream `created_at` (field 11 of the response) is
+// intentionally omitted here: we never read it, and proto3 decoders skip
+// unknown wire fields, so dropping it changes nothing on the wire.
+//
+// Client-only in this crate: slipstream is a pure consumer of the stream and
+// emits no server stubs for this service.
+service ShrederBinaryService {
+  rpc SubscribeBinaryTransactions(stream SubscribeBinaryTransactionsRequest)
+      returns (stream SubscribeBinaryTransactionsResponse);
+}
+
+message SubscribeBinaryTransactionsRequest {
+  // Keyed filter set. We send a single entry; the server unions all filters.
+  map<string, SubscribeRequestFilterBinaryTransactions> transactions = 3;
+}
+
+message SubscribeBinaryTransactionsResponse {
+  // Names of the request filters this transaction matched.
+  repeated string filters = 1;
+  SubscribeUpdateBinaryTransaction transaction = 4;
+}
+
+message SubscribeUpdateBinaryTransaction {
+  BinaryTransaction transaction = 1;
+  uint64 slot = 2;
+}
+
+message SubscribeRequestFilterBinaryTransactions {
+  // At least one of these account keys must be present in the transaction.
+  repeated string account_include = 3;
+  // None of these account keys may be present.
+  repeated string account_exclude = 4;
+  // All of these account keys must be present.
+  repeated string account_required = 6;
+}
+
+message BinaryTransaction {
+  repeated bytes signatures = 1;
+  // bincode-serialized `solana_sdk::transaction::VersionedTransaction`.
+  bytes binary_transaction = 3;
+}

@@ -16,16 +16,21 @@ use tokio::sync::broadcast;
 
 use solana_slipstream_decoder::DecodeResult;
 use solana_slipstream_decoder::parallel::Emitter;
+use solana_slipstream_ingest::TxRaceTracker;
 
 use crate::filter_registry::FilterRegistry;
 use crate::listener_metrics::LatencyTracker;
 use crate::proto::Transaction;
 use crate::server_metrics::ServerMetrics;
+use crate::tx_source::SRC_SLIPSTREAM;
 
 pub struct GrpcEmitter {
     filter_registry: Arc<FilterRegistry>,
     tx_sender: broadcast::Sender<Arc<Transaction>>,
     server_metrics: Arc<ServerMetrics>,
+    /// Signature-keyed race against the shreder source. `None` disables the race
+    /// entirely (no shreder configured) — the shred path then always delivers.
+    tx_race: Option<Arc<TxRaceTracker>>,
     /// Owned per worker; drained on `MetricsRequest` via [`drain_latency`](Self::drain_latency).
     latency: LatencyTracker,
 }
@@ -35,11 +40,13 @@ impl GrpcEmitter {
         filter_registry: Arc<FilterRegistry>,
         tx_sender: broadcast::Sender<Arc<Transaction>>,
         server_metrics: Arc<ServerMetrics>,
+        tx_race: Option<Arc<TxRaceTracker>>,
     ) -> Self {
         Self {
             filter_registry,
             tx_sender,
             server_metrics,
+            tx_race,
             latency: LatencyTracker::new(),
         }
     }
@@ -50,9 +57,29 @@ impl Emitter for GrpcEmitter {
         self.latency.record_from_ns(result.first_seen_ns);
 
         for tx in result.transactions {
-            // Gate on borrowed keys: a rejected tx never materializes them.
+            // Account filter FIRST, on borrowed keys (a rejected tx never
+            // materializes them). An out-of-scope transaction must never enter
+            // the race: `should_forward_tx` counts every signature it sees, so
+            // racing before filtering would inflate `first`/`dup` with the whole
+            // decoded firehose instead of the configured account set. shreder is
+            // already server-side filtered to the same set, so filtering here
+            // first keeps the TX_RACE apples-to-apples across both sources.
             if !self.filter_registry.admits(tx.account_keys()) {
                 continue;
+            }
+
+            // Race gate second: among in-scope transactions only. If the shreder
+            // already won this signature, drop the shred copy so clients see no
+            // double-delivery.
+            if let Some(race) = &self.tx_race {
+                if !race.should_forward_tx(
+                    SRC_SLIPSTREAM,
+                    &tx.signature,
+                    result.slot,
+                    result.first_seen_ns,
+                ) {
+                    continue;
+                }
             }
 
             let proto_tx = Transaction {
@@ -128,7 +155,7 @@ mod tests {
 
         let (tx_sender, mut rx) = broadcast::channel(16);
         let metrics = Arc::new(ServerMetrics::new());
-        let mut emitter = GrpcEmitter::new(registry, tx_sender, metrics);
+        let mut emitter = GrpcEmitter::new(registry, tx_sender, metrics, None);
 
         emitter.emit(DecodeResult {
             slot: 5,
@@ -144,6 +171,39 @@ mod tests {
         );
     }
 
+    /// Regression: an out-of-scope transaction must be filtered *before* the
+    /// race, so it never increments the race counters. Racing before filtering
+    /// (the old order) let the whole decoded firehose inflate `first`, even for
+    /// a single configured program.
+    #[test]
+    fn out_of_scope_tx_never_enters_the_race() {
+        let registry = FilterRegistry::new();
+        let mut filter = std::collections::HashSet::new();
+        filter.insert([7u8; 32]);
+        let _guard = registry.register(Some(filter));
+
+        let (tx_sender, _rx) = broadcast::channel(16);
+        let metrics = Arc::new(ServerMetrics::new());
+        let race = Arc::new(TxRaceTracker::new(1, 50));
+        let mut emitter =
+            GrpcEmitter::new(registry, tx_sender, metrics, Some(Arc::clone(&race)));
+
+        // tx(1,7) matches the filter; tx(2,9) does not.
+        emitter.emit(DecodeResult {
+            slot: 5,
+            transactions: vec![tx(1, 7), tx(2, 9)],
+            first_seen_ns: 1,
+        });
+
+        let snap = race.snapshot();
+        // Only the in-scope signature reached the race: one tracked, one `first`.
+        assert_eq!(snap.tracked_txs, 1, "out-of-scope tx must not be tracked");
+        assert_eq!(
+            snap.sources[SRC_SLIPSTREAM].first, 1,
+            "race must count only filter-matching transactions"
+        );
+    }
+
     #[test]
     fn emit_with_all_filter_delivers_everything() {
         let registry = FilterRegistry::new();
@@ -151,7 +211,7 @@ mod tests {
 
         let (tx_sender, mut rx) = broadcast::channel(16);
         let metrics = Arc::new(ServerMetrics::new());
-        let mut emitter = GrpcEmitter::new(registry, tx_sender, metrics);
+        let mut emitter = GrpcEmitter::new(registry, tx_sender, metrics, None);
 
         emitter.emit(DecodeResult {
             slot: 5,

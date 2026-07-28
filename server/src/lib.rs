@@ -37,6 +37,8 @@ pub mod listener_metrics {
 pub mod server;
 #[allow(dead_code)] // snapshot/summary helpers used only from the binary crate
 mod server_metrics;
+#[allow(dead_code)] // tx-ready sources are driven from the binary crate
+pub mod tx_source;
 
 pub mod proto {
     pub use solana_slipstream_proto::slipstream::*;
