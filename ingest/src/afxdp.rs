@@ -36,8 +36,8 @@ use solana_slipstream_decoder::parallel::{WorkerRequest, WorkerRouting, route_to
 /// Minimum accepted frame size, matching the UDP path's `MIN_PACKET_SIZE`.
 const MIN_FRAME_SIZE: usize = 64;
 
-/// Frames primed into the fill ring per queue. Bounded by `UmemConfig::fill_size`
-/// (default 2048); we prime the full ring so a burst never starves the kernel.
+/// Frames primed into the fill ring per queue, and the size of both the fill and
+/// the RX ring. Must stay well below `UMEM_FRAME_COUNT` — see the note there.
 const FILL_RING_FRAMES: u32 = 2048;
 
 /// Descriptors drained from the RX ring per loop iteration. One `route_to_workers`
@@ -262,11 +262,34 @@ fn alloc_umem_area() -> Box<UmemArea> {
 #[repr(C, align(4096))]
 struct UmemArea([u8; UMEM_LEN]);
 
-/// 4096-byte frames × 2048 = 8 MiB, matching the UDP path's 8 MiB recv buffer so
-/// the two ingest modes absorb comparable bursts.
-const UMEM_FRAME_SIZE: u64 = 4096;
-const UMEM_FRAME_COUNT: u64 = 2048;
+/// 2048-byte frames × 8192 = 16 MiB per queue. 2048 holds a 1500-byte MTU frame
+/// with room to spare, and shreds are ~1.2 KB, so the larger frame the first
+/// version used bought nothing but halved the frame count.
+///
+/// **The count is what matters, and it is a correctness constraint, not a
+/// tuning knob.** A frame sits in exactly one place: the fill ring, the RX ring,
+/// or this process. So the UMEM must hold `fill_size + rx_size` frames *plus*
+/// whatever a batch holds in flight — otherwise the kernel takes frames from the
+/// fill ring faster than they come back, the fill ring empties, and the driver
+/// can no longer post buffers at all. The queue then stops receiving entirely,
+/// and because it is an XSK queue the kernel does not take over: every frame
+/// RSS puts on it is dropped.
+///
+/// That is not hypothetical. The first version had 2048 frames with both rings
+/// at 2048 — the pool was exactly half of what the rings alone could hold. It
+/// ran for ~750k packets and then stalled for good, with mlx5's
+/// `rx_xsk_buff_alloc_err` climbing ~20k/s.
+const UMEM_FRAME_SIZE: u64 = 2048;
+const UMEM_FRAME_COUNT: u64 = 8192;
 const UMEM_LEN: usize = (UMEM_FRAME_SIZE * UMEM_FRAME_COUNT) as usize;
+
+/// The invariant above, enforced at compile time: the two rings together must
+/// leave frames over for the batch in flight.
+const _: () = assert!(
+    UMEM_FRAME_COUNT >= 2 * FILL_RING_FRAMES as u64 + RX_BATCH as u64,
+    "UMEM too small for fill_size + rx_size + a batch in flight; the fill ring \
+     will starve and the queue will stop receiving"
+);
 
 /// Owns the UMEM allocation and the ring handles for one RX queue. Field order is
 /// drop order: `_area` is declared LAST so the backing store the kernel holds
@@ -406,6 +429,12 @@ fn receiver_loop(loop_state: ReceiverLoop) {
     // Frame offsets drained this iteration, returned to the fill ring after the
     // copy-out so the kernel can reuse them.
     let mut recycle: Vec<u64> = Vec::with_capacity(RX_BATCH as usize);
+    // Frames we hold that the fill ring had no room for. They have to be kept
+    // and retried: `insert` fills what fits and silently drops the rest of the
+    // iterator, so discarding the remainder would retire those frames from
+    // circulation permanently. Enough of that and the fill ring starves — the
+    // same stall a too-small UMEM causes, just reached slowly.
+    let mut pending_fill: Vec<u64> = Vec::with_capacity(2 * RX_BATCH as usize);
     let rx_fd = queue.rx.as_raw_fd();
     // Set once the first poll() failure is logged, so a stuck driver doesn't
     // spam the log every 10ms while degraded to IDLE_SLEEP.
@@ -506,12 +535,15 @@ fn receiver_loop(loop_state: ReceiverLoop) {
         // always has frames to receive into while the workers process this batch.
         // The `WriteFill` borrows `device` mutably until dropped, so it is scoped
         // before the wakeup check.
-        if !recycle.is_empty() {
-            {
-                let mut fill = queue.device.fill(recycle.len() as u32);
-                fill.insert(recycle.iter().copied());
+        pending_fill.extend(recycle.iter().copied());
+        if !pending_fill.is_empty() {
+            let inserted = {
+                let mut fill = queue.device.fill(pending_fill.len() as u32);
+                let inserted = fill.insert(pending_fill.iter().copied());
                 fill.commit();
-            }
+                inserted as usize
+            };
+            pending_fill.drain(..inserted);
             if queue.device.needs_wakeup() {
                 queue.device.wake();
             }
