@@ -18,7 +18,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use crossbeam_channel::Sender;
@@ -56,6 +56,32 @@ const POLL_TIMEOUT_MS: libc::c_int = 10;
 /// broken poll (e.g. a driver bug) degrades to spin-with-backoff instead of a
 /// tight busy loop.
 const IDLE_SLEEP: Duration = Duration::from_micros(50);
+
+/// How long an empty RX ring is spun on before the thread blocks in `poll()`.
+///
+/// This is not a micro-optimisation, it is what makes the comparison against the
+/// kernel path fair. `net.core.busy_read`/`busy_poll` are set globally on the
+/// target box, so every UDP socket read spins in the kernel before sleeping —
+/// while this loop went straight to `poll()` and paid an interrupt plus a
+/// scheduler wakeup for every idle gap. Measured against the socket path that
+/// way, AF_XDP lost 2 of 3 rounds: the wakeup cost swamps the kernel-stack time
+/// the bypass exists to save.
+///
+/// The default matches `busy_read`'s 50µs so neither side is handicapped. It
+/// costs a spinning core, which is the deal already struck: the reader is pinned
+/// to the queue's own core and RSS has been steered away from it, so there is
+/// nothing else there to starve. `SLIPSTREAM_AFXDP_SPIN_US=0` restores the pure
+/// blocking behaviour for a box that would rather have the core back.
+const DEFAULT_SPIN_US: u64 = 50;
+
+fn spin_budget() -> Duration {
+    Duration::from_micros(
+        std::env::var("SLIPSTREAM_AFXDP_SPIN_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_SPIN_US),
+    )
+}
 
 #[inline]
 fn wall_clock_ns() -> u64 {
@@ -439,13 +465,34 @@ fn receiver_loop(loop_state: ReceiverLoop) {
     // Set once the first poll() failure is logged, so a stuck driver doesn't
     // spam the log every 10ms while degraded to IDLE_SLEEP.
     let mut poll_failure_logged = false;
+    let spin = spin_budget();
 
-    debug!("AF_XDP queue {} receiver started", queue.queue_id);
+    debug!(
+        "AF_XDP queue {} receiver started (spin {}us before blocking)",
+        queue.queue_id,
+        spin.as_micros()
+    );
 
     while !exit.load(Ordering::Relaxed) {
         if queue.rx.available() == 0 {
             if queue.device.needs_wakeup() {
                 queue.device.wake();
+            }
+
+            // Spin first, matching what the kernel does for a socket under
+            // `busy_read`. Most idle gaps on a live feed are shorter than this,
+            // so the common case never reaches the syscall below.
+            if !spin.is_zero() {
+                let until = Instant::now() + spin;
+                while queue.rx.available() == 0 && Instant::now() < until {
+                    std::hint::spin_loop();
+                    if exit.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+                if queue.rx.available() > 0 {
+                    continue;
+                }
             }
             // Blocks until the driver signals a frame under NEED_WAKEUP (bound
             // in QueueState::setup), or POLL_TIMEOUT_MS elapses so the exit
