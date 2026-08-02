@@ -568,12 +568,49 @@ impl ShredDecoder {
         &self.fec_metrics
     }
 
+    /// Slots the stream must have moved past before their stats are emitted.
+    ///
+    /// ~13 s at 400 ms slots: comfortably beyond the consumer's 10 s reporter
+    /// tick and beyond late FEC recovery, while still well inside the
+    /// `slot_lookback` window that retires the tracking itself.
+    pub const STATS_SETTLE_SLOTS: Slot = 32;
+
+    /// Drain the per-slot decode stats of slots that are **finished**.
+    ///
+    /// This used to `drain()` the whole map and `clear()` the FEC-seen dedup on
+    /// every call, which corrupted both halves of what it reports:
+    ///
+    /// * a slot still receiving shreds was emitted **partially**, so one slot
+    ///   became several rows each holding a fraction of its transactions — a
+    ///   consumer joining them against the block's real size read a complete
+    ///   slot as ~50 % decoded;
+    /// * clearing `slot_fec_sets_seen` let an already-counted FEC set be
+    ///   counted as *seen* again on the next tick while its success was not
+    ///   re-counted, so `fec_set_successes / fec_sets_seen` drifted downward
+    ///   with no loss behind it. Measured downstream at 82.7 %, entirely
+    ///   artefact.
+    ///
+    /// Now a slot leaves once, whole, and only after the stream is
+    /// [`Self::STATS_SETTLE_SLOTS`] past it — and its dedup entry is dropped
+    /// with it rather than by a blanket reset.
     pub fn drain_slot_decode_stats(&mut self) -> Vec<SlotDecodeStats> {
-        self.slot_fec_sets_seen.clear();
-        self.slot_decode_stats
-            .drain()
-            .map(|(_, stats)| stats)
-            .collect()
+        let cutoff = self.highest_slot_seen.saturating_sub(Self::STATS_SETTLE_SLOTS);
+        let settled: Vec<Slot> = self
+            .slot_decode_stats
+            .keys()
+            .copied()
+            .filter(|slot| *slot <= cutoff)
+            .collect();
+        let mut out = Vec::with_capacity(settled.len());
+        for slot in settled {
+            if let Some(stats) = self.slot_decode_stats.remove(&slot) {
+                out.push(stats);
+            }
+            // Per-slot, not a blanket clear: a live slot's set must stay
+            // deduped or its FEC sets are recounted on the next tick.
+            self.slot_fec_sets_seen.remove(&slot);
+        }
+        out
     }
 
     fn slot_stats_mut(&mut self, slot: Slot) -> &mut SlotDecodeStats {
@@ -2868,6 +2905,62 @@ pub fn extract_slot_shred_only(packet: &[u8]) -> Option<Slot> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A slot still receiving shreds must not be reported, and a finished one
+    /// must leave exactly once.
+    ///
+    /// The old drain took the whole map on every call, so a slot straddling a
+    /// consumer's tick was emitted in pieces — one block became several rows
+    /// each holding a fraction of its transactions. A consumer joining those
+    /// against the block's real size read a fully decoded slot as ~50 %.
+    #[test]
+    fn only_slots_the_stream_has_passed_are_drained() {
+        let mut decoder = ShredDecoder::new();
+        decoder.slot_stats_mut(100).decoded_txs = 700;
+        decoder.highest_slot_seen = 100;
+
+        assert!(
+            decoder.drain_slot_decode_stats().is_empty(),
+            "an in-flight slot was reported"
+        );
+
+        // The same slot keeps accumulating — it was never taken away.
+        decoder.slot_stats_mut(100).decoded_txs += 600;
+        decoder.highest_slot_seen = 100 + ShredDecoder::STATS_SETTLE_SLOTS;
+
+        let drained = decoder.drain_slot_decode_stats();
+        let block = drained
+            .iter()
+            .find(|s| s.slot == 100)
+            .expect("a settled slot was not reported");
+        assert_eq!(block.decoded_txs, 1300, "the slot was reported in pieces");
+        assert!(
+            decoder.drain_slot_decode_stats().is_empty(),
+            "a drained slot was reported twice"
+        );
+    }
+
+    /// The FEC-seen dedup must be dropped per slot, not reset wholesale.
+    ///
+    /// A blanket `clear()` let an already-counted set be counted as *seen*
+    /// again on the next tick while its success was not re-counted, walking
+    /// `fec_set_successes / fec_sets_seen` downward with no loss behind it.
+    #[test]
+    fn draining_does_not_recount_a_live_slots_fec_sets() {
+        let mut decoder = ShredDecoder::new();
+        decoder.highest_slot_seen = 200;
+        decoder.record_fec_set_seen(200, 0);
+        decoder.record_fec_set_seen(200, 0); // same set again: must not count twice
+        assert_eq!(decoder.slot_stats_mut(200).fec_sets_seen, 1);
+
+        // A drain that reports nothing must still leave the live slot deduped.
+        assert!(decoder.drain_slot_decode_stats().is_empty());
+        decoder.record_fec_set_seen(200, 0);
+        assert_eq!(
+            decoder.slot_stats_mut(200).fec_sets_seen, 1,
+            "the dedup was reset, so the set was counted as seen twice"
+        );
+    }
     use super::*;
 
     #[test]
