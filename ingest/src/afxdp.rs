@@ -145,8 +145,16 @@ pub struct AfXdpConfig {
     /// frame needs both its port and its inner destination listed; plain UDP
     /// ignores this. Empty means no tunnelled frame is ever diverted.
     pub tunnel_dsts: Vec<std::net::Ipv4Addr>,
-    /// Identifies this feed to the race tracker, as for a UDP source.
-    pub source_id: usize,
+    /// Identifies these feeds to the race tracker, as for a UDP source — but as
+    /// a **base**, because one receiver carries as many feeds as it has diverted
+    /// ports. A packet's id is this plus its port's index in `divert_ports`, so
+    /// the caller must reserve `divert_ports.len()` consecutive ids.
+    ///
+    /// Labelling by port and not by receiver is what makes a diverted feed
+    /// visible at all: bond members share the port set, so an id per receiver
+    /// reports the LACP hash split and says nothing about which provider
+    /// delivered. A silent provider then looks exactly like a healthy one.
+    pub source_id_base: usize,
     pub race: Option<Arc<ShredRaceTracker>>,
     pub retransmit: Option<Arc<ShredRetransmitter>>,
 }
@@ -251,7 +259,7 @@ impl AfXdpReceiver {
             queues,
             divert_ports,
             tunnel_dsts,
-            source_id,
+            source_id_base,
             race,
             retransmit,
         } = config;
@@ -282,6 +290,10 @@ impl AfXdpReceiver {
                 let retransmit = retransmit.clone();
                 let queue_counters = Arc::new(QueueCounters::default());
                 counters.push((queue_id, queue_counters.clone()));
+                // Cloned per thread rather than shared: it is at most a handful
+                // of `u16`, and an owned copy keeps the per-packet lookup on
+                // this thread's own cache line.
+                let divert_ports = divert_ports.clone();
                 thread::Builder::new()
                     .name(format!("afxdp-rx-{queue_id}"))
                     .spawn(move || {
@@ -296,7 +308,8 @@ impl AfXdpReceiver {
                             queue,
                             worker_senders,
                             num_workers,
-                            source_id,
+                            source_id_base,
+                            divert_ports,
                             race,
                             retransmit,
                             exit,
@@ -516,7 +529,10 @@ struct ReceiverLoop {
     queue: QueueState,
     worker_senders: Vec<Sender<WorkerRequest>>,
     num_workers: usize,
-    source_id: usize,
+    source_id_base: usize,
+    /// Index of a port here is its offset from `source_id_base`. Same order as
+    /// the names the caller registered with the race tracker.
+    divert_ports: Vec<u16>,
     race: Option<Arc<ShredRaceTracker>>,
     retransmit: Option<Arc<ShredRetransmitter>>,
     exit: Arc<AtomicBool>,
@@ -529,7 +545,8 @@ fn receiver_loop(loop_state: ReceiverLoop) {
         mut queue,
         worker_senders,
         num_workers,
-        source_id,
+        source_id_base,
+        divert_ports,
         race,
         retransmit,
         exit,
@@ -650,10 +667,12 @@ fn receiver_loop(loop_state: ReceiverLoop) {
                 // socket path hands over a payload. Strip the headers here or
                 // the decoder reads 42 bytes of Ethernet/IP/UDP as shred bytes.
                 let frame = frame_slice(&queue.umem, desc, frame_size);
-                let Some(payload) = udp_payload(frame) else {
+                let Some((dst_port, payload)) = udp_payload(frame) else {
                     counters.unparseable.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
+
+                let source_id = source_id_for(source_id_base, &divert_ports, dst_port);
 
                 // One copy out of the UMEM into an owned `Bytes`. This is
                 // deliberate and it is not the next optimisation — it is what
@@ -752,6 +771,23 @@ fn frame_base(desc: XdpDesc, frame_size: u64) -> u64 {
     desc.addr - (desc.addr % frame_size)
 }
 
+/// Race-tracker id for a packet that arrived on `dst_port`.
+///
+/// A linear scan over at most a handful of `u16` already in L1, on a path that
+/// is about to memcpy 1.2KB — it does not register.
+///
+/// A port not in the list means the XDP program redirected something this list
+/// does not know about. That falls back to the base rather than dropping the
+/// frame: a shred is worth more than a correct label, and the mislabelling
+/// surfaces as the first feed counting too much rather than as a silent loss.
+#[inline]
+fn source_id_for(base: usize, ports: &[u16], dst_port: u16) -> usize {
+    ports
+        .iter()
+        .position(|&p| p == dst_port)
+        .map_or(base, |i| base + i)
+}
+
 /// Borrow the received bytes from the UMEM for `desc`.
 ///
 /// Safety: `desc` was just read from this queue's RX ring, so `addr` and `len`
@@ -759,8 +795,13 @@ fn frame_base(desc: XdpDesc, frame_size: u64) -> u64 {
 /// only until the `Bytes::copy_from_slice` that immediately consumes it, well
 /// before the frame is returned to the fill ring.
 #[inline]
-/// UDP payload of an Ethernet frame, or `None` if it is not IPv4/UDP —
-/// following the payload into a GRE tunnel when there is one.
+/// UDP destination port and payload of an Ethernet frame, or `None` if it is
+/// not IPv4/UDP — following the payload into a GRE tunnel when there is one.
+///
+/// The port comes back because the caller has no other way to tell one diverted
+/// feed from another: a receiver binds a queue, not a port, so every port
+/// steered onto that queue arrives here indistinguishable. Reading it is free —
+/// those two bytes sit in the header this function has already walked.
 ///
 /// Deliberately the same walk as the XDP program in `bpf/`, and it has to stay
 /// that way: the program decides what to redirect, this decides what to read,
@@ -775,7 +816,7 @@ fn frame_base(desc: XdpDesc, frame_size: u64) -> u64 {
 /// The length is taken from the UDP header, not from the frame: Ethernet pads
 /// short frames to 60 bytes, and that padding would otherwise be appended to
 /// the shred.
-fn udp_payload(frame: &[u8]) -> Option<&[u8]> {
+fn udp_payload(frame: &[u8]) -> Option<(u16, &[u8])> {
     const ETH_HDR_LEN: usize = 14;
     const ETHERTYPE_IPV4: u16 = 0x0800;
     const IPPROTO_UDP: u8 = 17;
@@ -803,10 +844,11 @@ fn udp_payload(frame: &[u8]) -> Option<&[u8]> {
         ip
     };
 
+    let dst_port = u16::from_be_bytes([*udp.get(2)?, *udp.get(3)?]);
     let udp_len = u16::from_be_bytes([*udp.get(4)?, *udp.get(5)?]) as usize;
     let payload = udp.get(UDP_HDR_LEN..)?;
     // A frame truncated in flight would claim more than it carries.
-    payload.get(..udp_len.checked_sub(UDP_HDR_LEN)?)
+    Some((dst_port, payload.get(..udp_len.checked_sub(UDP_HDR_LEN)?)?))
 }
 
 /// `(protocol, payload)` of an IPv4 packet.
@@ -895,6 +937,10 @@ mod tests {
     /// most of the test; the alignment check covers the second trap, that the
     /// obvious `vec![0u8; N]` replacement satisfies the size but not the
     /// `align(4096)` xdpilone needs.
+    /// Destination port the frame helpers stamp, so the port assertions are
+    /// reading something the builder actually wrote rather than a zeroed field.
+    const TEST_DST_PORT: u16 = 20400;
+
     /// Ethernet+IPv4+UDP frame carrying `payload`, with `ihl` 32-bit words of
     /// IPv4 header and `pad` trailing bytes of Ethernet padding.
     fn frame(payload: &[u8], ihl: u8, pad: usize) -> Vec<u8> {
@@ -904,6 +950,7 @@ mod tests {
         f[14] = 0x40 | ihl;
         f[14 + 9] = 17;
         let udp = 14 + ip_hdr;
+        f[udp + 2..udp + 4].copy_from_slice(&TEST_DST_PORT.to_be_bytes());
         f[udp + 4..udp + 6].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
         f[udp + 8..udp + 8 + payload.len()].copy_from_slice(payload);
         f
@@ -912,7 +959,51 @@ mod tests {
     #[test]
     fn udp_payload_strips_headers() {
         let shred = [7u8; 1203];
-        assert_eq!(udp_payload(&frame(&shred, 5, 0)).unwrap(), &shred[..]);
+        assert_eq!(udp_payload(&frame(&shred, 5, 0)).unwrap().1, &shred[..]);
+    }
+
+    /// The port is the only thing separating one diverted feed from another —
+    /// a receiver binds a queue, and every port steered onto that queue lands
+    /// in the same RX ring.
+    #[test]
+    fn udp_payload_reports_the_destination_port() {
+        let shred = [7u8; 1203];
+        assert_eq!(udp_payload(&frame(&shred, 5, 0)).unwrap().0, TEST_DST_PORT);
+        // Options-carrying header: the port moves with the UDP header, so a
+        // fixed offset would read two bytes of the IPv4 options instead.
+        assert_eq!(udp_payload(&frame(&shred, 10, 0)).unwrap().0, TEST_DST_PORT);
+    }
+
+    /// The tunnelled feed must report its INNER port; the outer header's is the
+    /// GRE carrier's and would file every DoubleZero shred under one feed.
+    #[test]
+    fn udp_payload_reports_the_inner_port_through_gre() {
+        let shred = [11u8; 300];
+        for flags in [0x0000u16, 0x8000, 0x2000, 0x1000, 0xB000] {
+            assert_eq!(
+                udp_payload(&gre_frame(&shred, flags)).unwrap().0,
+                TEST_DST_PORT,
+                "flags {flags:#06x}"
+            );
+        }
+    }
+
+    /// The mapping the race report is built on. Index in `divert_ports` is the
+    /// offset from the base, matching the order the caller registers names in.
+    #[test]
+    fn source_id_follows_the_port_order() {
+        let ports = [20400u16, 20200, 7733];
+        assert_eq!(source_id_for(4, &ports, 20400), 4);
+        assert_eq!(source_id_for(4, &ports, 20200), 5);
+        assert_eq!(source_id_for(4, &ports, 7733), 6);
+    }
+
+    /// A port the program redirected but this list does not carry must keep the
+    /// shred. Losing a label is an accounting error; losing a shred is not.
+    #[test]
+    fn an_unlisted_port_falls_back_to_the_base() {
+        assert_eq!(source_id_for(4, &[20400u16, 20200], 9999), 4);
+        assert_eq!(source_id_for(0, &[], 20400), 0);
     }
 
     /// The variable-length IPv4 header is why the UDP offset cannot be a
@@ -920,7 +1011,7 @@ mod tests {
     #[test]
     fn udp_payload_follows_ihl() {
         let shred = [3u8; 64];
-        assert_eq!(udp_payload(&frame(&shred, 10, 0)).unwrap(), &shred[..]);
+        assert_eq!(udp_payload(&frame(&shred, 10, 0)).unwrap().1, &shred[..]);
     }
 
     /// Ethernet pads frames to 60 bytes. Trusting the frame length instead of
@@ -928,7 +1019,7 @@ mod tests {
     #[test]
     fn udp_payload_ignores_ethernet_padding() {
         let short = [9u8; 4];
-        assert_eq!(udp_payload(&frame(&short, 5, 24)).unwrap(), &short[..]);
+        assert_eq!(udp_payload(&frame(&short, 5, 24)).unwrap().1, &short[..]);
     }
 
     /// GRE-encapsulated frame: Ethernet, outer IPv4 (proto 47), a GRE header
@@ -949,6 +1040,7 @@ mod tests {
         f[inner] = 0x45;
         f[inner + 9] = 17; // UDP
         let udp = inner + 20;
+        f[udp + 2..udp + 4].copy_from_slice(&TEST_DST_PORT.to_be_bytes());
         f[udp + 4..udp + 6].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
         f[udp + 8..udp + 8 + payload.len()].copy_from_slice(payload);
         f
@@ -961,7 +1053,10 @@ mod tests {
     #[test]
     fn udp_payload_follows_gre() {
         let shred = [11u8; 1203];
-        assert_eq!(udp_payload(&gre_frame(&shred, 0x0000)).unwrap(), &shred[..]);
+        assert_eq!(
+            udp_payload(&gre_frame(&shred, 0x0000)).unwrap().1,
+            &shred[..]
+        );
     }
 
     /// The optional GRE fields shift the inner packet by four bytes each; read
@@ -971,7 +1066,7 @@ mod tests {
         let shred = [12u8; 300];
         for flags in [0x8000u16, 0x2000, 0x1000, 0xB000] {
             assert_eq!(
-                udp_payload(&gre_frame(&shred, flags)).unwrap(),
+                udp_payload(&gre_frame(&shred, flags)).unwrap().1,
                 &shred[..],
                 "flags {flags:#06x}"
             );
