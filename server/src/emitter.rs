@@ -107,7 +107,7 @@ impl Emitter for BenchEmitter {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use solana_slipstream_decoder::{DecodeResult, DecodedTransaction};
+    use solana_slipstream_decoder::{DecodePath, DecodeResult, DecodedTransaction};
 
     /// Keys are a span into `data`, so the fixture's `data` *is* the key array.
     fn tx(sig: u8, key: u8) -> DecodedTransaction {
@@ -134,6 +134,8 @@ mod tests {
             slot: 5,
             transactions: vec![tx(1, 7), tx(2, 9)],
             first_seen_ns: 1,
+            path: DecodePath::FecSet,
+            fec_first_seen_ns: None,
         });
 
         let got = rx.try_recv().expect("matching tx must be delivered");
@@ -157,6 +159,8 @@ mod tests {
             slot: 5,
             transactions: vec![tx(1, 7), tx(2, 9)],
             first_seen_ns: 1,
+            path: DecodePath::FecSet,
+            fec_first_seen_ns: None,
         });
 
         assert!(rx.try_recv().is_ok());

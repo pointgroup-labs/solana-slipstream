@@ -827,6 +827,7 @@ fn pin_worker_to_core(_worker_id: usize) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DecodePath;
 
     #[test]
     fn test_parallel_decoder_creation() {
@@ -1023,11 +1024,15 @@ mod tests {
             slot: 7,
             transactions: Vec::new(),
             first_seen_ns: 0,
+            path: DecodePath::FecSet,
+            fec_first_seen_ns: None,
         });
         emitter.emit(DecodeResult {
             slot: 9,
             transactions: Vec::new(),
             first_seen_ns: 0,
+            path: DecodePath::FecSet,
+            fec_first_seen_ns: None,
         });
 
         assert_eq!(*seen.lock().unwrap(), vec![(7, 0), (9, 0)]);

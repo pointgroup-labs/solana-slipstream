@@ -31,7 +31,7 @@ use bytes::Bytes;
 use log::{debug, trace, warn};
 use solana_sdk::clock::Slot;
 
-use crate::{DecodeResult, DecodedTransaction};
+use crate::{DecodePath, DecodeResult, DecodedTransaction};
 
 const BATCH_HEADER_SIZE: usize = 24;
 
@@ -215,6 +215,9 @@ pub fn parse_batch(data: &Bytes, metrics: &mut BatchMetrics, now_ns: u64) -> Opt
         slot,
         transactions,
         first_seen_ns: now_ns,
+        path: DecodePath::GatewayBatch,
+        // Gateway packets carry pre-extracted transactions; no FEC set exists.
+        fec_first_seen_ns: None,
     })
 }
 
