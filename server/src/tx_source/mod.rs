@@ -22,16 +22,14 @@
 pub mod config;
 pub mod shreder;
 
-use std::{
-    sync::{Arc, atomic::AtomicBool},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use tokio_util::sync::CancellationToken;
 
-use crate::config::Config;
-use crate::tx_delivery::{DeliveryCtx, OwnedKeys};
+use crate::config::{Config, ResolvedAccounts};
+use crate::tx_delivery::{AccountKeys, DeliveryCtx};
 
 use config::TxReadySourceConfig;
 use shreder::ShrederSource;
@@ -70,8 +68,14 @@ pub(crate) struct TxSourceCtx {
     /// through, so both producers emit an identical `Transaction` by
     /// construction rather than by two comments promising they do.
     pub delivery: DeliveryCtx,
-    /// Process-wide shutdown flag; sources drain until it is set.
-    pub exit: Arc<AtomicBool>,
+    /// Shutdown signal; sources drain until it fires.
+    ///
+    /// A token rather than the process-wide `AtomicBool`: a flag can only be
+    /// *polled*, and polling inside a per-message `select!` both churned a
+    /// 100 ms timer per transaction and — behind a `biased` network arm — could
+    /// never be reached on a busy stream. `cancelled()` is registered once and
+    /// woken, so shutdown is observed immediately and costs nothing while idle.
+    pub shutdown: CancellationToken,
 }
 
 impl TxSourceCtx {
@@ -82,23 +86,17 @@ impl TxSourceCtx {
     /// The old `bool` return is gone: its three meanings (filtered / lost the
     /// race / no receivers) were documented, read by nobody, and impossible to
     /// branch on correctly.
-    pub(crate) fn forward(
+    pub(crate) fn forward<K: AccountKeys>(
         &self,
         src_id: usize,
         signature: &Bytes,
         slot: u64,
         observed_ns: u64,
-        account_keys: Vec<Bytes>,
+        account_keys: K,
         data: Bytes,
     ) {
-        self.delivery.deliver(
-            src_id,
-            signature,
-            slot,
-            observed_ns,
-            OwnedKeys(account_keys),
-            data,
-        );
+        self.delivery
+            .deliver(src_id, signature, slot, observed_ns, account_keys, data);
     }
 }
 
@@ -113,19 +111,22 @@ pub(crate) fn unix_now_ns() -> u64 {
         .unwrap_or(0)
 }
 
-/// Count the tx-ready sources that will take a race slot, so the caller can
-/// size the [`TxRaceTracker`](solana_slipstream_ingest::TxRaceTracker) *before* building the sources (they need a ctx
-/// holding the tracker). Kept in lock-step with [`build_tx_ready_sources`],
-/// which skips the same disabled entries.
+/// Collect the enabled entries **once**.
 ///
-/// `0` ⇒ no race: the caller leaves `tx_race = None` and the shred path delivers
-/// unraced, identical to the pre-tx-race behavior.
-pub(crate) fn count_enabled_tx_ready(config: &Config) -> usize {
+/// The race tracker's width is `1 + enabled.len()` and each source's `src_id` is
+/// `1 + its index here`, so both come from this one traversal. They used to come
+/// from two separate `filter(|s| s.enabled())` scans kept in step only by a
+/// comment; had they ever disagreed, `observe` would silently clamp the id and
+/// merge two sources into one stats bucket — wrong numbers, no error.
+///
+/// Empty ⇒ no race: the caller leaves `tx_race = None` and the shred path
+/// delivers unraced, identical to the pre-tx-race behaviour.
+pub(crate) fn enabled_tx_ready(config: &Config) -> Vec<&TxReadySourceConfig> {
     config
         .tx_ready_sources
         .iter()
         .filter(|s| s.enabled())
-        .count()
+        .collect()
 }
 
 /// Build every enabled tx-ready source from the `[[tx_ready_sources]]` list,
@@ -141,27 +142,41 @@ pub(crate) fn count_enabled_tx_ready(config: &Config) -> usize {
 /// Adding a provider = one new [`TxReadySourceConfig`] variant and one match arm
 /// here that builds its `Box<dyn TxReadySource>`; no other code changes.
 pub(crate) fn build_tx_ready_sources(
-    config: &Config,
+    enabled: &[&TxReadySourceConfig],
+    accounts: &ResolvedAccounts,
     ctx: &TxSourceCtx,
-) -> Vec<Box<dyn TxReadySource>> {
-    let mut sources: Vec<Box<dyn TxReadySource>> = Vec::new();
+) -> anyhow::Result<Vec<Box<dyn TxReadySource>>> {
+    let mut sources: Vec<Box<dyn TxReadySource>> = Vec::with_capacity(enabled.len());
 
-    for entry in config.tx_ready_sources.iter().filter(|s| s.enabled()) {
-        // Index is 1-based: slot 0 is the shred pipeline. Each source keeps its
-        // own typed config; the enum only carries the provider-neutral `name`
-        // used to synthesize a default metrics-column label when unset.
-        let src_id = sources.len() + 1;
-        let name = tx_ready_source_name(config, entry);
+    for (idx, entry) in enabled.iter().enumerate() {
+        // Index is 1-based: slot 0 is the shred pipeline. Derived from the same
+        // slice the tracker width came from, so the two cannot drift.
+        let src_id = idx + 1;
+        let name = source_name(enabled, idx);
         match entry {
             TxReadySourceConfig::Shreder(cfg) => {
-                // Inheritance: the source's own `account_include` wins when set
-                // (including a deliberate empty list); `None` falls back to the
-                // top-level `account_include` so this source races the shred path
-                // on the same set. There is no hardcoded default.
+                // Inheritance: the source's own `account_include` wins when set;
+                // `None` falls back to the resolved top-level list, so this
+                // source races the shred path on a set that was validated once
+                // for both. There is no hardcoded default.
                 let account_include = cfg
                     .account_include
                     .clone()
-                    .unwrap_or_else(|| config.account_include.clone());
+                    .unwrap_or_else(|| accounts.base58.clone());
+                // An enabled source that would subscribe to nothing is a
+                // configuration error, not a silent no-op that still takes a
+                // race slot and reports 100 % losses. The repo documents
+                // `Some([])` as "subscribes to nothing", while the
+                // Yellowstone-lineage filter semantics this proto copies treat
+                // an empty include list as match-everything. We do not control
+                // the remote's reading, so refuse the ambiguous case rather than
+                // guess either way.
+                if account_include.is_empty() {
+                    anyhow::bail!(
+                        "tx-ready source '{name}' is enabled with an empty account_include: \
+                         set one on the source, or populate the top-level account_include"
+                    );
+                }
                 sources.push(Box::new(ShrederSource::new(
                     name,
                     src_id,
@@ -173,31 +188,37 @@ pub(crate) fn build_tx_ready_sources(
         }
     }
 
-    sources
+    Ok(sources)
 }
 
-/// Resolve the metrics-column label for one tx-ready entry: the operator's
+/// Resolve the metrics-column label for the entry at `idx`: the operator's
 /// explicit `name` if set, else the provider `kind` — suffixed with a per-kind
 /// ordinal (`shreder-0`, `shreder-1`, …) only when several *unnamed* entries of
 /// the same kind would otherwise collide.
-fn tx_ready_source_name(config: &Config, entry: &TxReadySourceConfig) -> String {
+///
+/// Indexed, not pointer-identified. The previous version located the entry with
+/// `std::ptr::eq` over a rebuilt Vec and fell back to `0` on a miss — correct
+/// only while the entry was borrowed out of the very list it re-scanned, and
+/// silently collapsing every unnamed source onto `shreder-0` the moment it was
+/// not.
+fn source_name(enabled: &[&TxReadySourceConfig], idx: usize) -> String {
+    let entry = enabled[idx];
     if let Some(name) = entry.name() {
         return name.to_string();
     }
     let kind = entry.kind();
-    let same_kind: Vec<&TxReadySourceConfig> = config
-        .tx_ready_sources
+    let unnamed_same_kind: Vec<usize> = enabled
         .iter()
-        .filter(|s| s.enabled() && s.name().is_none() && s.kind() == kind)
+        .enumerate()
+        .filter(|(_, s)| s.name().is_none() && s.kind() == kind)
+        .map(|(i, _)| i)
         .collect();
-    if same_kind.len() <= 1 {
+    if unnamed_same_kind.len() <= 1 {
         return kind.to_string();
     }
-    // Position of `entry` among the unnamed same-kind entries gives a stable,
-    // gap-free suffix regardless of disabled/other-kind entries interleaved.
-    let ordinal = same_kind
+    let ordinal = unnamed_same_kind
         .iter()
-        .position(|s| std::ptr::eq(*s, entry))
+        .position(|&i| i == idx)
         .unwrap_or(0);
     format!("{kind}-{ordinal}")
 }
@@ -211,4 +232,122 @@ pub(crate) fn race_source_names(sources: &[Box<dyn TxReadySource>]) -> Vec<Strin
     std::iter::once("slipstream".to_string())
         .chain(sources.iter().map(|s| s.name().to_string()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use tokio::sync::broadcast;
+
+    use crate::filter_registry::FilterRegistry;
+    use crate::server_metrics::ServerMetrics;
+    use crate::tx_source::shreder::ShrederConfig;
+
+    fn entry(enabled: bool, name: Option<&str>) -> TxReadySourceConfig {
+        TxReadySourceConfig::Shreder(ShrederConfig {
+            name: name.map(str::to_string),
+            enabled,
+            endpoint: "http://localhost:9991".to_string(),
+            x_token: None,
+            account_include: None,
+            reconnect_backoff_ms: 500,
+            max_backoff_ms: 10_000,
+            connect_timeout_ms: 5_000,
+        })
+    }
+
+    fn config_with_sources(enabled_flags: &[bool]) -> Config {
+        Config {
+            account_include: vec!["675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8".to_string()],
+            tx_ready_sources: enabled_flags.iter().map(|e| entry(*e, None)).collect(),
+            ..Config::default()
+        }
+    }
+
+    fn test_ctx() -> TxSourceCtx {
+        let (tx_sender, _rx) = broadcast::channel(16);
+        TxSourceCtx {
+            delivery: DeliveryCtx {
+                filter_registry: FilterRegistry::new(),
+                tx_sender,
+                server_metrics: Arc::new(ServerMetrics::new()),
+                tx_race: None,
+            },
+            shutdown: CancellationToken::new(),
+        }
+    }
+
+    /// The tracker width and the assigned race indices now come from one
+    /// traversal. If they ever disagreed, `observe` would silently clamp the id
+    /// and two sources would merge into one stats bucket — wrong numbers, no
+    /// error. Pin them together.
+    #[test]
+    fn every_assigned_src_id_fits_the_tracker_width() {
+        let config = config_with_sources(&[true, false, true]);
+        let enabled = enabled_tx_ready(&config);
+        let width = 1 + enabled.len();
+        let accounts = config.resolve_account_include().expect("valid");
+        let sources = build_tx_ready_sources(&enabled, &accounts, &test_ctx()).expect("valid");
+
+        assert_eq!(width, 3, "one shred slot plus the two enabled entries");
+        assert_eq!(sources.len(), width - 1);
+        for i in 0..sources.len() {
+            assert!(
+                i + 1 < width,
+                "src_id {} exceeds tracker width {width}",
+                i + 1
+            );
+        }
+    }
+
+    /// Unnamed same-kind entries must get stable, distinct metrics columns.
+    #[test]
+    fn unnamed_same_kind_sources_get_distinct_names() {
+        let config = config_with_sources(&[true, true]);
+        let enabled = enabled_tx_ready(&config);
+        let accounts = config.resolve_account_include().expect("valid");
+        let sources = build_tx_ready_sources(&enabled, &accounts, &test_ctx()).expect("valid");
+        let names = race_source_names(&sources);
+
+        assert_eq!(names[0], "slipstream");
+        assert_ne!(names[1], names[2], "columns must be distinguishable");
+    }
+
+    /// A single unnamed source keeps the bare kind label, so the common case
+    /// still reads `src1(shreder)` rather than `src1(shreder-0)`.
+    #[test]
+    fn a_lone_unnamed_source_keeps_the_bare_kind_label() {
+        let config = config_with_sources(&[true]);
+        let enabled = enabled_tx_ready(&config);
+        let accounts = config.resolve_account_include().expect("valid");
+        let sources = build_tx_ready_sources(&enabled, &accounts, &test_ctx()).expect("valid");
+        assert_eq!(race_source_names(&sources)[1], "shreder");
+    }
+
+    /// A disabled entry must not consume an ordinal, or the columns shift the
+    /// moment an operator toggles `enabled`.
+    #[test]
+    fn a_disabled_entry_does_not_consume_a_race_slot() {
+        let config = config_with_sources(&[false, true]);
+        let enabled = enabled_tx_ready(&config);
+        assert_eq!(enabled.len(), 1);
+        let accounts = config.resolve_account_include().expect("valid");
+        let sources = build_tx_ready_sources(&enabled, &accounts, &test_ctx()).expect("valid");
+        assert_eq!(race_source_names(&sources), vec!["slipstream", "shreder"]);
+    }
+
+    /// An enabled source that would subscribe to nothing is a configuration
+    /// error, not a silent no-op that still takes a race slot.
+    #[test]
+    fn an_enabled_source_with_an_empty_account_set_is_rejected() {
+        let mut config = config_with_sources(&[true]);
+        config.account_include.clear();
+        let enabled = enabled_tx_ready(&config);
+        let accounts = config
+            .resolve_account_include()
+            .expect("empty is still valid");
+        assert!(build_tx_ready_sources(&enabled, &accounts, &test_ctx()).is_err());
+    }
 }

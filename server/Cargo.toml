@@ -46,6 +46,7 @@ solana-slipstream-proto = { path = "../proto" }
 subtle = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
+tokio-util = { workspace = true }
 toml = { workspace = true }
 tonic = { workspace = true, features = ["transport", "router", "tls-native-roots", "tls-ring"] }
 

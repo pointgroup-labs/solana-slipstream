@@ -29,6 +29,10 @@ solana-sdk = { version = "4.0", features = ["full"] }
 subtle = "2.6"
 tokio = { version = "1.52", features = ["full"] }
 tokio-stream = "0.1"
+# `CancellationToken` only. A tx-ready source must observe shutdown from inside a
+# `select!` on a hot network stream; a polled `AtomicBool` cannot do that without
+# either a per-message timer or starving behind the `biased` read arm.
+tokio-util = "0.7"
 toml = "1.1"
 tonic = { version = "0.14", default-features = false, features = ["codegen", "server", "channel"] }
 tonic-prost = "0.14"

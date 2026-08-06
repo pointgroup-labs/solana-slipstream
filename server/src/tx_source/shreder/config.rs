@@ -28,7 +28,11 @@ pub struct ShrederConfig {
     /// gRPC endpoint, e.g. `http://fra.binary.shreder.xyz:9991`. `http://`
     /// (plaintext h2c) and `https://` (TLS) are both accepted; the scheme picks
     /// the transport.
-    #[serde(default = "default_endpoint")]
+    ///
+    /// **Required.** It used to default to a live third-party host, which meant
+    /// a typo'd key silently opened a stream to that vendor and consumed a race
+    /// slot. Baking someone else's production endpoint into the schema is not a
+    /// default, it is a surprise.
     pub endpoint: String,
 
     /// Optional authentication token, sent as the `x-token` request metadata
@@ -62,27 +66,45 @@ pub struct ShrederConfig {
     pub connect_timeout_ms: u64,
 }
 
-impl Default for ShrederConfig {
-    fn default() -> Self {
-        Self {
-            name: None,
-            enabled: default_enabled(),
-            endpoint: default_endpoint(),
-            x_token: None,
-            account_include: None,
-            reconnect_backoff_ms: default_reconnect_backoff_ms(),
-            max_backoff_ms: default_max_backoff_ms(),
-            connect_timeout_ms: default_connect_timeout_ms(),
+impl ShrederConfig {
+    /// Reject configurations that cannot work, at startup rather than at 3am.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !self.endpoint.starts_with("http://") && !self.endpoint.starts_with("https://") {
+            anyhow::bail!(
+                "shreder endpoint must start with http:// or https://, got {:?}",
+                self.endpoint
+            );
         }
+        if self.reconnect_backoff_ms == 0 {
+            anyhow::bail!(
+                "shreder reconnect_backoff_ms must be > 0: the backoff doubles, so 0 stays 0 \
+                 and a refused endpoint would spin without ever reaching max_backoff_ms"
+            );
+        }
+        if self.max_backoff_ms < self.reconnect_backoff_ms {
+            anyhow::bail!(
+                "shreder max_backoff_ms ({}) is below reconnect_backoff_ms ({})",
+                self.max_backoff_ms,
+                self.reconnect_backoff_ms
+            );
+        }
+        if self.connect_timeout_ms == 0 {
+            anyhow::bail!("shreder connect_timeout_ms must be > 0");
+        }
+        if self.x_token.as_deref().is_some_and(|t| !t.is_empty())
+            && self.endpoint.starts_with("http://")
+        {
+            anyhow::bail!(
+                "shreder x_token would be sent in cleartext over http://; use https:// \
+                 or remove the token"
+            );
+        }
+        Ok(())
     }
 }
 
 fn default_enabled() -> bool {
     true
-}
-
-fn default_endpoint() -> String {
-    "http://fra.binary.shreder.xyz:9991".to_string()
 }
 
 fn default_reconnect_backoff_ms() -> u64 {
@@ -95,4 +117,69 @@ fn default_max_backoff_ms() -> u64 {
 
 fn default_connect_timeout_ms() -> u64 {
     5_000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> ShrederConfig {
+        ShrederConfig {
+            name: None,
+            enabled: true,
+            endpoint: "http://localhost:9991".to_string(),
+            x_token: None,
+            account_include: None,
+            reconnect_backoff_ms: 500,
+            max_backoff_ms: 10_000,
+            connect_timeout_ms: 5_000,
+        }
+    }
+
+    #[test]
+    fn a_sane_config_validates() {
+        assert!(cfg().validate().is_ok());
+    }
+
+    /// A zero base backoff makes the doubling a no-op, so `max_backoff_ms` can
+    /// never engage and a refused endpoint spins a runtime worker at 100%.
+    #[test]
+    fn zero_backoff_is_rejected() {
+        let mut c = cfg();
+        c.reconnect_backoff_ms = 0;
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn a_ceiling_below_the_base_is_rejected() {
+        let mut c = cfg();
+        c.reconnect_backoff_ms = 30_000;
+        c.max_backoff_ms = 1_000;
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn an_endpoint_without_a_scheme_is_rejected() {
+        let mut c = cfg();
+        c.endpoint = "fra.binary.shreder.xyz:9991".to_string();
+        assert!(c.validate().is_err());
+    }
+
+    /// A token in the clear over h2c is recoverable by anyone on path, and this
+    /// stream reconnects by design.
+    #[test]
+    fn a_token_over_plaintext_is_rejected() {
+        let mut c = cfg();
+        c.x_token = Some("secret".to_string());
+        assert!(c.validate().is_err());
+        c.endpoint = "https://fra.binary.shreder.xyz:9991".to_string();
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn a_zero_connect_timeout_is_rejected() {
+        let mut c = cfg();
+        c.connect_timeout_ms = 0;
+        assert!(c.validate().is_err());
+    }
 }

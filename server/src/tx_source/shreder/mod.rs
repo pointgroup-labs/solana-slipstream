@@ -33,9 +33,11 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use log::{info, warn};
-use solana_sdk::transaction::VersionedTransaction;
+use solana_slipstream_decoder::parse_transaction_fast;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Request, metadata::MetadataValue, transport::Endpoint};
+
+use crate::tx_delivery::SpanKeys;
 
 use solana_slipstream_proto::shreder_binary::{
     SubscribeBinaryTransactionsRequest, SubscribeBinaryTransactionsResponse,
@@ -107,40 +109,61 @@ impl ShrederSource {
         );
 
         let mut backoff = self.config.reconnect_backoff_ms;
-        while !self.ctx.exit.load(Ordering::Relaxed) {
-            match self.stream_once().await {
-                // A session that made progress resets backoff so a healthy
-                // stream that later drops reconnects promptly.
-                Ok(received) if received > 0 => {
-                    backoff = self.config.reconnect_backoff_ms;
-                    warn!("shreder stream ended after {received} msgs; reconnecting");
-                }
-                Ok(_) => {
-                    warn!("shreder stream ended before any message; reconnecting");
-                }
-                Err(e) => {
-                    warn!("shreder stream error: {e:#}; reconnecting in {backoff}ms");
-                }
+        while !self.ctx.shutdown.is_cancelled() {
+            // Counted through a shared cell rather than returned, because a
+            // healthy long-lived stream normally dies via `Err` — GOAWAY,
+            // RST_STREAM and TCP reset all surface that way. Returning the count
+            // only on `Ok` meant the common case never reset the backoff, so a
+            // flapping-but-productive stream walked its way up to
+            // `max_backoff_ms` and stayed there.
+            let received = AtomicU64::new(0);
+            let outcome = self.stream_once(&received).await;
+            let n = received.load(Ordering::Relaxed);
+            let progressed = n > 0;
+            match outcome {
+                Ok(()) => warn!("shreder stream ended cleanly after {n} msgs; reconnecting"),
+                Err(e) => warn!("shreder stream error after {n} msgs: {e:#}; reconnecting"),
+            }
+            if progressed {
+                // A session that delivered messages was healthy; its death says
+                // nothing about how long to wait before trying again.
+                backoff = self.config.reconnect_backoff_ms;
             }
 
-            if self.ctx.exit.load(Ordering::Relaxed) {
+            if self.ctx.shutdown.is_cancelled() {
                 break;
             }
             self.sleep_or_exit(Duration::from_millis(backoff)).await;
-            backoff = backoff.saturating_mul(2).min(self.config.max_backoff_ms);
+            if !progressed {
+                backoff = backoff.saturating_mul(2).min(self.config.max_backoff_ms);
+            }
         }
 
         info!("shreder binary source '{}' shut down", self.name);
     }
 
-    /// One connect → subscribe → drain cycle. Returns the number of messages
-    /// received (so the caller can reset backoff on a healthy session) or an
-    /// error to trigger a reconnect. Returns `Ok` cleanly on exit.
-    async fn stream_once(&self) -> anyhow::Result<u64> {
-        let endpoint = Endpoint::from_shared(self.config.endpoint.clone())
+    /// One connect → subscribe → drain cycle, bumping `received` per message.
+    /// Returns an error to trigger a reconnect, or `Ok` on a clean stream end or
+    /// on shutdown.
+    async fn stream_once(&self, received: &AtomicU64) -> anyhow::Result<()> {
+        let mut endpoint = Endpoint::from_shared(self.config.endpoint.clone())
             .map_err(|e| anyhow::anyhow!("invalid shreder endpoint: {e}"))?
             .connect_timeout(Duration::from_millis(self.config.connect_timeout_ms))
-            .tcp_nodelay(true);
+            .tcp_nodelay(true)
+            // Without an HTTP/2 PING a black-holed connection parks
+            // `stream.message()` forever: this client only reads, so nothing
+            // forces a TCP retransmit timeout and the reconnect loop never runs.
+            .http2_keep_alive_interval(Duration::from_secs(10))
+            .keep_alive_timeout(Duration::from_secs(20))
+            .keep_alive_while_idle(true);
+
+        // The config documents https:// as supported; tonic rejects an https URI
+        // outright unless a TLS config is attached. Mirrors `create_grpc_channel`
+        // in jito_heartbeat.rs.
+        if self.config.endpoint.starts_with("https://") {
+            endpoint = endpoint
+                .tls_config(tonic::transport::ClientTlsConfig::new().with_enabled_roots())?;
+        }
 
         let channel = endpoint
             .connect()
@@ -186,21 +209,33 @@ impl ShrederSource {
             self.config.endpoint
         );
 
-        let mut received: u64 = 0;
+        // Registered ONCE for the whole session and pinned across iterations.
+        // The old code built a fresh `exit_wait()` inside the loop, so every
+        // single transaction registered and cancelled a 100 ms timer.
+        let cancelled = self.ctx.shutdown.cancelled();
+        tokio::pin!(cancelled);
+
         loop {
             tokio::select! {
+                // Cancellation is checked FIRST, deliberately. With `biased` the
+                // arms are polled in order and a completed arm ends the
+                // iteration — so putting the stream first (as this loop used to)
+                // means a saturated stream never polls the shutdown arm at all,
+                // and the source keeps running after the process asked it to
+                // stop. Polling a registered `CancellationToken` is an atomic
+                // load; it costs nothing to put it ahead of the network read.
                 biased;
+                _ = &mut cancelled => return Ok(()),
                 msg = stream.message() => {
                     match msg.map_err(|e| anyhow::anyhow!("shreder stream recv error: {e}"))? {
                         Some(resp) => {
-                            received += 1;
+                            received.fetch_add(1, Ordering::Relaxed);
                             self.handle_response(resp);
                         }
                         // Server closed the stream cleanly.
-                        None => return Ok(received),
+                        None => return Ok(()),
                     }
                 }
-                _ = self.exit_wait() => return Ok(received),
             }
         }
     }
@@ -229,6 +264,8 @@ impl ShrederSource {
         // ignored: it is a second, independently-supplied copy that a buggy or
         // hostile peer can make disagree with the body.
         let Some((signature, account_keys)) = parse_body(&bt.binary_transaction) else {
+            // Neither gate has run yet, but nothing has been allocated either:
+            // the parse is a walk over the buffer, not a decode into SDK types.
             // Counted, not logged. At firehose rates a systematic encoding
             // mismatch would emit one `warn!` per message and make log I/O the
             // bottleneck.
@@ -246,21 +283,12 @@ impl ShrederSource {
         );
     }
 
-    /// Sleep for `dur`, waking early if the exit flag is set. Keeps reconnect
-    /// backoff responsive to shutdown without a dedicated cancellation token.
+    /// Sleep for `dur`, waking immediately on shutdown rather than up to 100 ms
+    /// later.
     async fn sleep_or_exit(&self, dur: Duration) {
         tokio::select! {
             _ = tokio::time::sleep(dur) => {}
-            _ = self.exit_wait() => {}
-        }
-    }
-
-    /// Resolves once the exit flag is observed. Polls at a coarse interval — the
-    /// exit path is not latency-sensitive, and this avoids threading a
-    /// `Notify`/`CancellationToken` through the source purely for shutdown.
-    async fn exit_wait(&self) {
-        while !self.ctx.exit.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            _ = self.ctx.shutdown.cancelled() => {}
         }
     }
 }
@@ -273,16 +301,24 @@ impl ShrederSource {
 /// consumer receives and the `data` it receives cannot come from different
 /// sources — the invariant the shred path gets for free by slicing both out of
 /// one buffer.
-fn parse_body(body: &[u8]) -> Option<(Bytes, Vec<Bytes>)> {
-    let vtx: VersionedTransaction = bincode::deserialize(body).ok()?;
-    let signature = Bytes::copy_from_slice(vtx.signatures.first()?.as_ref());
-    let account_keys = vtx
-        .message
-        .static_account_keys()
-        .iter()
-        .map(|k| Bytes::copy_from_slice(k.as_ref()))
-        .collect();
-    Some((signature, account_keys))
+///
+/// Uses `parse_transaction_fast`, **the same parser the shred path runs**, for
+/// two reasons. It constructs no SDK type at all — the signature is an O(1)
+/// `Bytes` sub-slice and the keys stay a span, so a transaction that loses the
+/// race costs no allocation. And it means the two racing arms agree at every
+/// wire-format edge (the >256-signature guard, short_vec truncation, ALT
+/// layout); a body one arm accepts and the other rejects would silently make
+/// them race over different populations.
+///
+/// **No SDK fallback.** Accepting a body the shred path would have rejected is
+/// exactly the divergence this function exists to prevent — it would let the
+/// shreder deliver transactions slipstream structurally cannot, and the win-rate
+/// comparison would stop meaning anything.
+fn parse_body(body: &Bytes) -> Option<(Bytes, SpanKeys)> {
+    let mut pos = 0usize;
+    let (signature, keys_offset, num_keys) = parse_transaction_fast(body, &mut pos).ok()?;
+    let keys = SpanKeys::new(body.clone(), keys_offset, num_keys)?;
+    Some((signature, keys))
 }
 
 #[async_trait]
@@ -300,15 +336,27 @@ impl TxReadySource for ShrederSource {
 mod tests {
     use super::*;
     use solana_sdk::{
-        hash::Hash, message::Message, signature::Signature, transaction::Transaction,
+        hash::Hash, instruction::Instruction, message::Message, pubkey::Pubkey,
+        signature::Signature, transaction::Transaction, transaction::VersionedTransaction,
     };
 
-    fn signed_tx() -> (Vec<u8>, [u8; 64]) {
-        let mut tx = Transaction::new_unsigned(Message::new(&[], None));
+    use crate::tx_delivery::AccountKeys;
+
+    /// A body with real account keys, so the key-span assertions have something
+    /// to compare. `new_unsigned` sizes `signatures` from the message, so the
+    /// signature is overwritten with a known value afterwards.
+    fn signed_tx() -> (Bytes, [u8; 64]) {
+        let payer = Pubkey::new_from_array([1u8; 32]);
+        let program = Pubkey::new_from_array([2u8; 32]);
+        let ix = Instruction::new_with_bytes(program, &[], vec![]);
+        let mut tx = Transaction::new_unsigned(Message::new(&[ix], Some(&payer)));
         tx.signatures = vec![Signature::from([9u8; 64])];
         tx.message.recent_blockhash = Hash::default();
         let vtx = VersionedTransaction::from(tx);
-        (bincode::serialize(&vtx).expect("serialize"), [9u8; 64])
+        (
+            Bytes::from(bincode::serialize(&vtx).expect("serialize")),
+            [9u8; 64],
+        )
     }
 
     /// The wire `signatures` field is advisory. The authority is the body we
@@ -322,23 +370,50 @@ mod tests {
 
     #[test]
     fn a_body_that_does_not_decode_is_rejected() {
-        assert!(parse_body(&[0xFF; 8]).is_none());
+        assert!(parse_body(&Bytes::from_static(&[0xFF; 8])).is_none());
     }
 
-    /// The keys the filter gates on must be the body's own static keys, not a
-    /// second list a peer could make disagree with the transaction it sent.
+    /// The fast path must agree with the SDK on both the signature and the
+    /// static keys, or the two race arms are filtering different populations.
     #[test]
-    fn account_keys_come_from_the_body_too() {
-        let (body, _) = signed_tx();
+    fn fast_parse_matches_the_sdk_decode() {
+        let (body, real_sig) = signed_tx();
+        let (signature, keys) = parse_body(&body).expect("fast parse must succeed");
         let vtx: VersionedTransaction = bincode::deserialize(&body).expect("sdk decode");
-        let (_, keys) = parse_body(&body).expect("must extract");
+
+        assert_eq!(signature.as_ref(), &real_sig[..]);
+        assert_eq!(signature.as_ref(), vtx.signatures[0].as_ref());
+
         let sdk_keys: Vec<&[u8]> = vtx
             .message
             .static_account_keys()
             .iter()
             .map(|k| k.as_ref())
             .collect();
-        let ours: Vec<&[u8]> = keys.iter().map(|k| k.as_ref()).collect();
-        assert_eq!(ours, sdk_keys);
+        assert!(!sdk_keys.is_empty(), "fixture must carry account keys");
+        let fast_keys: Vec<&[u8]> = keys.borrowed().collect();
+        assert_eq!(fast_keys, sdk_keys);
+    }
+
+    /// The signature is an O(1) view into the body, not a copy — that is the
+    /// whole point of the fast path.
+    #[test]
+    fn the_signature_is_a_slice_of_the_body() {
+        let (body, _) = signed_tx();
+        let (signature, _) = parse_body(&body).expect("must extract");
+        let sig_start = body
+            .windows(64)
+            .position(|w| w == signature.as_ref())
+            .expect("signature must appear verbatim in the body");
+        assert_eq!(&body[sig_start..sig_start + 64], signature.as_ref());
+    }
+
+    /// A truncated key span must be refused rather than panic: the body is
+    /// attacker-influenced.
+    #[test]
+    fn a_key_span_past_the_end_of_the_body_is_refused() {
+        let body = Bytes::from_static(&[7u8; 64]);
+        assert!(SpanKeys::new(body.clone(), 0, 3).is_none());
+        assert!(SpanKeys::new(body, 0, 2).is_some());
     }
 }

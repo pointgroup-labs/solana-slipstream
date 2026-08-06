@@ -54,4 +54,13 @@ impl TxReadySourceConfig {
             TxReadySourceConfig::Shreder(_) => "shreder",
         }
     }
+
+    /// Validate this entry's provider-specific config. Called from
+    /// [`Config::validate`](crate::config::Config::validate), so a bad entry
+    /// fails startup rather than the first reconnect.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        match self {
+            TxReadySourceConfig::Shreder(c) => c.validate(),
+        }
+    }
 }
