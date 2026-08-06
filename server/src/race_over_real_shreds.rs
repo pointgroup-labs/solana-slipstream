@@ -44,9 +44,25 @@ use crate::tx_source::shreder::parse_body;
 
 const SRC_TX_READY: usize = 1;
 
-/// A real transaction and the slot it decoded from.
+/// A real transaction, with two slots.
 struct RealTx {
+    /// The slot the race is driven with: a monotonic sequence, one per
+    /// transaction.
+    ///
+    /// **Not the capture slot, deliberately.** The three fixtures are unrelated
+    /// captures 26 M and 75 M slots apart (323 084 750 / 349 167 225 /
+    /// 424 148 572). `FirstArrivalRace::sanitize_slot` correctly treats a jump
+    /// that large as garbage, so a corpus stitched from all three arrives with
+    /// 262 rejected slots — an artifact of how the fixtures were collected,
+    /// nothing to do with the race. The race keys on the *signature*; the slot
+    /// only drives eviction and the sanity bound, so a plausible sequence keeps
+    /// those tests measuring what they claim to.
+    ///
+    /// The rejected-slot behaviour is not swept under the rug — see
+    /// [`a_corpus_with_implausible_slot_jumps_still_dedups`].
     slot: u64,
+    /// The slot this transaction actually decoded from.
+    capture_slot: u64,
     tx: DecodedTransaction,
 }
 
@@ -93,12 +109,19 @@ fn real_transactions() -> Vec<RealTx> {
             for tx in result.transactions {
                 if seen.insert(tx.signature.clone()) {
                     out.push(RealTx {
-                        slot: result.slot,
+                        // Filled in below, once the corpus order is final.
+                        slot: 0,
+                        capture_slot: result.slot,
                         tx,
                     });
                 }
             }
         }
+    }
+    // A plausible, monotonic sequence — one slot per transaction. See the field
+    // docs on `RealTx::slot` for why the capture slots are not used here.
+    for (i, r) in out.iter_mut().enumerate() {
+        r.slot = 300_000_000 + i as u64;
     }
     assert!(
         out.len() >= 30,
@@ -332,6 +355,241 @@ fn an_inversion_over_real_transactions_is_counted_not_hidden() {
         shred.duplicate_delta_mean_us, 0,
         "inversions must be excluded from dup_mean, not clamped into it"
     );
+}
+
+/// Which of the four contest shapes a transaction is put through.
+///
+/// The two sweep tests above are all-or-nothing by construction: one arm is
+/// called first for every transaction, so "145/145" says nothing except that
+/// the ordering was honoured. This partition makes both arms win *and* lose
+/// inside a single run, with and without an inversion, so the counters have to
+/// decompose correctly rather than merely add up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Contest {
+    /// Shred reaches the gate first and was stamped earlier — an honest win.
+    ShredWins,
+    /// Tx-ready reaches the gate first and was stamped earlier — an honest win.
+    TxReadyWins,
+    /// Tx-ready reaches the gate first, but shred was stamped earlier on the
+    /// wire. Tx-ready is delivered anyway; the shred copy is an inversion.
+    TxReadyWinsByInversion,
+    /// Shred reaches the gate first, but tx-ready was stamped earlier on the
+    /// wire. Shred is delivered anyway; the tx-ready copy is an inversion.
+    ShredWinsByInversion,
+}
+
+impl Contest {
+    fn of(index: usize) -> Self {
+        match index % 4 {
+            0 => Contest::ShredWins,
+            1 => Contest::TxReadyWins,
+            2 => Contest::TxReadyWinsByInversion,
+            _ => Contest::ShredWinsByInversion,
+        }
+    }
+}
+
+/// The gap between the two arms' stamps in every contest, in nanoseconds.
+const GAP_NS: u64 = 4_000_000;
+const GAP_US: u64 = GAP_NS / 1_000;
+
+/// Both sources win some contests and lose others, in one run.
+///
+/// Every counter on the TX_RACE line is then checked against a ground truth the
+/// test constructed, not against itself:
+/// - who won each contest, and that the *winner's* stamp is what reached the
+///   consumer;
+/// - that the losses split into ordinary duplicates and inversions in exactly
+///   the proportions built in;
+/// - that `dup_mean` is computed over the ordinary duplicates only, so the
+///   inversions cannot quietly drag it toward zero.
+#[test]
+fn both_sources_win_some_contests_and_lose_others() {
+    let corpus = real_transactions();
+    let (ctx, race, mut rx, _g) = harness(&corpus);
+
+    // Ground truth, accumulated as the contests are staged.
+    let mut expect_shred_wins = 0u64;
+    let mut expect_tx_ready_wins = 0u64;
+    let mut expect_shred_inversions = 0u64;
+    let mut expect_tx_ready_inversions = 0u64;
+    // signature -> the stamp of the copy that should reach the consumer.
+    let mut expect_delivered_ns: HashMap<Bytes, u64> = HashMap::new();
+
+    for (i, r) in corpus.iter().enumerate() {
+        let t = 10_000_000 + i as u64 * 1_000_000;
+        let winner_ns = match Contest::of(i) {
+            Contest::ShredWins => {
+                deliver_as_shred(&ctx, r, t);
+                deliver_as_tx_ready(&ctx, r, t + GAP_NS);
+                expect_shred_wins += 1;
+                t
+            }
+            Contest::TxReadyWins => {
+                deliver_as_tx_ready(&ctx, r, t);
+                deliver_as_shred(&ctx, r, t + GAP_NS);
+                expect_tx_ready_wins += 1;
+                t
+            }
+            Contest::TxReadyWinsByInversion => {
+                // Delivered copy is the LATER one. This is the inversion the
+                // race cannot prevent — a send cannot be recalled — and must
+                // therefore report.
+                deliver_as_tx_ready(&ctx, r, t + GAP_NS);
+                deliver_as_shred(&ctx, r, t);
+                expect_tx_ready_wins += 1;
+                expect_shred_inversions += 1;
+                t + GAP_NS
+            }
+            Contest::ShredWinsByInversion => {
+                deliver_as_shred(&ctx, r, t + GAP_NS);
+                deliver_as_tx_ready(&ctx, r, t);
+                expect_shred_wins += 1;
+                expect_tx_ready_inversions += 1;
+                t + GAP_NS
+            }
+        };
+        expect_delivered_ns.insert(r.tx.signature.clone(), winner_ns);
+    }
+
+    let n = corpus.len() as u64;
+    // Guard against the partition degenerating into a sweep: if either side is
+    // tiny, the test is not exercising what its name claims.
+    assert!(
+        expect_shred_wins >= n / 4 && expect_tx_ready_wins >= n / 4,
+        "the contest split degenerated: shred={expect_shred_wins} tx_ready={expect_tx_ready_wins} of {n}"
+    );
+
+    // --- what the consumer actually received ---
+    let mut delivered: HashMap<Bytes, Arc<Transaction>> = HashMap::new();
+    while let Ok(tx) = rx.try_recv() {
+        assert!(
+            delivered
+                .insert(tx.signature.clone(), Arc::clone(&tx))
+                .is_none(),
+            "signature delivered twice"
+        );
+    }
+    assert_eq!(
+        delivered.len() as u64,
+        n,
+        "every transaction must reach the consumer exactly once"
+    );
+    for (sig, want_ns) in &expect_delivered_ns {
+        let got = delivered.get(sig).expect("signature must be delivered");
+        assert_eq!(
+            got.received_at_ns, *want_ns,
+            "the copy that reached the consumer is not the one that won the gate"
+        );
+    }
+
+    // --- what the race reported ---
+    let snap = race.snapshot();
+    let shred = &snap.sources[SRC_SLIPSTREAM];
+    let tx_ready = &snap.sources[SRC_TX_READY];
+
+    assert_eq!(shred.first, expect_shred_wins, "shred wins");
+    assert_eq!(tx_ready.first, expect_tx_ready_wins, "tx-ready wins");
+    assert_eq!(
+        shred.first + tx_ready.first,
+        n,
+        "every contest has one winner"
+    );
+    assert_eq!(
+        shred.duplicate + tx_ready.duplicate,
+        n,
+        "every contest has one loser"
+    );
+    // The loser of a contest is the other arm's winner count.
+    assert_eq!(shred.duplicate, expect_tx_ready_wins);
+    assert_eq!(tx_ready.duplicate, expect_shred_wins);
+
+    assert_eq!(
+        shred.earlier_but_lost, expect_shred_inversions,
+        "shred inversions"
+    );
+    assert_eq!(
+        tx_ready.earlier_but_lost, expect_tx_ready_inversions,
+        "tx-ready inversions"
+    );
+    assert_eq!(shred.earlier_but_lost_mean_us, GAP_US);
+    assert_eq!(tx_ready.earlier_but_lost_mean_us, GAP_US);
+
+    // Every loss carries the same gap, so both means must be that gap — the
+    // point being that the inversions are EXCLUDED from this average rather
+    // than folded in as zeroes, which would drag it below GAP_US.
+    assert_eq!(
+        shred.duplicate_delta_mean_us, GAP_US,
+        "dup_mean must average the ordinary duplicates only"
+    );
+    assert_eq!(tx_ready.duplicate_delta_mean_us, GAP_US);
+    assert_eq!(shred.duplicate_delta_max_us, GAP_US);
+    assert_eq!(tx_ready.duplicate_delta_max_us, GAP_US);
+
+    // Both arms presented every transaction, so no win was a walkover.
+    assert_eq!(shred.uncontested, 0);
+    assert_eq!(tx_ready.uncontested, 0);
+    assert_eq!(snap.malformed_signatures, 0);
+    assert_eq!(snap.cross_slot_repeats, 0);
+    assert_eq!(shred.rejected_slots + tx_ready.rejected_slots, 0);
+}
+
+/// A slot the sanity bound rejects must NOT make the caller bypass the race.
+///
+/// Driven with the fixtures' real capture slots, which jump by 26 M and 75 M
+/// between the three unrelated captures — far past `MAX_SLOT_JUMP`. Every
+/// presentation after the first capture is therefore pinned to the current
+/// highest and counted as a rejected slot.
+///
+/// That is the stress case `sanitize_slot`'s comment promises to survive: the
+/// race key is the signature, which a wrong slot does not touch, so dedup must
+/// still be exact. Bypassing the race on a bad slot instead would let both arms
+/// deliver the same transaction — the one thing the type exists to prevent.
+#[test]
+fn a_corpus_with_implausible_slot_jumps_still_dedups() {
+    let corpus: Vec<RealTx> = real_transactions()
+        .into_iter()
+        .map(|r| RealTx {
+            slot: r.capture_slot,
+            ..r
+        })
+        .collect();
+    let n = corpus.len() as u64;
+    let (ctx, race, mut rx, _g) = harness(&corpus);
+
+    for (i, r) in corpus.iter().enumerate() {
+        let t = 10_000_000 + i as u64 * 1_000_000;
+        deliver_as_shred(&ctx, r, t);
+        deliver_as_tx_ready(&ctx, r, t + GAP_NS);
+    }
+
+    let snap = race.snapshot();
+    let rejected =
+        snap.sources[SRC_SLIPSTREAM].rejected_slots + snap.sources[SRC_TX_READY].rejected_slots;
+    assert!(
+        rejected > 0,
+        "the fixtures no longer jump past MAX_SLOT_JUMP — this test has stopped \
+         exercising the sanity bound and should be rebuilt on a corpus that does"
+    );
+
+    // The counter fired, and dedup was unaffected by it.
+    assert_eq!(
+        snap.sources[SRC_SLIPSTREAM].first, n,
+        "shred still won each"
+    );
+    assert_eq!(
+        snap.sources[SRC_TX_READY].duplicate, n,
+        "tx-ready still lost each"
+    );
+
+    let mut seen: HashSet<Bytes> = HashSet::new();
+    while let Ok(tx) = rx.try_recv() {
+        assert!(
+            seen.insert(tx.signature.clone()),
+            "a rejected slot must not cause a double delivery"
+        );
+    }
+    assert_eq!(seen.len() as u64, n, "no transaction may be lost either");
 }
 
 /// A win that reached nobody must not burn the signature: with zero receivers
