@@ -1,17 +1,19 @@
 //! Optional first-arrival dedup for racing multiple shred sources.
+//!
+//! The race itself — sharding, eviction, the per-source counters — lives in
+//! [`crate::race_core`]. What is specific to shreds and stays here: parsing a
+//! packet into a race key, and the payload fingerprint that turns "these two
+//! copies of an immutable shred disagree" from detectable into diagnosable.
 
 use std::{
     hash::{Hash, Hasher},
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
-use ahash::{AHashMap, AHasher};
+use ahash::AHasher;
 use solana_slipstream_decoder::{ParsedShredHeader, parse_shred_header};
 
-const SHARDS: usize = 64;
+use crate::race_core::{FirstArrivalRace, Outcome, RaceKey, SHARDS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ShredRaceKey {
@@ -43,9 +45,11 @@ impl ShredRaceKey {
             }),
         }
     }
+}
 
+impl RaceKey for ShredRaceKey {
     #[inline]
-    fn shard(self) -> usize {
+    fn shard(&self) -> usize {
         ((self.slot as usize)
             ^ (self.index as usize)
             ^ (self.position as usize)
@@ -96,46 +100,17 @@ impl PacketFingerprint {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct FirstArrival {
-    arrival_ns: u64,
-    fingerprint: PacketFingerprint,
-}
-
-#[derive(Debug)]
-struct SourceRaceStats {
-    first: AtomicU64,
-    duplicate: AtomicU64,
-    mismatch: AtomicU64,
-    /// Which region of a mismatching duplicate differs. A shred is immutable,
-    /// so two honest copies cannot differ at all — these say which half to
-    /// look at when they do.
-    mismatch_head: AtomicU64,
-    mismatch_tail: AtomicU64,
-    mismatch_len: AtomicU64,
-    duplicate_delta_sum_us: AtomicU64,
-    duplicate_delta_max_us: AtomicU64,
-}
-
-impl SourceRaceStats {
-    fn new() -> Self {
-        Self {
-            first: AtomicU64::new(0),
-            duplicate: AtomicU64::new(0),
-            mismatch: AtomicU64::new(0),
-            mismatch_head: AtomicU64::new(0),
-            mismatch_tail: AtomicU64::new(0),
-            mismatch_len: AtomicU64::new(0),
-            duplicate_delta_sum_us: AtomicU64::new(0),
-            duplicate_delta_max_us: AtomicU64::new(0),
-        }
-    }
-}
-
+/// The shred-only half of the per-source counters. Everything else — first,
+/// duplicate, the deltas — comes from the shared core.
+///
+/// A shred is immutable, so two honest copies cannot differ at all. When they
+/// do, these say which half to look at.
 #[derive(Debug, Default)]
-struct RaceShard {
-    seen: AHashMap<ShredRaceKey, FirstArrival>,
-    retained_min_slot: u64,
+struct MismatchStats {
+    total: AtomicU64,
+    head: AtomicU64,
+    tail: AtomicU64,
+    len: AtomicU64,
 }
 
 /// Shared first-arrival deduper for multiple listeners racing the same shreds.
@@ -146,10 +121,8 @@ struct RaceShard {
 /// and the source's `mismatch` counter is incremented.
 #[derive(Debug)]
 pub struct ShredRaceTracker {
-    shards: Vec<Mutex<RaceShard>>,
-    stats: Vec<SourceRaceStats>,
-    highest_slot: AtomicU64,
-    slot_retention: u64,
+    race: FirstArrivalRace<ShredRaceKey, PacketFingerprint>,
+    mismatch: Vec<MismatchStats>,
     full_packet_hash: bool,
 }
 
@@ -163,17 +136,11 @@ impl ShredRaceTracker {
         slot_retention: u64,
         full_packet_hash: bool,
     ) -> Self {
-        let shards = (0..SHARDS)
-            .map(|_| Mutex::new(RaceShard::default()))
-            .collect();
-        let stats = (0..num_sources.max(1))
-            .map(|_| SourceRaceStats::new())
-            .collect();
         Self {
-            shards,
-            stats,
-            highest_slot: AtomicU64::new(0),
-            slot_retention: slot_retention.max(1),
+            race: FirstArrivalRace::new(num_sources, slot_retention),
+            mismatch: (0..num_sources.max(1))
+                .map(|_| MismatchStats::default())
+                .collect(),
             full_packet_hash,
         }
     }
@@ -185,93 +152,58 @@ impl ShredRaceTracker {
         let Some(key) = ShredRaceKey::from_packet(packet) else {
             return true;
         };
-        let source_id = source_id.min(self.stats.len().saturating_sub(1));
         let fingerprint = PacketFingerprint::new(packet, self.full_packet_hash);
 
-        let prev_highest = self.highest_slot.fetch_max(key.slot, Ordering::Relaxed);
-        let highest = prev_highest.max(key.slot);
-        let min_slot = highest.saturating_sub(self.slot_retention);
-
-        let mut shard = self.shards[key.shard()]
-            .lock()
-            .expect("shred race shard mutex poisoned");
-        if min_slot > shard.retained_min_slot {
-            shard.seen.retain(|k, _| k.slot >= min_slot);
-            shard.retained_min_slot = min_slot;
-        }
-
-        match shard.seen.entry(key) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(FirstArrival {
-                    arrival_ns,
-                    fingerprint,
-                });
-                self.stats[source_id].first.fetch_add(1, Ordering::Relaxed);
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                let first = *entry.get();
-                let delta_us = arrival_ns.saturating_sub(first.arrival_ns) / 1_000;
-                let stats = &self.stats[source_id];
-                stats.duplicate.fetch_add(1, Ordering::Relaxed);
-                if first.fingerprint != fingerprint {
-                    stats.mismatch.fetch_add(1, Ordering::Relaxed);
-                    if first.fingerprint.len != fingerprint.len {
-                        stats.mismatch_len.fetch_add(1, Ordering::Relaxed);
+        match self
+            .race
+            .observe(source_id, key, key.slot, arrival_ns, fingerprint)
+        {
+            Outcome::First => true,
+            Outcome::Duplicate { winner_extra, .. } => {
+                if winner_extra != fingerprint {
+                    // Clamped the same way the core clamps, so a caller passing
+                    // an out-of-range id lands in one bucket, not two.
+                    let stats =
+                        &self.mismatch[source_id.min(self.mismatch.len().saturating_sub(1))];
+                    stats.total.fetch_add(1, Ordering::Relaxed);
+                    if winner_extra.len != fingerprint.len {
+                        stats.len.fetch_add(1, Ordering::Relaxed);
                     }
-                    if first.fingerprint.head != fingerprint.head {
-                        stats.mismatch_head.fetch_add(1, Ordering::Relaxed);
+                    if winner_extra.head != fingerprint.head {
+                        stats.head.fetch_add(1, Ordering::Relaxed);
                     }
-                    if first.fingerprint.tail != fingerprint.tail {
-                        stats.mismatch_tail.fetch_add(1, Ordering::Relaxed);
+                    if winner_extra.tail != fingerprint.tail {
+                        stats.tail.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                stats
-                    .duplicate_delta_sum_us
-                    .fetch_add(delta_us, Ordering::Relaxed);
-                stats
-                    .duplicate_delta_max_us
-                    .fetch_max(delta_us, Ordering::Relaxed);
                 false
             }
         }
     }
 
     pub fn snapshot(&self) -> RaceSnapshot {
-        let tracked_shreds = self
-            .shards
-            .iter()
-            .map(|shard| {
-                shard
-                    .lock()
-                    .expect("shred race shard mutex poisoned")
-                    .seen
-                    .len()
-            })
-            .sum();
         let sources = self
-            .stats
+            .mismatch
             .iter()
             .enumerate()
-            .map(|(source_id, stats)| {
-                let duplicate = stats.duplicate.load(Ordering::Relaxed);
-                let delta_sum = stats.duplicate_delta_sum_us.load(Ordering::Relaxed);
+            .map(|(source_id, mm)| {
+                let s = self.race.source_stats(source_id);
                 RaceSourceSnapshot {
                     source_id,
-                    first: stats.first.load(Ordering::Relaxed),
-                    duplicate,
-                    mismatch: stats.mismatch.load(Ordering::Relaxed),
-                    mismatch_head: stats.mismatch_head.load(Ordering::Relaxed),
-                    mismatch_tail: stats.mismatch_tail.load(Ordering::Relaxed),
-                    mismatch_len: stats.mismatch_len.load(Ordering::Relaxed),
-                    duplicate_delta_mean_us: delta_sum.checked_div(duplicate).unwrap_or(0),
-                    duplicate_delta_max_us: stats.duplicate_delta_max_us.load(Ordering::Relaxed),
+                    first: s.first,
+                    duplicate: s.duplicate,
+                    mismatch: mm.total.load(Ordering::Relaxed),
+                    mismatch_head: mm.head.load(Ordering::Relaxed),
+                    mismatch_tail: mm.tail.load(Ordering::Relaxed),
+                    mismatch_len: mm.len.load(Ordering::Relaxed),
+                    duplicate_delta_mean_us: s.duplicate_delta_mean_us,
+                    duplicate_delta_max_us: s.duplicate_delta_max_us,
                 }
             })
             .collect();
         RaceSnapshot {
-            tracked_shreds,
-            highest_slot: self.highest_slot.load(Ordering::Relaxed),
+            tracked_shreds: self.race.tracked(),
+            highest_slot: self.race.highest_slot(),
             sources,
         }
     }

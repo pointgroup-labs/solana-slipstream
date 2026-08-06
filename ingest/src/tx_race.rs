@@ -1,4 +1,4 @@
-//! Signature-keyed first-arrival dedup for racing decoded-transaction sources.
+//! Signature-keyed first-arrival race for decoded-transaction sources.
 //!
 //! The shred-level [`ShredRaceTracker`](crate::race::ShredRaceTracker) races raw
 //! packets by `(slot, kind, index, position)`. Sources that deliver *already
@@ -6,66 +6,55 @@
 //! therefore no shared shred identity — their only common ground with the shred
 //! pipeline is the **transaction signature**. This tracker races on that.
 //!
-//! Semantics mirror the shred race: the first source to deliver a signature wins
-//! and forwards; later copies are dropped and counted with their delay from the
-//! winning copy. Unlike the shred race there is no payload fingerprint — a
-//! signature already pins the transaction bytes, so a "mismatch" is not a
-//! meaningful concept here.
+//! The machinery is [`crate::race_core`]; this module is the signature key and
+//! the delivery verdict on top of it.
+//!
+//! # Winning is not delivering
+//!
+//! [`TxRaceTracker::gate`] answers "may I deliver this copy", which is not the
+//! same question as "did you win". A win that lands while no subscriber is
+//! attached reaches nobody, and burning the signature there would refuse the
+//! other source's copy too — the transaction would be lost by both arms. So the
+//! winner only *claims* delivery, and the claim is confirmed by
+//! [`TxRaceTracker::confirm_delivered`] once the send actually succeeded. Until
+//! then a later copy may take it.
 
-use std::{
-    collections::hash_map::Entry,
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use ahash::AHashMap;
-
-const SHARDS: usize = 64;
+use crate::race_core::{FirstArrivalRace, Outcome, RaceKey, SHARDS};
 
 /// A 64-byte transaction signature. `Copy`, so it lives inline in the map.
-type SigKey = [u8; 64];
+pub type SigKey = [u8; 64];
 
-#[derive(Debug, Clone, Copy)]
-struct TxFirstArrival {
-    arrival_ns: u64,
-    /// Retained so a shard can evict old signatures once slots advance.
-    slot: u64,
-}
+/// ed25519 signatures are effectively uniform, so the leading 8 bytes give a
+/// well-distributed shard index without hashing the whole key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TxRaceKey(pub SigKey);
 
-#[derive(Debug)]
-struct SourceTxStats {
-    first: AtomicU64,
-    duplicate: AtomicU64,
-    duplicate_delta_sum_us: AtomicU64,
-    duplicate_delta_max_us: AtomicU64,
-}
-
-impl SourceTxStats {
-    fn new() -> Self {
-        Self {
-            first: AtomicU64::new(0),
-            duplicate: AtomicU64::new(0),
-            duplicate_delta_sum_us: AtomicU64::new(0),
-            duplicate_delta_max_us: AtomicU64::new(0),
-        }
+impl RaceKey for TxRaceKey {
+    #[inline]
+    fn shard(&self) -> usize {
+        (u64::from_le_bytes([
+            self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], self.0[6], self.0[7],
+        ]) as usize)
+            & (SHARDS - 1)
     }
 }
 
-#[derive(Debug, Default)]
-struct TxRaceShard {
-    seen: AHashMap<SigKey, TxFirstArrival>,
-    retained_min_slot: u64,
+/// What the caller must do with this copy of a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxRaceVerdict {
+    /// Deliver it. Call [`confirm_delivered`](TxRaceTracker::confirm_delivered)
+    /// once it actually reached a subscriber.
+    Deliver,
+    /// Another source already delivered this signature. Drop it.
+    Suppress,
 }
 
-/// Shared first-arrival deduper for multiple sources racing the same decoded
+/// Shared first-arrival race for multiple sources presenting the same decoded
 /// transactions, keyed by signature.
 ///
-/// The first source to deliver a signature wins and forwards; later copies are
-/// dropped at the emit boundary and counted with their delay from the winning
-/// copy. Slots older than `highest_slot - slot_retention` are evicted to bound
-/// memory.
+/// Slots older than `highest_slot - slot_retention` are evicted to bound memory.
 ///
 /// # Clock
 ///
@@ -75,120 +64,85 @@ struct TxRaceShard {
 /// monotonic `Instant`, or the recorded deltas are meaningless.
 #[derive(Debug)]
 pub struct TxRaceTracker {
-    shards: Vec<Mutex<TxRaceShard>>,
-    stats: Vec<SourceTxStats>,
-    highest_slot: AtomicU64,
-    slot_retention: u64,
+    race: FirstArrivalRace<TxRaceKey, ()>,
+    /// Signatures that were not 64 bytes. Non-zero means a peer disagrees with
+    /// us about the wire format; see [`Self::gate`].
+    malformed_signatures: AtomicU64,
 }
 
 impl TxRaceTracker {
     pub fn new(num_sources: usize, slot_retention: u64) -> Self {
-        let shards = (0..SHARDS)
-            .map(|_| Mutex::new(TxRaceShard::default()))
-            .collect();
-        let stats = (0..num_sources.max(1))
-            .map(|_| SourceTxStats::new())
-            .collect();
         Self {
-            shards,
-            stats,
-            highest_slot: AtomicU64::new(0),
-            slot_retention: slot_retention.max(1),
+            race: FirstArrivalRace::new(num_sources, slot_retention),
+            malformed_signatures: AtomicU64::new(0),
         }
     }
 
-    /// Returns true if this is the first observed copy of `signature` and should
-    /// be forwarded to subscribers. A signature that is not exactly 64 bytes
-    /// cannot be raced and is always forwarded (the caller still applies its own
-    /// filtering downstream).
+    /// Race one copy of a transaction.
+    ///
+    /// A signature that is not exactly 64 bytes is rejected outright rather than
+    /// forwarded unraced: the shred path derives its signature from the
+    /// transaction body, so a differently-shaped signature can only come from a
+    /// peer that disagrees with us about the wire format. Letting it through
+    /// would deliver a `Transaction` whose `signature` does not match its own
+    /// `data`, and would disable dedup for that transaction entirely.
     #[inline]
-    pub fn should_forward_tx(
+    pub fn gate(
         &self,
         source_id: usize,
         signature: &[u8],
         slot: u64,
         arrival_ns: u64,
-    ) -> bool {
+    ) -> TxRaceVerdict {
         let Ok(key) = <SigKey>::try_from(signature) else {
-            return true;
+            self.malformed_signatures.fetch_add(1, Ordering::Relaxed);
+            return TxRaceVerdict::Suppress;
         };
-        let source_id = source_id.min(self.stats.len().saturating_sub(1));
-
-        let prev_highest = self.highest_slot.fetch_max(slot, Ordering::Relaxed);
-        let highest = prev_highest.max(slot);
-        let min_slot = highest.saturating_sub(self.slot_retention);
-
-        let mut shard = self.shards[Self::shard_of(&key)]
-            .lock()
-            .expect("tx race shard mutex poisoned");
-        if min_slot > shard.retained_min_slot {
-            shard.seen.retain(|_, v| v.slot >= min_slot);
-            shard.retained_min_slot = min_slot;
-        }
-
-        match shard.seen.entry(key) {
-            Entry::Vacant(entry) => {
-                entry.insert(TxFirstArrival { arrival_ns, slot });
-                self.stats[source_id].first.fetch_add(1, Ordering::Relaxed);
-                true
-            }
-            Entry::Occupied(entry) => {
-                let first = *entry.get();
-                let delta_us = arrival_ns.saturating_sub(first.arrival_ns) / 1_000;
-                let stats = &self.stats[source_id];
-                stats.duplicate.fetch_add(1, Ordering::Relaxed);
-                stats
-                    .duplicate_delta_sum_us
-                    .fetch_add(delta_us, Ordering::Relaxed);
-                stats
-                    .duplicate_delta_max_us
-                    .fetch_max(delta_us, Ordering::Relaxed);
-                false
+        let key = TxRaceKey(key);
+        match self.race.observe(source_id, key, slot, arrival_ns, ()) {
+            Outcome::First => TxRaceVerdict::Deliver,
+            // The winner may have won during a zero-receiver window and never
+            // reached anyone. Only a still-undelivered signature is up for grabs.
+            Outcome::Duplicate { .. } => {
+                if self.race.claim_delivery(key) {
+                    TxRaceVerdict::Deliver
+                } else {
+                    TxRaceVerdict::Suppress
+                }
             }
         }
     }
 
-    /// ed25519 signatures are effectively uniform, so the leading 8 bytes give a
-    /// well-distributed shard index without hashing the whole key.
+    /// Record that this signature actually reached a subscriber, so later copies
+    /// are suppressed rather than re-delivered.
     #[inline]
-    fn shard_of(key: &SigKey) -> usize {
-        (u64::from_le_bytes([
-            key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
-        ]) as usize)
-            & (SHARDS - 1)
+    pub fn confirm_delivered(&self, signature: &[u8]) {
+        if let Ok(key) = <SigKey>::try_from(signature) {
+            self.race.mark_delivered(TxRaceKey(key));
+        }
     }
 
     pub fn snapshot(&self) -> TxRaceSnapshot {
-        let tracked_txs = self
-            .shards
-            .iter()
-            .map(|shard| {
-                shard
-                    .lock()
-                    .expect("tx race shard mutex poisoned")
-                    .seen
-                    .len()
-            })
-            .sum();
-        let sources = self
-            .stats
-            .iter()
-            .enumerate()
-            .map(|(source_id, stats)| {
-                let duplicate = stats.duplicate.load(Ordering::Relaxed);
-                let delta_sum = stats.duplicate_delta_sum_us.load(Ordering::Relaxed);
+        let sources = (0..self.race.num_sources())
+            .map(|source_id| {
+                let s = self.race.source_stats(source_id);
                 TxRaceSourceSnapshot {
                     source_id,
-                    first: stats.first.load(Ordering::Relaxed),
-                    duplicate,
-                    duplicate_delta_mean_us: delta_sum.checked_div(duplicate).unwrap_or(0),
-                    duplicate_delta_max_us: stats.duplicate_delta_max_us.load(Ordering::Relaxed),
+                    first: s.first,
+                    uncontested: s.uncontested,
+                    duplicate: s.duplicate,
+                    duplicate_delta_mean_us: s.duplicate_delta_mean_us,
+                    duplicate_delta_max_us: s.duplicate_delta_max_us,
+                    earlier_but_lost: s.earlier_but_lost,
+                    earlier_but_lost_mean_us: s.earlier_but_lost_mean_us,
+                    rejected_slots: s.rejected_slots,
                 }
             })
             .collect();
         TxRaceSnapshot {
-            tracked_txs,
-            highest_slot: self.highest_slot.load(Ordering::Relaxed),
+            tracked_txs: self.race.tracked(),
+            highest_slot: self.race.highest_slot(),
+            malformed_signatures: self.malformed_signatures.load(Ordering::Relaxed),
             sources,
         }
     }
@@ -198,16 +152,28 @@ impl TxRaceTracker {
 pub struct TxRaceSnapshot {
     pub tracked_txs: usize,
     pub highest_slot: u64,
+    /// Non-zero only when a peer is feeding garbage. Investigate before trusting
+    /// any other number on the line.
+    pub malformed_signatures: u64,
     pub sources: Vec<TxRaceSourceSnapshot>,
 }
 
 #[derive(Debug, Clone)]
 pub struct TxRaceSourceSnapshot {
     pub source_id: usize,
+    /// Wins, including walkovers. `first - uncontested` is the head-to-head number.
     pub first: u64,
+    /// Wins no other source ever contested.
+    pub uncontested: u64,
     pub duplicate: u64,
+    /// Excludes inversions rather than clamping them to zero, so it is
+    /// comparable across sources.
     pub duplicate_delta_mean_us: u64,
     pub duplicate_delta_max_us: u64,
+    /// Losses where this source's own stamp was *earlier* than the winner's.
+    pub earlier_but_lost: u64,
+    pub earlier_but_lost_mean_us: u64,
+    pub rejected_slots: u64,
 }
 
 #[cfg(test)]
@@ -222,8 +188,9 @@ mod tests {
     fn first_source_wins_and_later_copy_is_dropped() {
         let race = TxRaceTracker::new(2, 32);
         let s = sig(7);
-        assert!(race.should_forward_tx(0, &s, 10, 1_000));
-        assert!(!race.should_forward_tx(1, &s, 10, 6_000));
+        assert_eq!(race.gate(0, &s, 10, 1_000), TxRaceVerdict::Deliver);
+        race.confirm_delivered(&s);
+        assert_eq!(race.gate(1, &s, 10, 6_000), TxRaceVerdict::Suppress);
 
         let snap = race.snapshot();
         assert_eq!(snap.sources[0].first, 1);
@@ -236,8 +203,8 @@ mod tests {
     #[test]
     fn distinct_signatures_are_independent() {
         let race = TxRaceTracker::new(2, 32);
-        assert!(race.should_forward_tx(0, &sig(1), 10, 1_000));
-        assert!(race.should_forward_tx(1, &sig(2), 10, 1_000));
+        assert_eq!(race.gate(0, &sig(1), 10, 1_000), TxRaceVerdict::Deliver);
+        assert_eq!(race.gate(1, &sig(2), 10, 1_000), TxRaceVerdict::Deliver);
 
         let snap = race.snapshot();
         assert_eq!(snap.sources[0].first, 1);
@@ -251,9 +218,9 @@ mod tests {
         let race = TxRaceTracker::new(1, 2);
         // slot 10 recorded, then slot 13 advances highest past retention, so the
         // slot-10 signature is evicted and its re-arrival counts as a fresh win.
-        assert!(race.should_forward_tx(0, &sig(1), 10, 1_000));
-        assert!(race.should_forward_tx(0, &sig(2), 13, 2_000));
-        assert!(race.should_forward_tx(0, &sig(1), 10, 3_000));
+        assert_eq!(race.gate(0, &sig(1), 10, 1_000), TxRaceVerdict::Deliver);
+        assert_eq!(race.gate(0, &sig(2), 13, 2_000), TxRaceVerdict::Deliver);
+        assert_eq!(race.gate(0, &sig(1), 10, 3_000), TxRaceVerdict::Deliver);
 
         let snap = race.snapshot();
         assert_eq!(snap.sources[0].first, 3);
@@ -261,19 +228,91 @@ mod tests {
     }
 
     #[test]
-    fn malformed_signature_is_forwarded() {
-        let race = TxRaceTracker::new(1, 32);
-        let short = [1u8; 32];
-        assert!(race.should_forward_tx(0, &short, 10, 1_000));
-        // Nothing was tracked, so no source was credited.
-        assert_eq!(race.snapshot().tracked_txs, 0);
-    }
-
-    #[test]
     fn source_id_is_clamped() {
         let race = TxRaceTracker::new(2, 32);
         // An out-of-range source_id must not panic; it clamps to the last slot.
-        assert!(race.should_forward_tx(9, &sig(1), 10, 1_000));
+        assert_eq!(race.gate(9, &sig(1), 10, 1_000), TxRaceVerdict::Deliver);
         assert_eq!(race.snapshot().sources[1].first, 1);
+    }
+
+    #[test]
+    fn malformed_signature_is_rejected_not_forwarded() {
+        let race = TxRaceTracker::new(1, 32);
+        let short = [1u8; 32];
+        assert_eq!(race.gate(0, &short, 10, 1_000), TxRaceVerdict::Suppress);
+        assert_eq!(race.snapshot().tracked_txs, 0);
+        assert_eq!(race.snapshot().malformed_signatures, 1);
+    }
+
+    #[test]
+    fn a_win_that_never_delivered_lets_the_next_source_deliver() {
+        let race = TxRaceTracker::new(2, 32);
+        let s = sig(7);
+        // src0 wins but never confirms delivery (no subscriber at that instant).
+        assert_eq!(race.gate(0, &s, 10, 1_000), TxRaceVerdict::Deliver);
+        // src1's copy is still a duplicate for stats, but it may deliver.
+        assert_eq!(race.gate(1, &s, 10, 2_000), TxRaceVerdict::Deliver);
+        assert_eq!(race.snapshot().sources[1].duplicate, 1);
+    }
+
+    #[test]
+    fn a_delivered_win_suppresses_every_later_copy() {
+        let race = TxRaceTracker::new(2, 32);
+        let s = sig(7);
+        assert_eq!(race.gate(0, &s, 10, 1_000), TxRaceVerdict::Deliver);
+        race.confirm_delivered(&s);
+        assert_eq!(race.gate(1, &s, 10, 2_000), TxRaceVerdict::Suppress);
+    }
+
+    #[test]
+    fn an_earlier_stamp_that_lost_is_counted_not_hidden() {
+        let race = TxRaceTracker::new(2, 32);
+        let s = sig(7);
+        // src1 reaches the gate first but was stamped 3ms LATER on the wire.
+        assert_eq!(race.gate(1, &s, 10, 5_000_000), TxRaceVerdict::Deliver);
+        race.confirm_delivered(&s);
+        // src0 was stamped earlier and still lost.
+        assert_eq!(race.gate(0, &s, 10, 2_000_000), TxRaceVerdict::Suppress);
+
+        let snap = race.snapshot();
+        assert_eq!(snap.sources[0].earlier_but_lost, 1);
+        assert_eq!(snap.sources[0].earlier_but_lost_mean_us, 3_000);
+        // The old code clamped this to 0 and printed dup_mean=0us.
+        assert_eq!(snap.sources[0].duplicate_delta_mean_us, 0);
+    }
+
+    #[test]
+    fn an_implausible_slot_is_rejected_and_does_not_move_the_window() {
+        let race = TxRaceTracker::new(2, 32);
+        assert_eq!(
+            race.gate(0, &sig(1), 300_000_000, 1_000),
+            TxRaceVerdict::Deliver
+        );
+        // A garbage slot must neither be tracked nor poison the watermark.
+        assert_eq!(
+            race.gate(1, &sig(2), u64::MAX, 2_000),
+            TxRaceVerdict::Deliver
+        );
+        assert_eq!(race.snapshot().sources[1].rejected_slots, 1);
+        // The real slot is still the highest, so eviction still works normally.
+        assert_eq!(race.snapshot().highest_slot, 300_000_000);
+    }
+
+    /// A walkover is not a head-to-head win. Without this split, `first` on the
+    /// shred arm is dominated by transactions no tx-ready source was ever
+    /// offered, and reads as a ~100 % win rate that means nothing.
+    #[test]
+    fn an_uncontested_win_is_separated_from_a_contested_one() {
+        let race = TxRaceTracker::new(2, 32);
+        assert_eq!(race.gate(0, &sig(1), 10, 1_000), TxRaceVerdict::Deliver);
+        race.confirm_delivered(&sig(1));
+        assert_eq!(race.gate(0, &sig(2), 10, 1_000), TxRaceVerdict::Deliver);
+        race.confirm_delivered(&sig(2));
+        // Only sig(1) is ever contested.
+        assert_eq!(race.gate(1, &sig(1), 10, 2_000), TxRaceVerdict::Suppress);
+
+        let snap = race.snapshot();
+        assert_eq!(snap.sources[0].first, 2);
+        assert_eq!(snap.sources[0].uncontested, 1, "sig(2) was a walkover");
     }
 }

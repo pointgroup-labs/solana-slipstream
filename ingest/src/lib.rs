@@ -7,6 +7,7 @@
 pub mod listener;
 pub mod listener_metrics;
 pub mod race;
+pub mod race_core;
 pub mod retransmit;
 pub mod tx_race;
 
@@ -28,4 +29,4 @@ pub use xdp_loader::XdpShredRedirect;
 pub use race::{RaceSnapshot, RaceSourceSnapshot, ShredRaceTracker};
 pub use retransmit::{RetransmitSnapshot, ShredRetransmitter};
 pub use solana_slipstream_decoder::LatencyTracker;
-pub use tx_race::{TxRaceSnapshot, TxRaceSourceSnapshot, TxRaceTracker};
+pub use tx_race::{TxRaceSnapshot, TxRaceSourceSnapshot, TxRaceTracker, TxRaceVerdict};
