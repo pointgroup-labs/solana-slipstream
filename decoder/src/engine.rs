@@ -11,7 +11,7 @@ use bytes::{Bytes, BytesMut};
 use log::{debug, info, trace};
 use solana_sdk::clock::Slot;
 
-use super::types::{DecodeResult, DecodedTransaction, RawDecodeResult};
+use super::types::{DecodePath, DecodeResult, DecodedTransaction, RawDecodeResult};
 use crate::{
     batch::{self, BatchMetrics},
     fec::{FecMetrics, FecSet, FecSetId, ReedSolomonCache, parse_coding_shred},
@@ -477,7 +477,12 @@ pub struct ShredDecoder {
     /// re-emitted no matter which path later decodes the set. Evicted with the slot.
     emitted_sigs: AHashMap<Slot, AHashSet<Bytes>>,
     slot_decode_stats: AHashMap<Slot, SlotDecodeStats>,
-    slot_fec_sets_seen: AHashMap<Slot, AHashSet<u32>>,
+    /// Per slot, the arrival stamp of the FIRST shred seen for each FEC set —
+    /// data or coding, whichever came first. Doubles as the `fec_sets_seen`
+    /// dedup it started as, so it costs no lookup the hot path was not already
+    /// paying. `FecSet` itself cannot hold this: it is only constructed once a
+    /// *coding* shred defines the set, which is routinely not the first arrival.
+    slot_fec_sets_seen: AHashMap<Slot, AHashMap<u32, u64>>,
     /// Speculative prefix emit: deliver each tx the instant its bytes arrive, ahead of
     /// FEC-set/slot completion. On by default — replay proved dup_sigs=0 and zero loss
     /// vs the completion paths, recovering extra real txs from partial (never-completing)
@@ -568,12 +573,49 @@ impl ShredDecoder {
         &self.fec_metrics
     }
 
+    /// Slots the stream must have moved past before their stats are emitted.
+    ///
+    /// ~13 s at 400 ms slots: comfortably beyond the consumer's 10 s reporter
+    /// tick and beyond late FEC recovery, while still well inside the
+    /// `slot_lookback` window that retires the tracking itself.
+    pub const STATS_SETTLE_SLOTS: Slot = 32;
+
+    /// Drain the per-slot decode stats of slots that are **finished**.
+    ///
+    /// This used to `drain()` the whole map and `clear()` the FEC-seen dedup on
+    /// every call, which corrupted both halves of what it reports:
+    ///
+    /// * a slot still receiving shreds was emitted **partially**, so one slot
+    ///   became several rows each holding a fraction of its transactions — a
+    ///   consumer joining them against the block's real size read a complete
+    ///   slot as ~50 % decoded;
+    /// * clearing `slot_fec_sets_seen` let an already-counted FEC set be
+    ///   counted as *seen* again on the next tick while its success was not
+    ///   re-counted, so `fec_set_successes / fec_sets_seen` drifted downward
+    ///   with no loss behind it. Measured downstream at 82.7 %, entirely
+    ///   artefact.
+    ///
+    /// Now a slot leaves once, whole, and only after the stream is
+    /// [`Self::STATS_SETTLE_SLOTS`] past it — and its dedup entry is dropped
+    /// with it rather than by a blanket reset.
     pub fn drain_slot_decode_stats(&mut self) -> Vec<SlotDecodeStats> {
-        self.slot_fec_sets_seen.clear();
-        self.slot_decode_stats
-            .drain()
-            .map(|(_, stats)| stats)
-            .collect()
+        let cutoff = self.highest_slot_seen.saturating_sub(Self::STATS_SETTLE_SLOTS);
+        let settled: Vec<Slot> = self
+            .slot_decode_stats
+            .keys()
+            .copied()
+            .filter(|slot| *slot <= cutoff)
+            .collect();
+        let mut out = Vec::with_capacity(settled.len());
+        for slot in settled {
+            if let Some(stats) = self.slot_decode_stats.remove(&slot) {
+                out.push(stats);
+            }
+            // Per-slot, not a blanket clear: a live slot's set must stay
+            // deduped or its FEC sets are recounted on the next tick.
+            self.slot_fec_sets_seen.remove(&slot);
+        }
+        out
     }
 
     fn slot_stats_mut(&mut self, slot: Slot) -> &mut SlotDecodeStats {
@@ -594,15 +636,34 @@ impl ShredDecoder {
         }
     }
 
-    fn record_fec_set_seen(&mut self, slot: Slot, fec_set_index: u32) {
-        let inserted = self
+    /// First-arrival stamp is written only on the vacant branch, so it is the
+    /// FIRST shred of the set and never a later one.
+    fn record_fec_set_seen(&mut self, slot: Slot, fec_set_index: u32, arrival_ns: u64) {
+        let inserted = match self
             .slot_fec_sets_seen
             .entry(slot)
             .or_default()
-            .insert(fec_set_index);
+            .entry(fec_set_index)
+        {
+            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(arrival_ns);
+                true
+            }
+        };
         if inserted {
             self.slot_stats_mut(slot).fec_sets_seen += 1;
         }
+    }
+
+    /// Arrival of the first shred of `fec_id`. `None` once the slot's record has
+    /// been evicted (settled stats drain or slot cleanup), which is far past any
+    /// emit for it.
+    fn fec_set_first_seen(&self, fec_id: FecSetId) -> Option<u64> {
+        self.slot_fec_sets_seen
+            .get(&fec_id.slot)?
+            .get(&fec_id.fec_set_index)
+            .copied()
     }
 
     #[allow(dead_code)] // Public API for metrics consumers
@@ -916,7 +977,7 @@ impl ShredDecoder {
                 }
                 ParseResult::CodingShred(raw_data) => {
                     if self.fec_enabled {
-                        self.process_coding_shred_inner(raw_data);
+                        self.process_coding_shred_inner(raw_data, arrival);
                     } else {
                         self.metrics.coding_shreds_skipped += 1;
                     }
@@ -1037,7 +1098,7 @@ impl ShredDecoder {
         };
 
         self.slot_stats_mut(slot).data_shreds_seen += 1;
-        self.record_fec_set_seen(slot, fec_set_index);
+        self.record_fec_set_seen(slot, fec_set_index, now_ns);
 
         if self.fec_enabled {
             let fec_id = FecSetId {
@@ -1073,7 +1134,7 @@ impl ShredDecoder {
         }
     }
 
-    fn process_coding_shred_inner(&mut self, raw_data: Bytes) {
+    fn process_coding_shred_inner(&mut self, raw_data: Bytes, arrival_ns: u64) {
         let coding_info = match parse_coding_shred(raw_data) {
             Some(info) => info,
             None => {
@@ -1098,7 +1159,7 @@ impl ShredDecoder {
         };
 
         self.slot_stats_mut(coding_info.slot).coding_shreds_seen += 1;
-        self.record_fec_set_seen(coding_info.slot, coding_info.fec_set_index);
+        self.record_fec_set_seen(coding_info.slot, coding_info.fec_set_index, arrival_ns);
 
         let (fec_set, created) = match self.fec_sets.entry(fec_id) {
             std::collections::hash_map::Entry::Occupied(entry) => (entry.into_mut(), false),
@@ -1400,6 +1461,9 @@ impl ShredDecoder {
             slot,
             transactions,
             first_seen_ns,
+            path: DecodePath::FullSlot,
+            // A whole slot spans ~67 FEC sets; no single set's wait applies.
+            fec_first_seen_ns: None,
         })
     }
 
@@ -1669,6 +1733,8 @@ impl ShredDecoder {
             slot: fec_id.slot,
             transactions: new_txs,
             first_seen_ns: arrival_ns,
+            path: DecodePath::Speculative,
+            fec_first_seen_ns: self.fec_set_first_seen(fec_id),
         });
     }
 
@@ -1727,6 +1793,10 @@ impl ShredDecoder {
             slot,
             transactions: new_txs,
             first_seen_ns: arrival_ns,
+            path: DecodePath::SlotPrefix,
+            // The slot-wide prefix run crosses FEC-set boundaries, so no one
+            // set's first arrival describes it.
+            fec_first_seen_ns: None,
         });
         prefix_len
     }
@@ -1766,6 +1836,15 @@ impl ShredDecoder {
         // Was this set completed via Reed-Solomon recovery
         let used_fec_recovery = fec_set.was_recovered();
         let synthesized = fec_set.synthesized_mask();
+        // Read once: `first_seen_ns` below is the shred that made the set
+        // decodable, so on the recovery path everything between these two stamps
+        // is the wait that stamp excludes.
+        let fec_first_seen_ns = self.fec_set_first_seen(fec_id);
+        let path = if used_fec_recovery {
+            DecodePath::FecRecovery
+        } else {
+            DecodePath::FecSet
+        };
 
         self.metrics.fec_set_decode_attempts += 1;
         self.slot_stats_mut(fec_id.slot).fec_set_attempts += 1;
@@ -1972,6 +2051,8 @@ impl ShredDecoder {
                 slot: fec_id.slot,
                 transactions: emit_txs,
                 first_seen_ns,
+                path,
+                fec_first_seen_ns,
             });
         }
 
@@ -2087,11 +2168,11 @@ impl ShredDecoder {
         // Coarser than try_decode_fec_set's per-tx byte-range attribution — a join
         // only has the whole successor set's was_recovered() to go on, so a
         // recovery anywhere in that set blames every boundary tx from this join.
-        if self
+        let successor_recovered = self
             .fec_sets
             .get(&successor_id)
-            .is_some_and(|s| s.was_recovered())
-        {
+            .is_some_and(|s| s.was_recovered());
+        if successor_recovered {
             self.metrics.txs_from_fec_recovery += new_txs.len() as u64;
             self.metrics.txs_delivered_via_recovery += new_txs.len() as u64;
         } else {
@@ -2116,6 +2197,14 @@ impl ShredDecoder {
             slot: successor_id.slot,
             transactions: new_txs,
             first_seen_ns,
+            // Attributed to the successor set consumed at this hop, matching the
+            // recovery attribution above.
+            path: if successor_recovered {
+                DecodePath::CrossFecRecovery
+            } else {
+                DecodePath::CrossFec
+            },
+            fec_first_seen_ns: self.fec_set_first_seen(successor_id),
         });
 
         // CHAIN-of-3+: if the joined parse is still truncated, the spanning entry
@@ -2868,6 +2957,70 @@ pub fn extract_slot_shred_only(packet: &[u8]) -> Option<Slot> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A slot still receiving shreds must not be reported, and a finished one
+    /// must leave exactly once.
+    ///
+    /// The old drain took the whole map on every call, so a slot straddling a
+    /// consumer's tick was emitted in pieces — one block became several rows
+    /// each holding a fraction of its transactions. A consumer joining those
+    /// against the block's real size read a fully decoded slot as ~50 %.
+    #[test]
+    fn only_slots_the_stream_has_passed_are_drained() {
+        let mut decoder = ShredDecoder::new();
+        decoder.slot_stats_mut(100).decoded_txs = 700;
+        decoder.highest_slot_seen = 100;
+
+        assert!(
+            decoder.drain_slot_decode_stats().is_empty(),
+            "an in-flight slot was reported"
+        );
+
+        // The same slot keeps accumulating — it was never taken away.
+        decoder.slot_stats_mut(100).decoded_txs += 600;
+        decoder.highest_slot_seen = 100 + ShredDecoder::STATS_SETTLE_SLOTS;
+
+        let drained = decoder.drain_slot_decode_stats();
+        let block = drained
+            .iter()
+            .find(|s| s.slot == 100)
+            .expect("a settled slot was not reported");
+        assert_eq!(block.decoded_txs, 1300, "the slot was reported in pieces");
+        assert!(
+            decoder.drain_slot_decode_stats().is_empty(),
+            "a drained slot was reported twice"
+        );
+    }
+
+    /// The FEC-seen dedup must be dropped per slot, not reset wholesale.
+    ///
+    /// A blanket `clear()` let an already-counted set be counted as *seen*
+    /// again on the next tick while its success was not re-counted, walking
+    /// `fec_set_successes / fec_sets_seen` downward with no loss behind it.
+    #[test]
+    fn draining_does_not_recount_a_live_slots_fec_sets() {
+        let mut decoder = ShredDecoder::new();
+        decoder.highest_slot_seen = 200;
+        decoder.record_fec_set_seen(200, 0, 1_000);
+        decoder.record_fec_set_seen(200, 0, 2_000); // same set again: must not count twice
+        assert_eq!(decoder.slot_stats_mut(200).fec_sets_seen, 1);
+        assert_eq!(
+            decoder.fec_set_first_seen(FecSetId {
+                slot: 200,
+                fec_set_index: 0
+            }),
+            Some(1_000),
+            "the first arrival must not be overwritten by a later shred of the set"
+        );
+
+        // A drain that reports nothing must still leave the live slot deduped.
+        assert!(decoder.drain_slot_decode_stats().is_empty());
+        decoder.record_fec_set_seen(200, 0, 3_000);
+        assert_eq!(
+            decoder.slot_stats_mut(200).fec_sets_seen, 1,
+            "the dedup was reset, so the set was counted as seen twice"
+        );
+    }
     use super::*;
 
     #[test]
@@ -3513,6 +3666,108 @@ mod tests {
             "a real shred confirming a synthesized position is a race win, not plain loss"
         );
         assert!(decoder.metrics().duplicates_skipped >= 1);
+    }
+
+    /// The Reed-Solomon wait is excluded from `first_seen_ns` by construction —
+    /// a recovered set is stamped with the shred that made it *recoverable*, so
+    /// on its own it reads identically to a speculative emit. `path` separates
+    /// the two and `fec_wait_ns` is the excluded span.
+    #[test]
+    fn a_recovered_set_reports_the_wait_first_seen_ns_hides() {
+        const SHARD_SIZE: usize = 1139;
+        let slot = 952;
+        let payload = entries_payload(&[minimal_legacy_tx(31), minimal_legacy_tx(32)]);
+        let q = payload.len() / 4;
+        let d0 = legacy_data_shred_fec(slot, 0, 0, 0, &payload[..q]);
+        let d1 = legacy_data_shred_fec(slot, 1, 0, 0, &payload[q..q * 2]);
+        let d2 = legacy_data_shred_fec(slot, 2, 0, 0, &payload[q * 2..q * 3]);
+        let d3 = legacy_data_shred_fec(slot, 3, 0, LAST_IN_SLOT_FLAG, &payload[q * 3..]);
+
+        let mut shards: Vec<Vec<u8>> = vec![
+            pad_to_shard(&d0, SHARD_SIZE),
+            pad_to_shard(&d1, SHARD_SIZE),
+            pad_to_shard(&d2, SHARD_SIZE),
+            pad_to_shard(&d3, SHARD_SIZE),
+            vec![0u8; SHARD_SIZE],
+            vec![0u8; SHARD_SIZE],
+            vec![0u8; SHARD_SIZE],
+            vec![0u8; SHARD_SIZE],
+        ];
+        let rs = slipstream_reed_solomon::ReedSolomon::new(4, 4).unwrap();
+        rs.encode(&mut shards).unwrap();
+        let c0 = legacy_coding_shred_with_parity(slot, 4, 0, 4, 4, 0, &shards[4]);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(false);
+
+        // The set's first shred lands at t=1_000. d3 is withheld, so nothing can
+        // be emitted yet.
+        let early = decoder.process_packets_arrival(&[d0, d1, d2], 1_000);
+        assert!(early.iter().all(|r| r.transactions.is_empty()));
+
+        // 4_000 ns later the coding shred arrives and Reed-Solomon synthesizes
+        // the missing position.
+        let results = decoder.process_packets_arrival(std::slice::from_ref(&c0), 5_000);
+        let emitted: Vec<&DecodeResult> = results
+            .iter()
+            .filter(|r| !r.transactions.is_empty())
+            .collect();
+        assert_eq!(emitted.len(), 1, "one recovered FEC set, one result");
+        let recovered = emitted[0];
+        assert_eq!(recovered.transactions.len(), 2);
+
+        assert_eq!(
+            recovered.path,
+            DecodePath::FecRecovery,
+            "a recovered set must be distinguishable from every other path"
+        );
+        assert!(recovered.path.is_recovery());
+        assert_eq!(
+            recovered.first_seen_ns, 5_000,
+            "the completing shred's arrival — the stamp that hides the wait"
+        );
+        assert_eq!(
+            recovered.fec_first_seen_ns,
+            Some(1_000),
+            "the FEC set's FIRST shred, not the completing one"
+        );
+        assert_eq!(
+            recovered.fec_wait_ns(),
+            Some(4_000),
+            "the span first_seen_ns excludes"
+        );
+
+        // A speculative emit is stamped the same way but waited for nothing: the
+        // path is what tells them apart, and its wait is not a recovery wait.
+        let spec_slot = 953;
+        let spec_payload = entries_payload(&[minimal_legacy_tx(33), minimal_legacy_tx(34)]);
+        let sq = spec_payload.len() / 4;
+        let mut spec_decoder = ShredDecoder::new();
+        spec_decoder.set_speculative(true);
+        let spec = spec_decoder.process_packets_arrival(
+            &[
+                legacy_data_shred_fec(spec_slot, 4, 4, 0, &spec_payload[..sq]),
+                legacy_data_shred_fec(spec_slot, 5, 4, 0, &spec_payload[sq..sq * 2]),
+                legacy_data_shred_fec(spec_slot, 6, 4, 0, &spec_payload[sq * 2..sq * 3]),
+                legacy_data_shred_fec(spec_slot, 7, 4, 0, &spec_payload[sq * 3..]),
+            ],
+            5_000,
+        );
+        let spec_emitted: Vec<&DecodeResult> =
+            spec.iter().filter(|r| !r.transactions.is_empty()).collect();
+        assert!(!spec_emitted.is_empty(), "speculation must have emitted");
+        for result in &spec_emitted {
+            assert_eq!(result.path, DecodePath::Speculative);
+            assert!(!result.path.is_recovery());
+            assert_eq!(
+                result.first_seen_ns, 5_000,
+                "same stamp as the recovered set above — indistinguishable without `path`"
+            );
+        }
+        assert_ne!(
+            recovered.path, spec_emitted[0].path,
+            "recovery and speculation must not report the same path"
+        );
     }
 
     #[test]

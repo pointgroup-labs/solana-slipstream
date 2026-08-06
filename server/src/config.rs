@@ -188,6 +188,7 @@ impl Config {
                 .unwrap_or(self.listener.raw_shreds_only),
             source_id: 0,
             race: None,
+            retransmit: None,
         }
     }
 
@@ -205,6 +206,7 @@ impl Config {
             raw_shreds_only: self.listener.raw_shreds_only,
             source_id: 0,
             race: None,
+            retransmit: None,
         }
     }
 

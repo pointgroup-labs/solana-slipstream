@@ -72,12 +72,101 @@ impl DecodedTransaction {
     }
 }
 
+/// Which decode path produced a [`DecodeResult`].
+///
+/// [`DecodeResult::first_seen_ns`] cannot separate these on its own: a FEC set
+/// completed by Reed-Solomon is stamped with the *completing* shred's arrival,
+/// exactly like a speculative emit stamped with the shred carrying the
+/// transaction's last byte. Both report the same "arrival" while only one of
+/// them waited for the rest of its set to become recoverable.
+///
+/// Variant names follow the per-slot counters in
+/// [`SlotDecodeStats`](crate::metrics::SlotDecodeStats), which already
+/// distinguish most of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DecodePath {
+    /// Pre-extracted transactions from a gateway batch packet (`batch::parse_batch`).
+    GatewayBatch,
+    /// Slot-wide contiguous data-shred prefix from index 0 (`slot_prefix_results`).
+    /// Spans FEC sets, so no single set is behind it.
+    SlotPrefix,
+    /// Per-FEC-set contiguous prefix, emitted ahead of the set completing
+    /// (`speculative_results`).
+    Speculative,
+    /// A FEC set that completed on directly-received data shreds alone
+    /// (`fec_set_successes`).
+    FecSet,
+    /// A FEC set Reed-Solomon had to complete (`fec_set_successes`, and
+    /// `ShredMetrics::fec_sets_decoded_with_recovery`).
+    FecRecovery,
+    /// Predecessor+successor splice whose successor arrived whole on the wire
+    /// (`cross_fec_results`).
+    CrossFec,
+    /// Predecessor+successor splice whose successor Reed-Solomon completed.
+    CrossFecRecovery,
+    /// Legacy whole-slot decode (`full_slot_results`).
+    FullSlot,
+}
+
+impl DecodePath {
+    /// Stable label for a metrics dimension — `&'static str`, so tagging a
+    /// counter with it allocates nothing.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GatewayBatch => "gateway_batch",
+            Self::SlotPrefix => "slot_prefix",
+            Self::Speculative => "speculative",
+            Self::FecSet => "fec_set",
+            Self::FecRecovery => "fec_recovery",
+            Self::CrossFec => "cross_fec",
+            Self::CrossFecRecovery => "cross_fec_recovery",
+            Self::FullSlot => "full_slot",
+        }
+    }
+
+    /// True when Reed-Solomon rebuilt at least one data shred of the FEC set
+    /// behind the result — the only paths on which
+    /// [`DecodeResult::fec_wait_ns`] is a *recovery* wait rather than plain
+    /// accumulation of a set that was arriving anyway.
+    pub const fn is_recovery(self) -> bool {
+        matches!(self, Self::FecRecovery | Self::CrossFecRecovery)
+    }
+}
+
 #[derive(Debug)]
 pub struct DecodeResult {
     pub slot: Slot,
     pub transactions: Vec<DecodedTransaction>,
-    /// Nanoseconds since Unix epoch when we first saw a shred for this slot.
+    /// Nanoseconds since Unix epoch at which the shred that made this result
+    /// emittable arrived — the completing shred, not the slot head. For a
+    /// Reed-Solomon-completed FEC set that is the shred that made the set
+    /// *recoverable*, so the wait for the rest of the set is excluded by
+    /// construction; [`Self::fec_wait_ns`] is that excluded span.
     pub first_seen_ns: u64,
+    /// Which decode path emitted this result.
+    pub path: DecodePath,
+    /// Unix-epoch nanoseconds at which the **first** shred of the FEC set
+    /// behind this result arrived — data or coding, whichever came first.
+    ///
+    /// `None` where no single FEC set is behind the result ([`DecodePath::SlotPrefix`],
+    /// [`DecodePath::FullSlot`], [`DecodePath::GatewayBatch`]), or where the
+    /// set's first-arrival record was already evicted.
+    pub fec_first_seen_ns: Option<u64>,
+}
+
+impl DecodeResult {
+    /// How long the FEC set behind this result took to become decodable:
+    /// `first_seen_ns - fec_first_seen_ns`.
+    ///
+    /// On [`DecodePath::FecRecovery`] this is the Reed-Solomon wait, i.e. the
+    /// span every `first_seen_ns`-anchored latency figure omits. On the
+    /// speculative paths it is how far into the set the emit happened, which is
+    /// not a wait for anything — read it together with [`Self::path`].
+    #[inline]
+    pub fn fec_wait_ns(&self) -> Option<u64> {
+        self.fec_first_seen_ns
+            .map(|first| self.first_seen_ns.saturating_sub(first))
+    }
 }
 
 /// Raw shred-payload path: returns combined bincode-serialized `Vec<Entry>`
@@ -88,6 +177,7 @@ pub struct DecodeResult {
 pub struct RawDecodeResult {
     pub slot: Slot,
     pub entry_data: Bytes,
-    /// Nanoseconds since Unix epoch when we first saw a shred for this slot.
+    /// Nanoseconds since Unix epoch at which the batch that completed this slot
+    /// arrived — the completing shred, not the slot head.
     pub first_seen_ns: u64,
 }

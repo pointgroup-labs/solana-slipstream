@@ -1,0 +1,6 @@
+[build]
+target = "bpfel-unknown-none"
+
+# `build-std` because there is no prebuilt `core` for this target.
+[unstable]
+build-std = ["core"]

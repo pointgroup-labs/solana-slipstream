@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["bpf"]
 members = ["proto", "decoder", "ingest", "reed-solomon", "server", "bench"]
 
 [workspace.dependencies]

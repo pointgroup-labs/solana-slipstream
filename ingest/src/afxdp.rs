@@ -15,10 +15,10 @@ use std::io;
 use std::ptr::NonNull;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use crossbeam_channel::Sender;
@@ -28,13 +28,16 @@ use xdpilone::xdp::XdpDesc;
 use xdpilone::{BufIdx, IfInfo, Socket, SocketConfig, Umem, UmemConfig};
 
 use crate::listener_metrics::ListenerMetrics;
+use crate::race::ShredRaceTracker;
+use crate::retransmit::ShredRetransmitter;
+use crate::xdp_loader::XdpShredRedirect;
 use solana_slipstream_decoder::parallel::{WorkerRequest, WorkerRouting, route_to_workers};
 
 /// Minimum accepted frame size, matching the UDP path's `MIN_PACKET_SIZE`.
 const MIN_FRAME_SIZE: usize = 64;
 
-/// Frames primed into the fill ring per queue. Bounded by `UmemConfig::fill_size`
-/// (default 2048); we prime the full ring so a burst never starves the kernel.
+/// Frames primed into the fill ring per queue, and the size of both the fill and
+/// the RX ring. Must stay well below `UMEM_FRAME_COUNT` — see the note there.
 const FILL_RING_FRAMES: u32 = 2048;
 
 /// Descriptors drained from the RX ring per loop iteration. One `route_to_workers`
@@ -54,6 +57,59 @@ const POLL_TIMEOUT_MS: libc::c_int = 10;
 /// tight busy loop.
 const IDLE_SLEEP: Duration = Duration::from_micros(50);
 
+/// How long an empty RX ring is spun on before the thread blocks in `poll()`.
+///
+/// This is not a micro-optimisation, it is what makes the comparison against the
+/// kernel path fair. `net.core.busy_read`/`busy_poll` are set globally on the
+/// target box, so every UDP socket read spins in the kernel before sleeping —
+/// while this loop went straight to `poll()` and paid an interrupt plus a
+/// scheduler wakeup for every idle gap. Measured against the socket path that
+/// way, AF_XDP lost 2 of 3 rounds: the wakeup cost swamps the kernel-stack time
+/// the bypass exists to save.
+///
+/// The default matches `busy_read`'s 50µs so neither side is handicapped. It
+/// costs a spinning core, which is the deal already struck: the reader is pinned
+/// to the queue's own core and RSS has been steered away from it, so there is
+/// nothing else there to starve. `SLIPSTREAM_AFXDP_SPIN_US=0` restores the pure
+/// blocking behaviour for a box that would rather have the core back.
+const DEFAULT_SPIN_US: u64 = 50;
+
+/// `XDP_ZEROCOPY` from the kernel uapi. `xdpilone` only exposes
+/// `XDP_BIND_NEED_WAKEUP`, and `bind_flags` is a raw `u16`, so this is spelled
+/// out here.
+///
+/// Asked for explicitly rather than left to the kernel. With neither
+/// `XDP_ZEROCOPY` nor `XDP_COPY` set the kernel tries zero-copy and **silently
+/// falls back to copy mode** — where the driver copies every frame into the UMEM,
+/// which is a large part of the work the bypass exists to avoid. Silently getting
+/// the slow mode while believing otherwise is precisely the failure this whole
+/// effort has already been bitten by twice.
+const XDP_ZEROCOPY: u16 = 1 << 2;
+
+/// Zero-copy unless the operator has explicitly accepted copy mode. Refusing by
+/// default matches the driver-mode-only rule for the XDP attach: a feature that
+/// reports itself enabled while delivering the slow path is worse than one that
+/// refuses to start.
+fn zerocopy_flag() -> u16 {
+    if std::env::var("SLIPSTREAM_AFXDP_ALLOW_COPY").is_ok() {
+        warn!(
+            "AF_XDP: copy mode accepted by SLIPSTREAM_AFXDP_ALLOW_COPY — the driver will copy every frame into the UMEM"
+        );
+        0
+    } else {
+        XDP_ZEROCOPY
+    }
+}
+
+fn spin_budget() -> Duration {
+    Duration::from_micros(
+        std::env::var("SLIPSTREAM_AFXDP_SPIN_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_SPIN_US),
+    )
+}
+
 #[inline]
 fn wall_clock_ns() -> u64 {
     SystemTime::now()
@@ -69,44 +125,197 @@ fn errno_to_io(label: &str, e: xdpilone::Errno) -> io::Error {
     )
 }
 
+/// What to bind and how to treat what arrives.
+///
+/// Mirrors [`crate::ListenerConfig`] deliberately: an AF_XDP queue is another
+/// source of the same packets, so it has to carry the same `source_id`, race
+/// tracker and retransmitter. Diverting a port to XDP without them would
+/// silently stop mirroring those shreds to the validator's TVU.
+pub struct AfXdpConfig {
+    /// Physical device. On a bond, one receiver per member — 802.3ad hashes
+    /// frames across slaves, so the bond device alone sees none of them.
+    pub iface: String,
+    /// RX queues to bind, named explicitly because RSS decides where a flow
+    /// lands and an `ethtool -N` rule is what puts the shred port on a known
+    /// queue.
+    pub queues: Vec<u32>,
+    /// UDP destination ports to take over. Set last, after every queue is bound.
+    pub divert_ports: Vec<u16>,
+    /// Inner IPv4 destinations to take over inside a GRE tunnel. A tunnelled
+    /// frame needs both its port and its inner destination listed; plain UDP
+    /// ignores this. Empty means no tunnelled frame is ever diverted.
+    pub tunnel_dsts: Vec<std::net::Ipv4Addr>,
+    /// Identifies these feeds to the race tracker, as for a UDP source — but as
+    /// a **base**, because one receiver carries as many feeds as it has diverted
+    /// ports. A packet's id is this plus its port's index in `divert_ports`, so
+    /// the caller must reserve `divert_ports.len()` consecutive ids.
+    ///
+    /// Labelling by port and not by receiver is what makes a diverted feed
+    /// visible at all: bond members share the port set, so an id per receiver
+    /// reports the LACP hash split and says nothing about which provider
+    /// delivered. A silent provider then looks exactly like a healthy one.
+    pub source_id_base: usize,
+    pub race: Option<Arc<ShredRaceTracker>>,
+    pub retransmit: Option<Arc<ShredRetransmitter>>,
+}
+
+/// Per-queue counters, designed backwards from the two ways this has actually
+/// failed in production — both silent, neither visible in any existing metric.
+///
+/// A stalled UMEM shows as `redirected` climbing while `drained` does not: the
+/// program is still taking frames, the reader has stopped. A parser that
+/// disagrees with the program shows as `drained` climbing with `unparseable`
+/// equal to it: every frame arrives and every frame is thrown away. That second
+/// one cost a whole feed for a measurement round, reading 0.0% of first
+/// arrivals with nothing logged.
+#[derive(Default)]
+pub struct QueueCounters {
+    /// Descriptors taken off the RX ring.
+    pub drained: AtomicU64,
+    /// Frames `udp_payload` refused. Non-zero at all means the program and the
+    /// receiver disagree about what is ours; equal to `drained` means the feed
+    /// is gone.
+    pub unparseable: AtomicU64,
+}
+
+/// A queue's counters plus what the program itself has redirected onto it.
+pub struct QueueStats {
+    pub iface: String,
+    pub queue: u32,
+    pub redirected: u64,
+    pub drained: u64,
+    pub unparseable: u64,
+}
+
 pub struct AfXdpReceiver {
     handles: Vec<JoinHandle<()>>,
     exit: Arc<AtomicBool>,
+    /// Held for its lifetime, not its value: dropping it detaches the XDP
+    /// program. Tying that to the receiver means a NIC can never be left
+    /// redirecting into rings that no longer have a reader.
+    _xdp: Option<XdpShredRedirect>,
+    iface: String,
+    counters: Vec<(u32, Arc<QueueCounters>)>,
 }
 
 impl AfXdpReceiver {
-    /// Start one receiver thread per RX queue `[0, num_queues)`. Each thread owns
-    /// an independent XSK socket + UMEM and pins to a distinct core. Packets route
+    /// One entry per bound queue. `redirected` comes from the program's own
+    /// per-CPU counter, so comparing it against `drained` compares what the
+    /// kernel handed over with what this process actually took.
+    pub fn stats(&self) -> Vec<QueueStats> {
+        self.counters
+            .iter()
+            .map(|(queue, c)| QueueStats {
+                iface: self.iface.clone(),
+                queue: *queue,
+                redirected: self
+                    ._xdp
+                    .as_ref()
+                    .and_then(|x| x.redirected(*queue).ok())
+                    .unwrap_or(0),
+                drained: c.drained.load(Ordering::Relaxed),
+                unparseable: c.unparseable.load(Ordering::Relaxed),
+            })
+            .collect()
+    }
+}
+
+/// The compiled XDP redirect program, built from `bpf/` and embedded so a
+/// deployment is one binary rather than a binary plus a file someone has to
+/// remember to ship. Agave does the same for its own `agave_xdp`.
+///
+/// Rebuild with `cargo +nightly build --release` inside `bpf/` and copy the
+/// artifact over `bpf/prebuilt/xdp_shred_redirect`; the crate needs nightly and
+/// `bpf-linker`, which is why it is not a build-script dependency of every
+/// build of this crate.
+pub const XDP_PROGRAM: &[u8] = include_bytes!("../../bpf/prebuilt/xdp_shred_redirect");
+
+impl AfXdpReceiver {
+    /// Start one receiver thread per RX queue in `queues`. Each thread owns an
+    /// independent XSK socket + UMEM and pins to a distinct core. Packets route
     /// to `worker_senders[slot % num_workers]`, skipping the dispatcher hop exactly
     /// as the UDP listener does.
     ///
+    /// The queues are named explicitly rather than taken as a count, because an
+    /// XSK only ever sees the queue it is bound to and RSS decides which queue a
+    /// flow lands on. In practice an `ethtool -N` rule steers the shred port to a
+    /// chosen queue, and that number — not `0..n` — is what has to be bound.
+    ///
     /// Returns the first per-queue setup error rather than starting a partial set:
     /// a half-bound NIC is a misconfiguration the operator must see at launch.
+    /// `divert_ports` are the UDP destination ports to take over. They are set
+    /// **last**, after every queue is bound: until a port is in the table the
+    /// program passes everything, so ordering it this way means no frame is ever
+    /// redirected at a queue whose reader has not started.
     pub fn new(
-        iface: &str,
-        num_queues: u32,
+        config: AfXdpConfig,
         worker_senders: Vec<Sender<WorkerRequest>>,
         num_workers: usize,
         exit: Arc<AtomicBool>,
         metrics: Arc<ListenerMetrics>,
     ) -> io::Result<Self> {
+        let AfXdpConfig {
+            iface,
+            queues,
+            divert_ports,
+            tunnel_dsts,
+            source_id_base,
+            race,
+            retransmit,
+        } = config;
+        let iface = iface.as_str();
+
         info!(
-            "AF_XDP receiver starting on iface={} queues={} workers={}",
-            iface, num_queues, num_workers
+            "AF_XDP receiver starting on iface={} queues={:?} workers={}",
+            iface, queues, num_workers
         );
 
-        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(num_queues as usize);
+        // Attach before any socket exists. The program passes every frame until
+        // a port is set, so this is inert — and it has to happen first, because
+        // binding an XSK to an interface requires a program already attached.
+        let mut xdp = XdpShredRedirect::attach(XDP_PROGRAM, iface)?;
 
-        for queue_id in 0..num_queues {
+        let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(queues.len());
+        let mut counters: Vec<(u32, Arc<QueueCounters>)> = Vec::with_capacity(queues.len());
+
+        for &queue_id in &queues {
             let started = QueueState::setup(iface, queue_id).and_then(|queue| {
+                // Register the socket before handing the state to its thread:
+                // afterwards the queue has a single owner and no accessor.
+                xdp.bind_queue(queue_id, queue.rx_fd())?;
                 let worker_senders = worker_senders.clone();
                 let exit = exit.clone();
                 let metrics = metrics.clone();
+                let race = race.clone();
+                let retransmit = retransmit.clone();
+                let queue_counters = Arc::new(QueueCounters::default());
+                counters.push((queue_id, queue_counters.clone()));
+                // Cloned per thread rather than shared: it is at most a handful
+                // of `u16`, and an owned copy keeps the per-packet lookup on
+                // this thread's own cache line.
+                let divert_ports = divert_ports.clone();
                 thread::Builder::new()
                     .name(format!("afxdp-rx-{queue_id}"))
                     .spawn(move || {
+                        // Identity core, deliberately: mlx5 names its completion
+                        // IRQs `mlx5_comp<N>` and maps them to CPU N, so the
+                        // reader for queue N shares a core with the NAPI poll
+                        // that fills it — the frame is still in L1 when it is
+                        // read. Steering a port to a queue therefore also
+                        // chooses the core that will process it.
                         pin_thread_to_core(queue_id as usize);
-                        receiver_loop(queue, worker_senders, num_workers, exit, metrics);
+                        receiver_loop(ReceiverLoop {
+                            queue,
+                            worker_senders,
+                            num_workers,
+                            source_id_base,
+                            divert_ports,
+                            race,
+                            retransmit,
+                            exit,
+                            metrics,
+                            counters: queue_counters,
+                        });
                     })
             });
 
@@ -124,7 +333,25 @@ impl AfXdpReceiver {
             }
         }
 
-        Ok(Self { handles, exit })
+        // Tunnel destinations before ports, keeping the port the last switch
+        // thrown: a tunnelled frame needs both, so listing a destination while
+        // its port is still absent moves nothing.
+        for &dst in &tunnel_dsts {
+            xdp.add_tunnel_dst(dst)?;
+        }
+
+        // Every reader is up; only now does traffic actually move.
+        for &port in &divert_ports {
+            xdp.add_port(port)?;
+        }
+
+        Ok(Self {
+            handles,
+            exit,
+            _xdp: Some(xdp),
+            iface: iface.to_string(),
+            counters,
+        })
     }
 
     pub fn shutdown(self) {
@@ -144,14 +371,61 @@ impl AfXdpReceiver {
 /// Page-aligned UMEM backing store. `xdpilone` requires the area to outlive the
 /// `Umem` and to be page-aligned; a boxed over-aligned struct satisfies both, and
 /// boxing keeps the address stable when the owner moves into the thread.
+/// The UMEM backing store, on the heap with this type's own layout.
+///
+/// NOT `Box::new(UmemArea([0u8; UMEM_LEN]))`: that materialises all 8 MiB as a
+/// stack temporary before moving it into the box, overflowing the default 8 MiB
+/// stack and aborting the process — the receiver could never have started.
+///
+/// NOT `vec![0u8; UMEM_LEN].into_boxed_slice()` cast to the type either: the
+/// area is `align(4096)` because xdpilone requires a page-aligned UMEM, and a
+/// boxed slice promises only byte alignment. `Layout::new::<UmemArea>()` carries
+/// the alignment along with the size, and `alloc_zeroed` takes pages that the
+/// kernel already zeroed rather than writing 8 MiB here.
+fn alloc_umem_area() -> Box<UmemArea> {
+    let layout = std::alloc::Layout::new::<UmemArea>();
+    // SAFETY: the layout is non-zero-sized, and the allocation is immediately
+    // handed to `Box` under the exact type the layout was computed from.
+    unsafe {
+        let ptr = std::alloc::alloc_zeroed(layout) as *mut UmemArea;
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Box::from_raw(ptr)
+    }
+}
+
 #[repr(C, align(4096))]
 struct UmemArea([u8; UMEM_LEN]);
 
-/// 4096-byte frames × 2048 = 8 MiB, matching the UDP path's 8 MiB recv buffer so
-/// the two ingest modes absorb comparable bursts.
-const UMEM_FRAME_SIZE: u64 = 4096;
-const UMEM_FRAME_COUNT: u64 = 2048;
+/// 2048-byte frames × 8192 = 16 MiB per queue. 2048 holds a 1500-byte MTU frame
+/// with room to spare, and shreds are ~1.2 KB, so the larger frame the first
+/// version used bought nothing but halved the frame count.
+///
+/// **The count is what matters, and it is a correctness constraint, not a
+/// tuning knob.** A frame sits in exactly one place: the fill ring, the RX ring,
+/// or this process. So the UMEM must hold `fill_size + rx_size` frames *plus*
+/// whatever a batch holds in flight — otherwise the kernel takes frames from the
+/// fill ring faster than they come back, the fill ring empties, and the driver
+/// can no longer post buffers at all. The queue then stops receiving entirely,
+/// and because it is an XSK queue the kernel does not take over: every frame
+/// RSS puts on it is dropped.
+///
+/// That is not hypothetical. The first version had 2048 frames with both rings
+/// at 2048 — the pool was exactly half of what the rings alone could hold. It
+/// ran for ~750k packets and then stalled for good, with mlx5's
+/// `rx_xsk_buff_alloc_err` climbing ~20k/s.
+const UMEM_FRAME_SIZE: u64 = 2048;
+const UMEM_FRAME_COUNT: u64 = 8192;
 const UMEM_LEN: usize = (UMEM_FRAME_SIZE * UMEM_FRAME_COUNT) as usize;
+
+/// The invariant above, enforced at compile time: the two rings together must
+/// leave frames over for the batch in flight.
+const _: () = assert!(
+    UMEM_FRAME_COUNT >= 2 * FILL_RING_FRAMES as u64 + RX_BATCH as u64,
+    "UMEM too small for fill_size + rx_size + a batch in flight; the fill ring \
+     will starve and the queue will stop receiving"
+);
 
 /// Owns the UMEM allocation and the ring handles for one RX queue. Field order is
 /// drop order: `_area` is declared LAST so the backing store the kernel holds
@@ -172,8 +446,15 @@ struct QueueState {
 unsafe impl Send for QueueState {}
 
 impl QueueState {
+    /// The XSK socket's file descriptor, for registering this queue in the XDP
+    /// program's `XSKS_MAP`. Must be read before the state is moved into its
+    /// receiver thread — after that the socket has one owner and no accessor.
+    fn rx_fd(&self) -> i32 {
+        self.rx.as_raw_fd()
+    }
+
     fn setup(iface: &str, queue_id: u32) -> io::Result<Self> {
-        let mut area = Box::new(UmemArea([0u8; UMEM_LEN]));
+        let mut area = alloc_umem_area();
         let ptr = NonNull::new(area.0.as_mut_ptr()).expect("boxed array is non-null");
         let mem = NonNull::slice_from_raw_parts(ptr, UMEM_LEN);
 
@@ -211,10 +492,16 @@ impl QueueState {
                 &SocketConfig {
                     rx_size: std::num::NonZeroU32::new(FILL_RING_FRAMES),
                     tx_size: None,
-                    bind_flags: SocketConfig::XDP_BIND_NEED_WAKEUP,
+                    bind_flags: SocketConfig::XDP_BIND_NEED_WAKEUP | zerocopy_flag(),
                 },
             )
-            .map_err(|e| errno_to_io("Umem::rx_tx", e))?;
+            .map_err(|e| {
+                errno_to_io(
+                    "Umem::rx_tx (zero-copy requested; set SLIPSTREAM_AFXDP_ALLOW_COPY=1 to \
+                     accept the driver's copy mode instead)",
+                    e,
+                )
+            })?;
 
         let rx = rxtx.map_rx().map_err(|e| errno_to_io("User::map_rx", e))?;
 
@@ -238,13 +525,34 @@ impl QueueState {
     }
 }
 
-fn receiver_loop(
-    mut queue: QueueState,
+struct ReceiverLoop {
+    queue: QueueState,
     worker_senders: Vec<Sender<WorkerRequest>>,
     num_workers: usize,
+    source_id_base: usize,
+    /// Index of a port here is its offset from `source_id_base`. Same order as
+    /// the names the caller registered with the race tracker.
+    divert_ports: Vec<u16>,
+    race: Option<Arc<ShredRaceTracker>>,
+    retransmit: Option<Arc<ShredRetransmitter>>,
     exit: Arc<AtomicBool>,
     metrics: Arc<ListenerMetrics>,
-) {
+    counters: Arc<QueueCounters>,
+}
+
+fn receiver_loop(loop_state: ReceiverLoop) {
+    let ReceiverLoop {
+        mut queue,
+        worker_senders,
+        num_workers,
+        source_id_base,
+        divert_ports,
+        race,
+        retransmit,
+        exit,
+        metrics,
+        counters,
+    } = loop_state;
     let frame_size = UMEM_FRAME_SIZE;
     let frame_count = queue.umem.len_frames();
     let prime = FILL_RING_FRAMES.min(frame_count);
@@ -269,17 +577,44 @@ fn receiver_loop(
     // Frame offsets drained this iteration, returned to the fill ring after the
     // copy-out so the kernel can reuse them.
     let mut recycle: Vec<u64> = Vec::with_capacity(RX_BATCH as usize);
+    // Frames we hold that the fill ring had no room for. They have to be kept
+    // and retried: `insert` fills what fits and silently drops the rest of the
+    // iterator, so discarding the remainder would retire those frames from
+    // circulation permanently. Enough of that and the fill ring starves — the
+    // same stall a too-small UMEM causes, just reached slowly.
+    let mut pending_fill: Vec<u64> = Vec::with_capacity(2 * RX_BATCH as usize);
     let rx_fd = queue.rx.as_raw_fd();
     // Set once the first poll() failure is logged, so a stuck driver doesn't
     // spam the log every 10ms while degraded to IDLE_SLEEP.
     let mut poll_failure_logged = false;
+    let spin = spin_budget();
 
-    debug!("AF_XDP queue {} receiver started", queue.queue_id);
+    debug!(
+        "AF_XDP queue {} receiver started (spin {}us before blocking)",
+        queue.queue_id,
+        spin.as_micros()
+    );
 
     while !exit.load(Ordering::Relaxed) {
         if queue.rx.available() == 0 {
             if queue.device.needs_wakeup() {
                 queue.device.wake();
+            }
+
+            // Spin first, matching what the kernel does for a socket under
+            // `busy_read`. Most idle gaps on a live feed are shorter than this,
+            // so the common case never reaches the syscall below.
+            if !spin.is_zero() {
+                let until = Instant::now() + spin;
+                while queue.rx.available() == 0 && Instant::now() < until {
+                    std::hint::spin_loop();
+                    if exit.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+                if queue.rx.available() > 0 {
+                    continue;
+                }
             }
             // Blocks until the driver signals a frame under NEED_WAKEUP (bound
             // in QueueState::setup), or POLL_TIMEOUT_MS elapses so the exit
@@ -328,11 +663,48 @@ fn receiver_loop(
                     continue;
                 }
 
-                // One copy out of the UMEM into an owned `Bytes`. v1 keeps it
-                // simple; a ref-counted UMEM-backed `Bytes` (returning the frame
-                // to the fill ring on drop) would remove this memcpy.
+                // AF_XDP hands over the whole Ethernet frame, where the UDP
+                // socket path hands over a payload. Strip the headers here or
+                // the decoder reads 42 bytes of Ethernet/IP/UDP as shred bytes.
                 let frame = frame_slice(&queue.umem, desc, frame_size);
-                batch.push(Bytes::copy_from_slice(frame));
+                let Some((dst_port, payload)) = udp_payload(frame) else {
+                    counters.unparseable.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+
+                let source_id = source_id_for(source_id_base, &divert_ports, dst_port);
+
+                // One copy out of the UMEM into an owned `Bytes`. This is
+                // deliberate and it is not the next optimisation — it is what
+                // decouples frame lifetime from decoder retention.
+                //
+                // A UMEM-backed `Bytes` returning its frame to the fill ring on
+                // drop would tie the pool to how long the decoder holds a shred,
+                // and the decoder holds them for a long time: shreds live in FEC
+                // sets across ~50 tracked slots, plus the cross-FEC join and
+                // unparseable-payload maps. That is tens of thousands of live
+                // `Bytes` against UMEM_FRAME_COUNT frames — the fill ring would
+                // starve within a second, which is the stall this file has
+                // already been taken down by twice.
+                //
+                // The memcpy is ~1.2KB, tens of nanoseconds, against a target
+                // measured in tens of microseconds.
+                let packet = Bytes::copy_from_slice(payload);
+
+                // Same order as the UDP listener: the race filter decides
+                // whether this is a first arrival, and only a first arrival is
+                // worth mirroring to the validator.
+                if race
+                    .as_ref()
+                    .is_some_and(|race| !race.should_forward(source_id, &packet, arrival_ns))
+                {
+                    continue;
+                }
+                if let Some(rt) = &retransmit {
+                    rt.offer(&packet);
+                }
+
+                batch.push(packet);
             }
             reader.release();
         }
@@ -341,18 +713,22 @@ fn receiver_loop(
             metrics
                 .packets_received
                 .fetch_add(received, Ordering::Relaxed);
+            counters.drained.fetch_add(received, Ordering::Relaxed);
         }
 
         // Return drained frames to the fill ring before routing, so the kernel
         // always has frames to receive into while the workers process this batch.
         // The `WriteFill` borrows `device` mutably until dropped, so it is scoped
         // before the wakeup check.
-        if !recycle.is_empty() {
-            {
-                let mut fill = queue.device.fill(recycle.len() as u32);
-                fill.insert(recycle.iter().copied());
+        pending_fill.extend(recycle.iter().copied());
+        if !pending_fill.is_empty() {
+            let inserted = {
+                let mut fill = queue.device.fill(pending_fill.len() as u32);
+                let inserted = fill.insert(pending_fill.iter().copied());
                 fill.commit();
-            }
+                inserted as usize
+            };
+            pending_fill.drain(..inserted);
             if queue.device.needs_wakeup() {
                 queue.device.wake();
             }
@@ -395,6 +771,23 @@ fn frame_base(desc: XdpDesc, frame_size: u64) -> u64 {
     desc.addr - (desc.addr % frame_size)
 }
 
+/// Race-tracker id for a packet that arrived on `dst_port`.
+///
+/// A linear scan over at most a handful of `u16` already in L1, on a path that
+/// is about to memcpy 1.2KB — it does not register.
+///
+/// A port not in the list means the XDP program redirected something this list
+/// does not know about. That falls back to the base rather than dropping the
+/// frame: a shred is worth more than a correct label, and the mislabelling
+/// surfaces as the first feed counting too much rather than as a silent loss.
+#[inline]
+fn source_id_for(base: usize, ports: &[u16], dst_port: u16) -> usize {
+    ports
+        .iter()
+        .position(|&p| p == dst_port)
+        .map_or(base, |i| base + i)
+}
+
 /// Borrow the received bytes from the UMEM for `desc`.
 ///
 /// Safety: `desc` was just read from this queue's RX ring, so `addr` and `len`
@@ -402,6 +795,105 @@ fn frame_base(desc: XdpDesc, frame_size: u64) -> u64 {
 /// only until the `Bytes::copy_from_slice` that immediately consumes it, well
 /// before the frame is returned to the fill ring.
 #[inline]
+/// UDP destination port and payload of an Ethernet frame, or `None` if it is
+/// not IPv4/UDP — following the payload into a GRE tunnel when there is one.
+///
+/// The port comes back because the caller has no other way to tell one diverted
+/// feed from another: a receiver binds a queue, not a port, so every port
+/// steered onto that queue arrives here indistinguishable. Reading it is free —
+/// those two bytes sit in the header this function has already walked.
+///
+/// Deliberately the same walk as the XDP program in `bpf/`, and it has to stay
+/// that way: the program decides what to redirect, this decides what to read,
+/// and a frame the program takes but this rejects is silently dropped. That is
+/// not hypothetical — GRE parsing was added to the program first, and the
+/// DoubleZero feed vanished the moment it was diverted, because this function
+/// still stopped at proto 47.
+///
+/// It re-checks rather than trusting the program, because a mismatch here reads
+/// header bytes as shred bytes instead of failing.
+///
+/// The length is taken from the UDP header, not from the frame: Ethernet pads
+/// short frames to 60 bytes, and that padding would otherwise be appended to
+/// the shred.
+fn udp_payload(frame: &[u8]) -> Option<(u16, &[u8])> {
+    const ETH_HDR_LEN: usize = 14;
+    const ETHERTYPE_IPV4: u16 = 0x0800;
+    const IPPROTO_UDP: u8 = 17;
+    const IPPROTO_GRE: u8 = 47;
+    const UDP_HDR_LEN: usize = 8;
+
+    if u16::from_be_bytes([*frame.get(12)?, *frame.get(13)?]) != ETHERTYPE_IPV4 {
+        return None;
+    }
+
+    let (ip, after_gre) = {
+        let outer = frame.get(ETH_HDR_LEN..)?;
+        match ipv4_payload(outer)? {
+            (IPPROTO_UDP, rest) => (rest, false),
+            (IPPROTO_GRE, gre) => (gre_inner_ipv4(gre)?, true),
+            _ => return None,
+        }
+    };
+    let udp = if after_gre {
+        match ipv4_payload(ip)? {
+            (IPPROTO_UDP, rest) => rest,
+            _ => return None,
+        }
+    } else {
+        ip
+    };
+
+    let dst_port = u16::from_be_bytes([*udp.get(2)?, *udp.get(3)?]);
+    let udp_len = u16::from_be_bytes([*udp.get(4)?, *udp.get(5)?]) as usize;
+    let payload = udp.get(UDP_HDR_LEN..)?;
+    // A frame truncated in flight would claim more than it carries.
+    Some((dst_port, payload.get(..udp_len.checked_sub(UDP_HDR_LEN)?)?))
+}
+
+/// `(protocol, payload)` of an IPv4 packet.
+///
+/// `ihl` is in 32-bit words and comes off the wire; below 5 it would point the
+/// payload inside the header itself.
+fn ipv4_payload(ip: &[u8]) -> Option<(u8, &[u8])> {
+    let version_ihl = *ip.first()?;
+    if version_ihl >> 4 != 4 {
+        return None;
+    }
+    let ihl = (version_ihl & 0x0f) as usize * 4;
+    if ihl < 20 {
+        return None;
+    }
+    Some((*ip.get(9)?, ip.get(ihl..)?))
+}
+
+/// Inner IPv4 packet of a GRE header, or `None` if it carries something else.
+///
+/// The optional fields are each four bytes and selected by the flags: checksum
+/// (RFC 2784), key and sequence (RFC 2890). The observed DoubleZero tunnel sets
+/// none of them and carries a bare 4-byte header, but reading the flags costs
+/// nothing and a tunnel that changes underneath us would otherwise be read at
+/// the wrong offset.
+fn gre_inner_ipv4(gre: &[u8]) -> Option<&[u8]> {
+    const GRE_BASE_LEN: usize = 4;
+    const FLAG_CHECKSUM: u16 = 0x8000;
+    const FLAG_KEY: u16 = 0x2000;
+    const FLAG_SEQUENCE: u16 = 0x1000;
+
+    let flags = u16::from_be_bytes([*gre.first()?, *gre.get(1)?]);
+    if u16::from_be_bytes([*gre.get(2)?, *gre.get(3)?]) != 0x0800 {
+        return None;
+    }
+
+    let mut len = GRE_BASE_LEN;
+    for flag in [FLAG_CHECKSUM, FLAG_KEY, FLAG_SEQUENCE] {
+        if flags & flag != 0 {
+            len += 4;
+        }
+    }
+    gre.get(len..)
+}
+
 fn frame_slice(umem: &Umem, desc: XdpDesc, frame_size: u64) -> &[u8] {
     let idx = (desc.addr / frame_size) as u32;
     let chunk = umem
@@ -433,5 +925,209 @@ fn pin_thread_to_core(core_id: usize) {
             "afxdp-rx: sched_setaffinity(core {core_id}) failed ({}), running unpinned",
             io::Error::last_os_error()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression: the first version of this built the array on the stack and
+    /// aborted before any socket was opened. Reaching the assertions at all is
+    /// most of the test; the alignment check covers the second trap, that the
+    /// obvious `vec![0u8; N]` replacement satisfies the size but not the
+    /// `align(4096)` xdpilone needs.
+    /// Destination port the frame helpers stamp, so the port assertions are
+    /// reading something the builder actually wrote rather than a zeroed field.
+    const TEST_DST_PORT: u16 = 20400;
+
+    /// Ethernet+IPv4+UDP frame carrying `payload`, with `ihl` 32-bit words of
+    /// IPv4 header and `pad` trailing bytes of Ethernet padding.
+    fn frame(payload: &[u8], ihl: u8, pad: usize) -> Vec<u8> {
+        let ip_hdr = ihl as usize * 4;
+        let mut f = vec![0u8; 14 + ip_hdr + 8 + payload.len() + pad];
+        f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        f[14] = 0x40 | ihl;
+        f[14 + 9] = 17;
+        let udp = 14 + ip_hdr;
+        f[udp + 2..udp + 4].copy_from_slice(&TEST_DST_PORT.to_be_bytes());
+        f[udp + 4..udp + 6].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        f[udp + 8..udp + 8 + payload.len()].copy_from_slice(payload);
+        f
+    }
+
+    #[test]
+    fn udp_payload_strips_headers() {
+        let shred = [7u8; 1203];
+        assert_eq!(udp_payload(&frame(&shred, 5, 0)).unwrap().1, &shred[..]);
+    }
+
+    /// The port is the only thing separating one diverted feed from another —
+    /// a receiver binds a queue, and every port steered onto that queue lands
+    /// in the same RX ring.
+    #[test]
+    fn udp_payload_reports_the_destination_port() {
+        let shred = [7u8; 1203];
+        assert_eq!(udp_payload(&frame(&shred, 5, 0)).unwrap().0, TEST_DST_PORT);
+        // Options-carrying header: the port moves with the UDP header, so a
+        // fixed offset would read two bytes of the IPv4 options instead.
+        assert_eq!(udp_payload(&frame(&shred, 10, 0)).unwrap().0, TEST_DST_PORT);
+    }
+
+    /// The tunnelled feed must report its INNER port; the outer header's is the
+    /// GRE carrier's and would file every DoubleZero shred under one feed.
+    #[test]
+    fn udp_payload_reports_the_inner_port_through_gre() {
+        let shred = [11u8; 300];
+        for flags in [0x0000u16, 0x8000, 0x2000, 0x1000, 0xB000] {
+            assert_eq!(
+                udp_payload(&gre_frame(&shred, flags)).unwrap().0,
+                TEST_DST_PORT,
+                "flags {flags:#06x}"
+            );
+        }
+    }
+
+    /// The mapping the race report is built on. Index in `divert_ports` is the
+    /// offset from the base, matching the order the caller registers names in.
+    #[test]
+    fn source_id_follows_the_port_order() {
+        let ports = [20400u16, 20200, 7733];
+        assert_eq!(source_id_for(4, &ports, 20400), 4);
+        assert_eq!(source_id_for(4, &ports, 20200), 5);
+        assert_eq!(source_id_for(4, &ports, 7733), 6);
+    }
+
+    /// A port the program redirected but this list does not carry must keep the
+    /// shred. Losing a label is an accounting error; losing a shred is not.
+    #[test]
+    fn an_unlisted_port_falls_back_to_the_base() {
+        assert_eq!(source_id_for(4, &[20400u16, 20200], 9999), 4);
+        assert_eq!(source_id_for(0, &[], 20400), 0);
+    }
+
+    /// The variable-length IPv4 header is why the UDP offset cannot be a
+    /// constant; an options-carrying header shifts the payload by 20 bytes.
+    #[test]
+    fn udp_payload_follows_ihl() {
+        let shred = [3u8; 64];
+        assert_eq!(udp_payload(&frame(&shred, 10, 0)).unwrap().1, &shred[..]);
+    }
+
+    /// Ethernet pads frames to 60 bytes. Trusting the frame length instead of
+    /// the UDP length would append that padding to a short shred.
+    #[test]
+    fn udp_payload_ignores_ethernet_padding() {
+        let short = [9u8; 4];
+        assert_eq!(udp_payload(&frame(&short, 5, 24)).unwrap().1, &short[..]);
+    }
+
+    /// GRE-encapsulated frame: Ethernet, outer IPv4 (proto 47), a GRE header
+    /// whose optional fields are selected by `flags`, then inner IPv4/UDP.
+    fn gre_frame(payload: &[u8], flags: u16) -> Vec<u8> {
+        let gre_len = 4 + 4
+            * ((flags & 0x8000 != 0) as usize
+                + (flags & 0x2000 != 0) as usize
+                + (flags & 0x1000 != 0) as usize);
+        let mut f = vec![0u8; 14 + 20 + gre_len + 20 + 8 + payload.len()];
+        f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        f[14] = 0x45;
+        f[14 + 9] = 47; // GRE
+        let gre = 14 + 20;
+        f[gre..gre + 2].copy_from_slice(&flags.to_be_bytes());
+        f[gre + 2..gre + 4].copy_from_slice(&0x0800u16.to_be_bytes());
+        let inner = gre + gre_len;
+        f[inner] = 0x45;
+        f[inner + 9] = 17; // UDP
+        let udp = inner + 20;
+        f[udp + 2..udp + 4].copy_from_slice(&TEST_DST_PORT.to_be_bytes());
+        f[udp + 4..udp + 6].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        f[udp + 8..udp + 8 + payload.len()].copy_from_slice(payload);
+        f
+    }
+
+    /// Regression: the XDP program learned to follow GRE before this did, and
+    /// the DoubleZero feed vanished the instant it was diverted — every frame
+    /// the program redirected was dropped here as "not UDP". The two walks have
+    /// to move together.
+    #[test]
+    fn udp_payload_follows_gre() {
+        let shred = [11u8; 1203];
+        assert_eq!(
+            udp_payload(&gre_frame(&shred, 0x0000)).unwrap().1,
+            &shred[..]
+        );
+    }
+
+    /// The optional GRE fields shift the inner packet by four bytes each; read
+    /// at a fixed offset the payload would start inside the inner IP header.
+    #[test]
+    fn udp_payload_follows_gre_with_optional_fields() {
+        let shred = [12u8; 300];
+        for flags in [0x8000u16, 0x2000, 0x1000, 0xB000] {
+            assert_eq!(
+                udp_payload(&gre_frame(&shred, flags)).unwrap().1,
+                &shred[..],
+                "flags {flags:#06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn udp_payload_rejects_gre_carrying_something_else() {
+        let mut f = gre_frame(&[1u8; 64], 0x0000);
+        // GRE protocol type -> not IPv4
+        f[14 + 20 + 2..14 + 20 + 4].copy_from_slice(&0x86DDu16.to_be_bytes());
+        assert!(udp_payload(&f).is_none(), "GRE carrying non-IPv4");
+
+        let mut g = gre_frame(&[1u8; 64], 0x0000);
+        g[14 + 20 + 4 + 9] = 6; // inner proto TCP
+        assert!(udp_payload(&g).is_none(), "GRE carrying TCP");
+
+        assert!(
+            udp_payload(&gre_frame(&[1u8; 64], 0x0000)[..30]).is_none(),
+            "truncated tunnel"
+        );
+    }
+
+    #[test]
+    fn udp_payload_rejects_non_ipv4_udp() {
+        let good = frame(&[1u8; 32], 5, 0);
+
+        let mut arp = good.clone();
+        arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        assert!(udp_payload(&arp).is_none(), "non-IPv4 EtherType");
+
+        // Exactly the DoubleZero case: the tunnel's frames arrive as proto 47
+        // and must fall through to the kernel rather than be read as shreds.
+        let mut gre = good.clone();
+        gre[14 + 9] = 47;
+        assert!(udp_payload(&gre).is_none(), "GRE");
+
+        let mut bad_ihl = good.clone();
+        bad_ihl[14] = 0x44;
+        assert!(udp_payload(&bad_ihl).is_none(), "ihl below the minimum");
+
+        assert!(udp_payload(&good[..20]).is_none(), "truncated frame");
+        assert!(udp_payload(&[]).is_none(), "empty frame");
+    }
+
+    /// A frame cut short in flight claims more payload than it carries; the
+    /// slice must fail rather than expose whatever follows in the UMEM.
+    #[test]
+    fn udp_payload_rejects_length_beyond_frame() {
+        let mut f = frame(&[5u8; 100], 5, 0);
+        let udp = 14 + 20;
+        f[udp + 4..udp + 6].copy_from_slice(&4000u16.to_be_bytes());
+        assert!(udp_payload(&f).is_none());
+    }
+
+    #[test]
+    fn umem_area_is_heap_allocated_and_page_aligned() {
+        let area = alloc_umem_area();
+        assert_eq!(core::mem::size_of::<UmemArea>(), UMEM_LEN);
+        assert_eq!(area.0.len(), UMEM_LEN);
+        assert_eq!(area.as_ref() as *const UmemArea as usize % 4096, 0);
+        assert!(area.0.iter().all(|&b| b == 0));
     }
 }

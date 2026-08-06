@@ -57,23 +57,37 @@ impl ShredRaceKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PacketFingerprint {
     len: usize,
-    hash: u64,
+    /// Hashed separately from [`Self::tail`] so a mismatch is diagnosable
+    /// rather than merely detectable.
+    ///
+    /// One combined hash reports *that* two copies of a shred differ and never
+    /// *where*, and on this deployment 55 % of one feed's duplicates differ —
+    /// large enough that "unexplained" is not an acceptable resting state for a
+    /// counter guarding shred integrity. `tcpdump` already refuted the framing
+    /// hypothesis (both feeds carry the same 1203/1228 payload lengths), so the
+    /// divergence is in content, and head-vs-tail is the next bisection. Costs
+    /// 8 bytes per tracked shred.
+    head: u64,
+    tail: u64,
 }
 
 impl PacketFingerprint {
     #[inline]
     fn new(packet: &[u8], full_packet_hash: bool) -> Self {
-        let mut hasher = AHasher::default();
+        let hash_of = |bytes: &[u8]| {
+            let mut hasher = AHasher::default();
+            bytes.hash(&mut hasher);
+            hasher.finish()
+        };
         if full_packet_hash || packet.len() <= 192 {
-            packet.hash(&mut hasher);
-        } else {
-            packet[..96].hash(&mut hasher);
-            packet.len().hash(&mut hasher);
-            packet[packet.len() - 96..].hash(&mut hasher);
+            // Too short to bisect: hash it whole and attribute any mismatch to
+            // the head, which is where the shred header lives.
+            return Self { len: packet.len(), head: hash_of(packet), tail: 0 };
         }
         Self {
             len: packet.len(),
-            hash: hasher.finish(),
+            head: hash_of(&packet[..96]),
+            tail: hash_of(&packet[packet.len() - 96..]),
         }
     }
 }
@@ -89,6 +103,12 @@ struct SourceRaceStats {
     first: AtomicU64,
     duplicate: AtomicU64,
     mismatch: AtomicU64,
+    /// Which region of a mismatching duplicate differs. A shred is immutable,
+    /// so two honest copies cannot differ at all — these say which half to
+    /// look at when they do.
+    mismatch_head: AtomicU64,
+    mismatch_tail: AtomicU64,
+    mismatch_len: AtomicU64,
     duplicate_delta_sum_us: AtomicU64,
     duplicate_delta_max_us: AtomicU64,
 }
@@ -99,6 +119,9 @@ impl SourceRaceStats {
             first: AtomicU64::new(0),
             duplicate: AtomicU64::new(0),
             mismatch: AtomicU64::new(0),
+            mismatch_head: AtomicU64::new(0),
+            mismatch_tail: AtomicU64::new(0),
+            mismatch_len: AtomicU64::new(0),
             duplicate_delta_sum_us: AtomicU64::new(0),
             duplicate_delta_max_us: AtomicU64::new(0),
         }
@@ -189,6 +212,15 @@ impl ShredRaceTracker {
                 stats.duplicate.fetch_add(1, Ordering::Relaxed);
                 if first.fingerprint != fingerprint {
                     stats.mismatch.fetch_add(1, Ordering::Relaxed);
+                    if first.fingerprint.len != fingerprint.len {
+                        stats.mismatch_len.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if first.fingerprint.head != fingerprint.head {
+                        stats.mismatch_head.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if first.fingerprint.tail != fingerprint.tail {
+                        stats.mismatch_tail.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 stats
                     .duplicate_delta_sum_us
@@ -225,6 +257,9 @@ impl ShredRaceTracker {
                     first: stats.first.load(Ordering::Relaxed),
                     duplicate,
                     mismatch: stats.mismatch.load(Ordering::Relaxed),
+                    mismatch_head: stats.mismatch_head.load(Ordering::Relaxed),
+                    mismatch_tail: stats.mismatch_tail.load(Ordering::Relaxed),
+                    mismatch_len: stats.mismatch_len.load(Ordering::Relaxed),
                     duplicate_delta_mean_us: delta_sum.checked_div(duplicate).unwrap_or(0),
                     duplicate_delta_max_us: stats.duplicate_delta_max_us.load(Ordering::Relaxed),
                 }
@@ -251,6 +286,11 @@ pub struct RaceSourceSnapshot {
     pub first: u64,
     pub duplicate: u64,
     pub mismatch: u64,
+    /// Where the mismatching duplicates differ. Sums may exceed `mismatch`:
+    /// one packet can differ in more than one region.
+    pub mismatch_head: u64,
+    pub mismatch_tail: u64,
+    pub mismatch_len: u64,
     pub duplicate_delta_mean_us: u64,
     pub duplicate_delta_max_us: u64,
 }
@@ -292,6 +332,37 @@ mod tests {
         assert_eq!(snap.sources[1].duplicate, 1);
         assert_eq!(snap.sources[1].mismatch, 0);
         assert_eq!(snap.sources[1].duplicate_delta_mean_us, 5);
+    }
+
+    /// The diagnostic must attribute a mismatch to the region that actually
+    /// differs, or it answers the wrong question about the 55 % this exists for.
+    #[test]
+    fn a_mismatch_is_attributed_to_the_region_that_differs() {
+        let race = ShredRaceTracker::new(3, 32);
+        // A real shred is 1203/1228 bytes; the helper builds the 88-byte header
+        // only, so pad it past the 192-byte floor where the bisection applies.
+        let mut p = packet(10, 7);
+        p.resize(1203, 0);
+
+        let mut head_only = p.clone();
+        head_only[10] ^= 0xff; // inside the first 96 bytes
+        let mut tail_only = p.clone();
+        let n = tail_only.len();
+        tail_only[n - 10] ^= 0xff; // inside the last 96 bytes
+
+        assert!(race.should_forward(0, &p, 1_000));
+        assert!(!race.should_forward(1, &head_only, 2_000));
+        assert!(!race.should_forward(2, &tail_only, 3_000));
+
+        let snap = race.snapshot();
+        assert_eq!(snap.sources[1].mismatch_head, 1, "head change not attributed");
+        assert_eq!(snap.sources[1].mismatch_tail, 0, "tail flagged for a head change");
+        assert_eq!(snap.sources[2].mismatch_tail, 1, "tail change not attributed");
+        assert_eq!(snap.sources[2].mismatch_head, 0, "head flagged for a tail change");
+        // Lengths are equal here, which is exactly the production case:
+        // `tcpdump` shows both feeds carrying the same 1203/1228 payloads.
+        assert_eq!(snap.sources[1].mismatch_len, 0);
+        assert_eq!(snap.sources[2].mismatch_len, 0);
     }
 
     #[test]

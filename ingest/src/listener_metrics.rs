@@ -1,9 +1,6 @@
-//! Ingest-side observability: UDP listener counters and pipeline latency tracker.
+//! Ingest-side observability: UDP listener counters.
 
-use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Default)]
 pub struct ListenerMetrics {
@@ -76,103 +73,6 @@ impl ListenerSnapshot {
             self.batch_age_mean_us,
             self.batch_age_max_us
         )
-    }
-}
-
-/// Ring buffer size for latency samples (must be power of 2 for fast modulo).
-const LATENCY_RING_SIZE: usize = 1024;
-
-/// Lightweight pipeline latency tracker using a sorted ring buffer.
-///
-/// Tracks decoder-to-emit latency (from `first_seen_ns` to emit time) to identify
-/// bottlenecks in the shred → transaction pipeline. Reports p50/p99 percentiles.
-///
-/// The ring buffer avoids heap allocation on the hot path — we just overwrite
-/// the oldest entry when full.
-#[derive(Debug)]
-pub struct LatencyTracker {
-    /// Ring buffer of latency samples in microseconds.
-    samples: Vec<u64>,
-    /// Current write position in the ring buffer.
-    write_pos: usize,
-}
-
-impl LatencyTracker {
-    pub fn new() -> Self {
-        Self {
-            samples: Vec::with_capacity(LATENCY_RING_SIZE),
-            write_pos: 0,
-        }
-    }
-
-    /// `first_seen_ns` is nanoseconds since Unix epoch.
-    #[inline]
-    pub fn record_from_ns(&mut self, first_seen_ns: u64) {
-        let now_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-
-        if now_ns <= first_seen_ns {
-            return; // Clock skew or same-instant, skip
-        }
-
-        let latency_us = (now_ns - first_seen_ns) / 1_000; // ns → μs
-        self.record_us(latency_us);
-    }
-
-    /// Record a raw latency in microseconds.
-    #[inline]
-    pub fn record_us(&mut self, latency_us: u64) {
-        if self.samples.len() < LATENCY_RING_SIZE {
-            self.samples.push(latency_us);
-        } else {
-            self.samples[self.write_pos] = latency_us;
-        }
-        self.write_pos = (self.write_pos + 1) % LATENCY_RING_SIZE;
-    }
-
-    /// Drain the sample ring into a fresh `Vec`, resetting the ring to empty.
-    /// Workers call this on each `MetricsRequest` so samples flow back through
-    /// the metrics channel instead of being held behind a lock on the hot path.
-    #[inline]
-    pub fn drain_samples(&mut self) -> Vec<u64> {
-        let out = std::mem::take(&mut self.samples);
-        self.write_pos = 0;
-        out
-    }
-
-    /// Render a p50/p99 summary from a merged set of raw μs samples.
-    /// Used by the metrics loop to aggregate per-worker drains into one view;
-    /// avoids needing a live `LatencyTracker` on the aggregation side.
-    pub fn summary_of(samples: &[u64], total_samples: u64) -> String {
-        let (p50, p99) = match percentiles_sorted(samples) {
-            Some((a, b)) => (a, b),
-            None => (0, 0),
-        };
-        format!(
-            "latency_p50={}μs p99={}μs samples={}",
-            p50, p99, total_samples
-        )
-    }
-}
-
-/// Sort a copy of `samples` and return (p50, p99). `None` when empty.
-fn percentiles_sorted(samples: &[u64]) -> Option<(u64, u64)> {
-    if samples.is_empty() {
-        return None;
-    }
-    let mut sorted = samples.to_vec();
-    sorted.sort_unstable();
-    let idx = |pct: f64| -> usize { ((pct / 100.0) * (sorted.len() - 1) as f64).round() as usize };
-    let p50 = sorted[idx(50.0).min(sorted.len() - 1)];
-    let p99 = sorted[idx(99.0).min(sorted.len() - 1)];
-    Some((p50, p99))
-}
-
-impl Default for LatencyTracker {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

@@ -9,16 +9,19 @@ use bytes::Bytes;
 pub mod batch;
 mod engine;
 pub mod fec;
+pub mod latency;
 pub mod metrics;
 pub mod parallel;
 mod types;
+
+pub use latency::LatencyTracker;
 
 pub use engine::{
     DEFAULT_CLEANUP_BATCH_INTERVAL, DEFAULT_SLOT_LOOKBACK, MAX_CLEANUP_BATCH_INTERVAL,
     MAX_SLOT_LOOKBACK, ParsedShredHeader, ShredDecoder, extract_slot, extract_slot_shred_only,
     parse_shred_header, parse_transaction_fast,
 };
-pub use types::{DecodeResult, DecodedTransaction, RawDecodeResult};
+pub use types::{DecodePath, DecodeResult, DecodedTransaction, RawDecodeResult};
 
 /// `Bytes` so downstream slicing stays zero-copy.
 pub type PacketBatch = Vec<Bytes>;

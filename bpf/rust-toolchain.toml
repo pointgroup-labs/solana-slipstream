@@ -1,0 +1,5 @@
+# aya-ebpf needs nightly: the BPF target has no prebuilt std, so `-Z build-std`
+# compiles `core` from source, and that flag is nightly-only.
+[toolchain]
+channel = "nightly"
+components = ["rust-src", "rustfmt", "clippy"]
