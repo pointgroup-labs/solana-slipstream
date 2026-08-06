@@ -10,6 +10,7 @@ bytes = { workspace = true }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 solana-ledger = { version = "4.0", features = ["agave-unstable-api"] }
 solana-slipstream-decoder = { path = "../decoder" }
+solana-slipstream-ingest = { path = "../ingest" }
 
 [features]
 # Opt-in allocator swap for the A/B run documented under
@@ -23,4 +24,8 @@ tikv-jemallocator = { version = "0.7", optional = true }
 
 [[bench]]
 name = "decode"
+harness = false
+
+[[bench]]
+name = "race"
 harness = false
