@@ -1,13 +1,24 @@
 //! Cost of the race gates on the hot path.
 //!
-//! `first` is the miss path (insert), `duplicate` is the hit path (lookup +
-//! delta arithmetic), `evict` forces the per-shard `retain` scan by advancing
-//! the slot past the retention window. Read `duplicate` as the steady-state
-//! cost: in a healthy two-source race roughly half of all calls are duplicates.
-//!
 //! Both gates are called once per transaction (tx race) or once per packet
 //! (shred race) on the delivery path, so these numbers are a per-item tax, not
 //! a per-batch one.
+//!
+//! # Which number to read
+//!
+//! - **`duplicate`** — the hit path (lookup + delta arithmetic). Read this as
+//!   the steady state: in a healthy two-source race roughly half of all calls
+//!   are duplicates.
+//! - **`evict`** — the honest miss path. The slot advances every iteration with
+//!   `slot_retention = 1`, so the per-shard `retain` scan runs *and* the map
+//!   stays bounded, which is what production does.
+//! - **`first`** — an UPPER BOUND, not a steady state. It inserts a fresh key on
+//!   every iteration at a fixed slot, so nothing is ever evicted and the map
+//!   grows without limit for the length of the run. What it measures is
+//!   dominated by allocation and rehashing of an ever-growing `AHashMap`, not
+//!   by the gate. It is kept because a regression there still signals a
+//!   regression in the insert path — just do not quote it as the cost of a
+//!   cache miss.
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use solana_slipstream_ingest::{ShredRaceTracker, TxRaceTracker, TxRaceVerdict};
