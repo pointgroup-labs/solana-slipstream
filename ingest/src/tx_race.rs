@@ -143,6 +143,7 @@ impl TxRaceTracker {
             tracked_txs: self.race.tracked(),
             highest_slot: self.race.highest_slot(),
             malformed_signatures: self.malformed_signatures.load(Ordering::Relaxed),
+            cross_slot_repeats: self.race.cross_slot_repeats(),
             sources,
         }
     }
@@ -155,6 +156,11 @@ pub struct TxRaceSnapshot {
     /// Non-zero only when a peer is feeding garbage. Investigate before trusting
     /// any other number on the line.
     pub malformed_signatures: u64,
+    /// The same signature presented from two different slots. Every one is a
+    /// transaction the shred path would have delivered twice with no tx-ready
+    /// source configured, and delivers once with one configured — so a non-zero
+    /// value means enabling the race changes the shred path's own output.
+    pub cross_slot_repeats: u64,
     pub sources: Vec<TxRaceSourceSnapshot>,
 }
 
@@ -296,6 +302,44 @@ mod tests {
         assert_eq!(race.snapshot().sources[1].rejected_slots, 1);
         // The real slot is still the highest, so eviction still works normally.
         assert_eq!(race.snapshot().highest_slot, 300_000_000);
+    }
+
+    /// A signature re-presented from a DIFFERENT slot is not the same event as a
+    /// competitor's copy of the same event. Count them apart so the operator can
+    /// see whether keying on the signature alone costs anything real.
+    #[test]
+    fn a_repeat_from_a_later_slot_is_counted_separately() {
+        let race = TxRaceTracker::new(2, 64);
+        let s = sig(7);
+        assert_eq!(race.gate(0, &s, 300_000_000, 1_000), TxRaceVerdict::Deliver);
+        race.confirm_delivered(&s);
+
+        // Same source, same signature, later slot — a re-inclusion, not a race loss.
+        assert_eq!(
+            race.gate(0, &s, 300_000_005, 9_000),
+            TxRaceVerdict::Suppress
+        );
+
+        let snap = race.snapshot();
+        assert_eq!(snap.cross_slot_repeats, 1);
+        assert_eq!(
+            snap.sources[0].duplicate, 1,
+            "still counted as a duplicate — this task only makes it visible"
+        );
+    }
+
+    /// The ordinary case must not be miscounted as a cross-slot repeat.
+    #[test]
+    fn a_same_slot_competitor_copy_is_not_a_cross_slot_repeat() {
+        let race = TxRaceTracker::new(2, 64);
+        let s = sig(7);
+        assert_eq!(race.gate(0, &s, 300_000_000, 1_000), TxRaceVerdict::Deliver);
+        race.confirm_delivered(&s);
+        assert_eq!(
+            race.gate(1, &s, 300_000_000, 2_000),
+            TxRaceVerdict::Suppress
+        );
+        assert_eq!(race.snapshot().cross_slot_repeats, 0);
     }
 
     /// A walkover is not a head-to-head win. Without this split, `first` on the

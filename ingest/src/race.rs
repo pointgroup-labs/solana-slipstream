@@ -191,6 +191,7 @@ impl ShredRaceTracker {
                 RaceSourceSnapshot {
                     source_id,
                     first: s.first,
+                    uncontested: s.uncontested,
                     duplicate: s.duplicate,
                     mismatch: mm.total.load(Ordering::Relaxed),
                     mismatch_head: mm.head.load(Ordering::Relaxed),
@@ -198,12 +199,15 @@ impl ShredRaceTracker {
                     mismatch_len: mm.len.load(Ordering::Relaxed),
                     duplicate_delta_mean_us: s.duplicate_delta_mean_us,
                     duplicate_delta_max_us: s.duplicate_delta_max_us,
+                    earlier_but_lost: s.earlier_but_lost,
+                    earlier_but_lost_mean_us: s.earlier_but_lost_mean_us,
                 }
             })
             .collect();
         RaceSnapshot {
             tracked_shreds: self.race.tracked(),
             highest_slot: self.race.highest_slot(),
+            cross_slot_repeats: self.race.cross_slot_repeats(),
             sources,
         }
     }
@@ -213,13 +217,21 @@ impl ShredRaceTracker {
 pub struct RaceSnapshot {
     pub tracked_shreds: usize,
     pub highest_slot: u64,
+    /// The same packet key seen under two different slots. Should be 0 for
+    /// shreds — the slot is part of the key — so a non-zero value means a source
+    /// is feeding slots that do not survive the sanity bounds.
+    pub cross_slot_repeats: u64,
     pub sources: Vec<RaceSourceSnapshot>,
 }
 
 #[derive(Debug, Clone)]
 pub struct RaceSourceSnapshot {
     pub source_id: usize,
+    /// Wins, including walkovers no other source contested.
     pub first: u64,
+    /// Wins no other source ever presented a copy for. `first - uncontested` is
+    /// the head-to-head number.
+    pub uncontested: u64,
     pub duplicate: u64,
     pub mismatch: u64,
     /// Where the mismatching duplicates differ. Sums may exceed `mismatch`:
@@ -229,6 +241,10 @@ pub struct RaceSourceSnapshot {
     pub mismatch_len: u64,
     pub duplicate_delta_mean_us: u64,
     pub duplicate_delta_max_us: u64,
+    /// Losses where this source's own `arrival_ns` was *earlier* than the
+    /// winner's — races the wall clock says it should have won.
+    pub earlier_but_lost: u64,
+    pub earlier_but_lost_mean_us: u64,
 }
 
 #[cfg(test)]

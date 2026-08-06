@@ -117,6 +117,10 @@ pub struct FirstArrivalRace<K: RaceKey, X: Copy> {
     stats: Vec<Stats>,
     highest_slot: AtomicU64,
     slot_retention: u64,
+    /// The same key presented from two *different* slots — not a competitor's
+    /// copy of one event but the same transaction appearing in another block.
+    /// Instrumentation only; see [`Self::cross_slot_repeats`].
+    cross_slot_repeats: AtomicU64,
 }
 
 impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
@@ -126,11 +130,24 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
             stats: (0..num_sources.max(1)).map(|_| Stats::default()).collect(),
             highest_slot: AtomicU64::new(0),
             slot_retention: slot_retention.max(1),
+            cross_slot_repeats: AtomicU64::new(0),
         }
     }
 
     pub fn num_sources(&self) -> usize {
         self.stats.len()
+    }
+
+    /// How often the same key was presented from two different slots.
+    ///
+    /// Keyed on the signature alone, a transaction legitimately re-included in a
+    /// later block (a client retry landing after the first inclusion was forked
+    /// out) is indistinguishable at decision time from a competitor's copy. This
+    /// counter says how often that actually happens, which is the prerequisite
+    /// for deciding whether the key must become `(slot, signature)` — see
+    /// `docs/tx-race-measurement.md`.
+    pub fn cross_slot_repeats(&self) -> u64 {
+        self.cross_slot_repeats.load(Ordering::Relaxed)
     }
 
     /// Replace a slot that cannot be real with the current highest, before it
@@ -200,6 +217,13 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
                     self.stats[winner.src]
                         .contested_wins
                         .fetch_add(1, Ordering::Relaxed);
+                }
+                if winner.slot != slot {
+                    // Same key, different slot: not a competitor's copy of one
+                    // event but the same signature appearing in another block.
+                    // Keyed on the signature alone we cannot tell them apart at
+                    // decision time — this counter says how often that matters.
+                    self.cross_slot_repeats.fetch_add(1, Ordering::Relaxed);
                 }
                 let stats = &self.stats[source_id];
                 stats.duplicate.fetch_add(1, Ordering::Relaxed);
