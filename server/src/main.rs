@@ -97,9 +97,7 @@ use crate::{
     proto::Transaction,
     server::spawn_grpc_server,
     server_metrics::ServerMetrics,
-    tx_source::{
-        TxSourceCtx, build_tx_ready_sources, count_enabled_tx_ready,
-    },
+    tx_source::{TxSourceCtx, build_tx_ready_sources, count_enabled_tx_ready},
 };
 
 #[derive(Parser, Debug)]
@@ -412,8 +410,8 @@ fn main() -> anyhow::Result<()> {
     // factory will use — one race slot per enabled source plus slot 0 for the
     // shred pipeline.
     let enabled_tx_ready = count_enabled_tx_ready(&config);
-    let tx_race = (enabled_tx_ready > 0)
-        .then(|| Arc::new(TxRaceTracker::new(1 + enabled_tx_ready, 64)));
+    let tx_race =
+        (enabled_tx_ready > 0).then(|| Arc::new(TxRaceTracker::new(1 + enabled_tx_ready, 64)));
 
     info!("Starting gRPC server...");
     let grpc_handle = spawn_grpc_server(
@@ -585,10 +583,12 @@ fn main() -> anyhow::Result<()> {
         exit.clone(),
         listener_metrics.clone(),
         server_metrics.clone(),
-        race_tracker.clone(),
-        race_source_names,
-        tx_race.clone(),
-        tx_race_source_names,
+        RaceViews {
+            shred: race_tracker.clone(),
+            shred_names: race_source_names,
+            tx: tx_race.clone(),
+            tx_names: tx_race_source_names,
+        },
         metrics_interval,
     );
 
@@ -1231,6 +1231,17 @@ fn run_loopback_bench_rtc(pcap_path: &str, rate_pps: u64) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// The two race trackers and their metrics column labels, passed together so
+/// `run_main_loop` and `report_metrics` cannot receive a tracker paired with the
+/// wrong names vec — they are two `Vec<String>` with nothing else to tell them
+/// apart.
+struct RaceViews {
+    shred: Option<Arc<ShredRaceTracker>>,
+    shred_names: Vec<String>,
+    tx: Option<Arc<TxRaceTracker>>,
+    tx_names: Vec<String>,
+}
+
 /// Metrics-ticker loop. With worker-direct emit, the hot path never passes
 /// through this thread — listeners route to workers, workers broadcast to gRPC.
 /// This loop owns the decoder solely for lifecycle (shutdown). When metrics are
@@ -1241,10 +1252,7 @@ fn run_main_loop(
     exit: Arc<AtomicBool>,
     listener_metrics: Arc<ListenerMetrics>,
     server_metrics: Arc<ServerMetrics>,
-    race_tracker: Option<Arc<ShredRaceTracker>>,
-    race_source_names: Vec<String>,
-    tx_race_tracker: Option<Arc<TxRaceTracker>>,
-    tx_race_source_names: Vec<String>,
+    races: RaceViews,
     metrics_interval: Option<Duration>,
 ) -> ParallelDecoder {
     let Some(metrics_interval) = metrics_interval else {
@@ -1263,10 +1271,10 @@ fn run_main_loop(
                 &parallel_decoder,
                 &listener_metrics,
                 &server_metrics,
-                race_tracker.as_deref(),
-                &race_source_names,
-                tx_race_tracker.as_deref(),
-                &tx_race_source_names,
+                races.shred.as_deref(),
+                &races.shred_names,
+                races.tx.as_deref(),
+                &races.tx_names,
             );
             last_report = Instant::now();
             continue;
@@ -1282,10 +1290,10 @@ fn run_main_loop(
         &parallel_decoder,
         &listener_metrics,
         &server_metrics,
-        race_tracker.as_deref(),
-        &race_source_names,
-        tx_race_tracker.as_deref(),
-        &tx_race_source_names,
+        races.shred.as_deref(),
+        &races.shred_names,
+        races.tx.as_deref(),
+        &races.tx_names,
     );
     // Returned, not shut down here: the listeners hold clones of the worker
     // senders, so workers won't see channel disconnect until the listeners stop.

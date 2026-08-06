@@ -19,11 +19,7 @@
 
 pub mod config;
 
-use std::{
-    collections::HashMap,
-    sync::atomic::Ordering,
-    time::Duration,
-};
+use std::{collections::HashMap, sync::atomic::Ordering, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -172,7 +168,10 @@ impl ShrederSource {
             .map_err(|e| anyhow::anyhow!("shreder subscribe rpc failed: {e}"))?
             .into_inner();
 
-        info!("shreder stream established endpoint={}", self.config.endpoint);
+        info!(
+            "shreder stream established endpoint={}",
+            self.config.endpoint
+        );
 
         let mut received: u64 = 0;
         loop {

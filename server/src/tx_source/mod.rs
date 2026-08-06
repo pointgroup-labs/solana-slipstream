@@ -126,7 +126,10 @@ impl TxSourceCtx {
             return false;
         }
 
-        if !self.tx_race.should_forward_tx(src_id, signature, slot, now_ns) {
+        if !self
+            .tx_race
+            .should_forward_tx(src_id, signature, slot, now_ns)
+        {
             return false;
         }
 

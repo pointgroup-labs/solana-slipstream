@@ -82,7 +82,11 @@ impl PacketFingerprint {
         if full_packet_hash || packet.len() <= 192 {
             // Too short to bisect: hash it whole and attribute any mismatch to
             // the head, which is where the shred header lives.
-            return Self { len: packet.len(), head: hash_of(packet), tail: 0 };
+            return Self {
+                len: packet.len(),
+                head: hash_of(packet),
+                tail: 0,
+            };
         }
         Self {
             len: packet.len(),
@@ -355,10 +359,22 @@ mod tests {
         assert!(!race.should_forward(2, &tail_only, 3_000));
 
         let snap = race.snapshot();
-        assert_eq!(snap.sources[1].mismatch_head, 1, "head change not attributed");
-        assert_eq!(snap.sources[1].mismatch_tail, 0, "tail flagged for a head change");
-        assert_eq!(snap.sources[2].mismatch_tail, 1, "tail change not attributed");
-        assert_eq!(snap.sources[2].mismatch_head, 0, "head flagged for a tail change");
+        assert_eq!(
+            snap.sources[1].mismatch_head, 1,
+            "head change not attributed"
+        );
+        assert_eq!(
+            snap.sources[1].mismatch_tail, 0,
+            "tail flagged for a head change"
+        );
+        assert_eq!(
+            snap.sources[2].mismatch_tail, 1,
+            "tail change not attributed"
+        );
+        assert_eq!(
+            snap.sources[2].mismatch_head, 0,
+            "head flagged for a tail change"
+        );
         // Lengths are equal here, which is exactly the production case:
         // `tcpdump` shows both feeds carrying the same 1203/1228 payloads.
         assert_eq!(snap.sources[1].mismatch_len, 0);

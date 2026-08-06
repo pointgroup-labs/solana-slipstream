@@ -52,3 +52,8 @@ CLAUDE.md
 /docs/superpowers
 
 /plans
+
+# Operator configs — real endpoints and auth tokens, never committed.
+/tx-race.toml
+/jito-standalone.toml
+/Cross.toml

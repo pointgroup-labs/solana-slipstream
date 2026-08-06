@@ -728,15 +728,9 @@ mod tests {
 
         let config: Config = toml::from_str(toml_str).unwrap();
         assert_eq!(config.tx_ready_sources.len(), 2);
-        assert_eq!(
-            config.tx_ready_sources[0].name(),
-            Some("shreder-fra")
-        );
+        assert_eq!(config.tx_ready_sources[0].name(), Some("shreder-fra"));
         assert!(config.tx_ready_sources[0].enabled());
-        assert_eq!(
-            config.tx_ready_sources[1].name(),
-            Some("shreder-ams")
-        );
+        assert_eq!(config.tx_ready_sources[1].name(), Some("shreder-ams"));
         assert!(!config.tx_ready_sources[1].enabled());
 
         // Only enabled entries take a race slot: here 1, so the race would be
@@ -839,23 +833,5 @@ mod tests {
             .expect("example account_include must land at top level and be non-empty");
         // Every listed key is a valid 32-byte base58 pubkey (none silently dropped).
         assert_eq!(decoded.len(), config.account_include.len());
-    }
-
-    // Guards the shipped tx-race config the same way: it parses, its top-level
-    // `account_include` decodes cleanly, and the single shreder source inherits
-    // that list (sets no per-source override).
-    #[test]
-    fn test_tx_race_file_parses() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("tx-race.toml");
-        let config = Config::from_file(&path)
-            .unwrap_or_else(|e| panic!("tx-race.toml failed to parse: {e}"));
-        let decoded = config
-            .decoded_account_include()
-            .expect("tx-race account_include must land at top level and be non-empty");
-        assert_eq!(decoded.len(), config.account_include.len());
-        let TxReadySourceConfig::Shreder(shreder) = &config.tx_ready_sources[0];
-        assert_eq!(shreder.account_include, None);
     }
 }

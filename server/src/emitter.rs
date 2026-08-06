@@ -68,18 +68,18 @@ impl Emitter for GrpcEmitter {
                 continue;
             }
 
-            // Race gate second: among in-scope transactions only. If the shreder
-            // already won this signature, drop the shred copy so clients see no
-            // double-delivery.
-            if let Some(race) = &self.tx_race {
-                if !race.should_forward_tx(
+            // Race gate second: among in-scope transactions only. If another
+            // source already won this signature, drop this copy so clients see
+            // no double-delivery.
+            if self.tx_race.as_ref().is_some_and(|race| {
+                !race.should_forward_tx(
                     SRC_SLIPSTREAM,
                     &tx.signature,
                     result.slot,
                     result.first_seen_ns,
-                ) {
-                    continue;
-                }
+                )
+            }) {
+                continue;
             }
 
             let proto_tx = Transaction {
@@ -187,14 +187,15 @@ mod tests {
         let (tx_sender, _rx) = broadcast::channel(16);
         let metrics = Arc::new(ServerMetrics::new());
         let race = Arc::new(TxRaceTracker::new(1, 50));
-        let mut emitter =
-            GrpcEmitter::new(registry, tx_sender, metrics, Some(Arc::clone(&race)));
+        let mut emitter = GrpcEmitter::new(registry, tx_sender, metrics, Some(Arc::clone(&race)));
 
         // tx(1,7) matches the filter; tx(2,9) does not.
         emitter.emit(DecodeResult {
             slot: 5,
             transactions: vec![tx(1, 7), tx(2, 9)],
             first_seen_ns: 1,
+            path: DecodePath::FecSet,
+            fec_first_seen_ns: None,
         });
 
         let snap = race.snapshot();
