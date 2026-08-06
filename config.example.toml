@@ -119,20 +119,34 @@ broadcast_buffer_size = 10000
 # a first-class race competitor against the shred-decode pipeline (src0 =
 # "slipstream") on the transaction signature: the first source to produce a
 # signature wins and is forwarded to clients; every other copy is dropped.
-# Per-source stats print on the TX_RACE metrics line (first / dup / dup_mean_us),
-# one column per source.
+# Per-source stats print on the TX_RACE metrics line; see
+# docs/tx-race-measurement.md for what each column does and does not prove.
 #
 # `type = "shreder"` = shreder.xyz binary-transaction gRPC. Any number of entries
 # can run in parallel; each gets its own race column. `name` labels the column
 # (defaults to the type, or "shreder-N" for several unnamed same-type entries).
+#
+# `endpoint` is REQUIRED and must carry an http:// or https:// scheme. There is
+# no default: a typo'd key must not silently open a stream to somebody's
+# production host and consume a race slot.
+#
+# `x_token` over http:// is REFUSED at startup — the token would go out in the
+# clear on every reconnect. Use https:// or drop the token.
+#
+# Omitting `account_include` inherits the top-level list, so this source races
+# the shred path on the same set. Set a per-source list to override it. An
+# enabled source that resolves to an EMPTY set is a startup error, not a
+# silent no-op that still takes a race slot.
+#
+# Every line in the block below is a valid key/value the moment its leading
+# "# " is stripped — uncommenting the block wholesale yields parseable TOML.
 # [[tx_ready_sources]]
 # type = "shreder"
 # name = "shreder-fra"
 # enabled = true
-# endpoint = "http://fra.binary.shreder.xyz:9991"
+# endpoint = "https://fra.binary.shreder.xyz:9991"
 # x_token = ""                       # optional; sent as the x-token metadata header
-# account_include omitted => inherit the top-level `account_include` (races the
-# shred path on the same set). Set a per-source list here to override it.
+# account_include = ["..."]          # optional; omit to inherit the top-level list
 # reconnect_backoff_ms = 500
 # max_backoff_ms = 10000
 # connect_timeout_ms = 5000
@@ -142,7 +156,7 @@ broadcast_buffer_size = 10000
 # [[tx_ready_sources]]
 # type = "shreder"
 # name = "shreder-ams"
-# endpoint = "http://ams.binary.shreder.xyz:9991"
+# endpoint = "https://ams.binary.shreder.xyz:9991"
 
 
 [logging]

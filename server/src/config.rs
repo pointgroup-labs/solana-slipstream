@@ -142,6 +142,20 @@ impl Default for Config {
     }
 }
 
+/// The configured account set in the two shapes the two racing arms need, built
+/// from one validated list so they cannot diverge.
+///
+/// `base58.len() == decoded.len()` unless the list itself holds duplicates —
+/// `decoded` is a set. Both are derived from the same entries, so a key present
+/// in one is present in the other.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedAccounts {
+    /// Verbatim, for tx-ready sources that filter server-side by string.
+    pub base58: Vec<String>,
+    /// Decoded, for the shred path's [`FilterRegistry`] and the race scope.
+    pub decoded: HashSet<[u8; 32]>,
+}
+
 impl Config {
     pub fn from_file(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
@@ -151,7 +165,15 @@ impl Config {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        self.decoder.validate()
+        self.decoder.validate()?;
+        // Both were previously unvalidated: a malformed account key was dropped
+        // in silence, and a `[[tx_ready_sources]]` entry was never inspected at
+        // all until its first connection attempt.
+        self.resolve_account_include()?;
+        for entry in &self.tx_ready_sources {
+            entry.validate()?;
+        }
+        Ok(())
     }
 
     /// Returns configured `shred_sources`, or a single legacy source from
@@ -217,28 +239,33 @@ impl Config {
         }
     }
 
-    /// Decode `account_include` (base58 strings) into raw `[u8; 32]` keys for
-    /// the shred-path [`FilterRegistry`] registration. Uses the exact same
-    /// `bs58::decode → len == 32` pipeline the gRPC server applies to subscriber
-    /// filters, so config keys and subscriber keys are byte-identical and match
-    /// the same transactions. Malformed or wrong-length entries are silently
-    /// dropped (they can never match a real 32-byte pubkey).
-    pub fn decoded_account_include(&self) -> Option<HashSet<[u8; 32]>> {
-        if self.account_include.is_empty() {
-            return None;
+    /// Resolve `account_include` once, for **both** racing arms.
+    ///
+    /// The shred path filters on decoded 32-byte keys while a tx-ready source
+    /// sends the raw base58 strings to its provider. The previous helper
+    /// (`decoded_account_include`, removed) silently dropped anything that did
+    /// not decode, so one typo gave the shred path 11 accounts and the shreder
+    /// 12 — the race stopped being apples-to-apples with no error anywhere.
+    /// This returns both views built from one validated list, and names the
+    /// offending key instead of dropping it.
+    pub fn resolve_account_include(&self) -> anyhow::Result<ResolvedAccounts> {
+        let mut decoded = HashSet::with_capacity(self.account_include.len());
+        for key in &self.account_include {
+            let bytes = bs58::decode(key)
+                .into_vec()
+                .map_err(|e| anyhow::anyhow!("account_include entry {key:?} is not base58: {e}"))?;
+            let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                anyhow::anyhow!(
+                    "account_include entry {key:?} decodes to {} bytes, not 32",
+                    bytes.len()
+                )
+            })?;
+            decoded.insert(arr);
         }
-        let set: HashSet<[u8; 32]> = self
-            .account_include
-            .iter()
-            .filter_map(|s| bs58::decode(s).into_vec().ok())
-            .filter(|v| v.len() == 32)
-            .map(|v| {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&v);
-                arr
-            })
-            .collect();
-        Some(set)
+        Ok(ResolvedAccounts {
+            base58: self.account_include.clone(),
+            decoded,
+        })
     }
 
     pub fn to_server_config(&self) -> ServerConfig {
@@ -670,23 +697,13 @@ mod tests {
 
         let config: Config = toml::from_str(toml_str).unwrap();
         assert!(config.account_include.is_empty());
-        assert!(config.decoded_account_include().is_none());
-    }
-
-    #[test]
-    fn test_decoded_account_include_parses_base58() {
-        // Valid base58 32-byte keys decode; a malformed/short entry is dropped.
-        let toml_str = r#"
-            account_include = [
-                "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
-                "not-valid-base58!!",
-            ]
-        "#;
-
-        let config: Config = toml::from_str(toml_str).unwrap();
-        let decoded = config.decoded_account_include().expect("non-empty");
-        // Only the well-formed 32-byte key survives.
-        assert_eq!(decoded.len(), 1);
+        assert!(
+            config
+                .resolve_account_include()
+                .expect("empty is valid")
+                .decoded
+                .is_empty()
+        );
     }
 
     #[test]
@@ -828,10 +845,93 @@ mod tests {
         let config = Config::from_file(&path)
             .unwrap_or_else(|e| panic!("config.example.toml failed to parse: {e}"));
         assert!(!config.shred_sources.is_empty());
-        let decoded = config
-            .decoded_account_include()
-            .expect("example account_include must land at top level and be non-empty");
+        let resolved = config
+            .resolve_account_include()
+            .expect("example account_include must decode cleanly");
+        assert!(
+            !resolved.decoded.is_empty(),
+            "account_include must land at top level, not fold into a [table]"
+        );
         // Every listed key is a valid 32-byte base58 pubkey (none silently dropped).
-        assert_eq!(decoded.len(), config.account_include.len());
+        assert_eq!(resolved.decoded.len(), config.account_include.len());
+    }
+
+    /// One typo must fail startup, not silently give the shred path 11 accounts
+    /// and the shreder 12.
+    #[test]
+    fn a_malformed_account_key_fails_startup() {
+        let config = Config {
+            account_include: vec![
+                "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8".to_string(),
+                "not-valid-base58!!".to_string(),
+            ],
+            ..Config::default()
+        };
+        let err = config.resolve_account_include().unwrap_err().to_string();
+        assert!(
+            err.contains("not-valid-base58!!"),
+            "error must name the bad key: {err}"
+        );
+    }
+
+    /// A key that is valid base58 but the wrong length decodes to something that
+    /// can never match a 32-byte pubkey. Silently dropping it is the same defect
+    /// with a different cause.
+    #[test]
+    fn a_wrong_length_account_key_fails_startup() {
+        let config = Config {
+            account_include: vec!["abc".to_string()],
+            ..Config::default()
+        };
+        let err = config.resolve_account_include().unwrap_err().to_string();
+        assert!(err.contains("not 32"), "error must say why: {err}");
+    }
+
+    #[test]
+    fn both_arms_get_the_same_set() {
+        let config = Config {
+            account_include: vec!["675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8".to_string()],
+            ..Config::default()
+        };
+        let resolved = config.resolve_account_include().expect("valid");
+        assert_eq!(resolved.base58.len(), resolved.decoded.len());
+    }
+
+    /// The commented `[[tx_ready_sources]]` template must be valid TOML the
+    /// moment its `# ` prefixes are stripped. Uncommenting the block wholesale
+    /// is the obvious operator action for a ready-to-use template, and it used
+    /// to yield invalid TOML — two prose lines sat *inside* the block — so the
+    /// process exited at startup.
+    #[test]
+    fn the_commented_tx_ready_template_uncomments_into_valid_toml() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("config.example.toml");
+        let text = std::fs::read_to_string(&path).expect("read example");
+
+        let mut block = String::new();
+        let mut in_block = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("# [[tx_ready_sources]]") {
+                in_block = true;
+            }
+            if in_block {
+                // A bare `#` ends the block; so does any non-comment line.
+                if trimmed == "#" || !trimmed.starts_with('#') {
+                    break;
+                }
+                block.push_str(trimmed.trim_start_matches("# "));
+                block.push('\n');
+            }
+        }
+        assert!(!block.is_empty(), "no commented template found");
+
+        let config: Config = toml::from_str(&block)
+            .unwrap_or_else(|e| panic!("uncommented template is not valid TOML: {e}\n{block}"));
+        assert_eq!(config.tx_ready_sources.len(), 1);
+        config.tx_ready_sources[0]
+            .validate()
+            .expect("the template must also pass validation, not merely parse");
     }
 }
