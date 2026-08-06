@@ -5,11 +5,16 @@
 //! is no shred decoding here — only a race against the shred-decode pipeline on
 //! the one identity the two share: the **transaction signature**.
 //!
-//! Each response is gated by [`TxRaceTracker::should_forward_tx`]: the first
-//! source to deliver a signature wins and forwards it to gRPC subscribers; a
-//! later copy from the other source is dropped so clients never see a
-//! double-delivery. On a win the transaction still passes the shared
-//! [`FilterRegistry`] before broadcast, exactly like the shred path.
+//! Each response goes through the shared delivery seam
+//! (`crate::tx_delivery::DeliveryCtx::deliver`): the subscriber filter first,
+//! then the signature race. A copy another source already delivered is dropped,
+//! so clients never see a double-delivery.
+//!
+//! # Trust boundary
+//!
+//! Everything arriving here is attacker-influenced — the endpoint scheme may be
+//! plaintext `http://`. The **body** is the authority for both the signature and
+//! the account keys, never the separately-supplied `signatures` field.
 //!
 //! # Clock
 //!
@@ -19,7 +24,11 @@
 
 pub mod config;
 
-use std::{collections::HashMap, sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -59,6 +68,9 @@ pub(crate) struct ShrederSource {
     /// loop is agnostic to where the list came from.
     account_include: Vec<String>,
     ctx: TxSourceCtx,
+    /// Bodies that did not bincode-decode, or decoded with no signature.
+    /// Non-zero means this peer and we disagree about the wire format.
+    decode_failures: AtomicU64,
 }
 
 impl ShrederSource {
@@ -77,6 +89,7 @@ impl ShrederSource {
             config,
             account_include,
             ctx,
+            decode_failures: AtomicU64::new(0),
         }
     }
 
@@ -192,18 +205,12 @@ impl ShrederSource {
         }
     }
 
-    /// Race one response's signature; on a win, decode it and forward it to gRPC
-    /// subscribers through the shared filter registry — mirroring the shred
-    /// pipeline's `GrpcEmitter::emit` on the transaction-race side.
+    /// Decode one response and hand it to the shared delivery seam.
     fn handle_response(&self, resp: SubscribeBinaryTransactionsResponse) {
         let Some(update) = resp.transaction else {
             return;
         };
         let Some(bt) = update.transaction else {
-            return;
-        };
-        // Race on the first signature. `Bytes` here is zero-copy from the wire.
-        let Some(signature) = bt.signatures.first() else {
             return;
         };
         if bt.binary_transaction.is_empty() {
@@ -212,30 +219,28 @@ impl ShrederSource {
 
         // Stamp the pipeline clock at ingestion: shreder decoded server-side, so
         // there is no wire timestamp to recover — "now" (Unix-epoch ns, matching
-        // the shred path's SO_TIMESTAMPNS) is the earliest honest anchor. The
-        // shared tail races (this source's `src_id`), filters, and forwards.
-        //
-        // The bincode decode is done up front only to recover the message's
-        // static account keys for the filter — the shred path gates on the same
-        // static-key set. `binary_transaction` is passed through untouched as the
-        // proto `data`, so no re-encode is needed.
-        let now_ns = unix_now_ns();
-        let Ok(vtx) = bincode::deserialize::<VersionedTransaction>(&bt.binary_transaction) else {
-            warn!("shreder: failed to bincode-decode transaction; dropping");
+        // the shred path's SO_TIMESTAMPNS domain) is the earliest honest anchor.
+        let observed_ns = unix_now_ns();
+
+        // The body is the authority for BOTH the signature and the account keys,
+        // so the `signature` we publish always matches the `data` we publish —
+        // the invariant the shred path holds by construction, where `signature`
+        // is literally a slice of the same buffer as `data`. `bt.signatures` is
+        // ignored: it is a second, independently-supplied copy that a buggy or
+        // hostile peer can make disagree with the body.
+        let Some((signature, account_keys)) = parse_body(&bt.binary_transaction) else {
+            // Counted, not logged. At firehose rates a systematic encoding
+            // mismatch would emit one `warn!` per message and make log I/O the
+            // bottleneck.
+            self.decode_failures.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let account_keys = vtx
-            .message
-            .static_account_keys()
-            .iter()
-            .map(|k| Bytes::copy_from_slice(k.as_ref()))
-            .collect();
 
         self.ctx.forward(
             self.src_id,
-            signature,
+            &signature,
             update.slot,
-            now_ns,
+            observed_ns,
             account_keys,
             bt.binary_transaction,
         );
@@ -260,6 +265,26 @@ impl ShrederSource {
     }
 }
 
+/// Decode a bincode-serialized `VersionedTransaction` into the two things the
+/// delivery seam needs: the first signature and the message's **static** account
+/// keys. `None` when the body does not decode or carries no signature.
+///
+/// This is the single place the body is interpreted, so the signature the
+/// consumer receives and the `data` it receives cannot come from different
+/// sources — the invariant the shred path gets for free by slicing both out of
+/// one buffer.
+fn parse_body(body: &[u8]) -> Option<(Bytes, Vec<Bytes>)> {
+    let vtx: VersionedTransaction = bincode::deserialize(body).ok()?;
+    let signature = Bytes::copy_from_slice(vtx.signatures.first()?.as_ref());
+    let account_keys = vtx
+        .message
+        .static_account_keys()
+        .iter()
+        .map(|k| Bytes::copy_from_slice(k.as_ref()))
+        .collect();
+    Some((signature, account_keys))
+}
+
 #[async_trait]
 impl TxReadySource for ShrederSource {
     fn name(&self) -> &str {
@@ -268,5 +293,52 @@ impl TxReadySource for ShrederSource {
 
     async fn run(&self) {
         self.run_loop().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solana_sdk::{
+        hash::Hash, message::Message, signature::Signature, transaction::Transaction,
+    };
+
+    fn signed_tx() -> (Vec<u8>, [u8; 64]) {
+        let mut tx = Transaction::new_unsigned(Message::new(&[], None));
+        tx.signatures = vec![Signature::from([9u8; 64])];
+        tx.message.recent_blockhash = Hash::default();
+        let vtx = VersionedTransaction::from(tx);
+        (bincode::serialize(&vtx).expect("serialize"), [9u8; 64])
+    }
+
+    /// The wire `signatures` field is advisory. The authority is the body we
+    /// hand to the consumer as `data`, exactly as on the shred path.
+    #[test]
+    fn signature_comes_from_the_body_not_the_wire_field() {
+        let (body, real_sig) = signed_tx();
+        let (extracted, _) = parse_body(&body).expect("must extract");
+        assert_eq!(extracted.as_ref(), &real_sig[..]);
+    }
+
+    #[test]
+    fn a_body_that_does_not_decode_is_rejected() {
+        assert!(parse_body(&[0xFF; 8]).is_none());
+    }
+
+    /// The keys the filter gates on must be the body's own static keys, not a
+    /// second list a peer could make disagree with the transaction it sent.
+    #[test]
+    fn account_keys_come_from_the_body_too() {
+        let (body, _) = signed_tx();
+        let vtx: VersionedTransaction = bincode::deserialize(&body).expect("sdk decode");
+        let (_, keys) = parse_body(&body).expect("must extract");
+        let sdk_keys: Vec<&[u8]> = vtx
+            .message
+            .static_account_keys()
+            .iter()
+            .map(|k| k.as_ref())
+            .collect();
+        let ours: Vec<&[u8]> = keys.iter().map(|k| k.as_ref()).collect();
+        assert_eq!(ours, sdk_keys);
     }
 }
