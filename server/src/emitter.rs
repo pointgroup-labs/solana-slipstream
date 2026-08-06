@@ -99,11 +99,13 @@ mod tests {
     use crate::server_metrics::ServerMetrics;
 
     /// Build the seam the emitter publishes through. Mirrors what `main` wires
-    /// up, so a test exercises the same path production does.
+    /// up, so a test exercises the same path production does — including the
+    /// race scope, without which the race gate is skipped entirely.
     fn delivery(
         filter_registry: Arc<FilterRegistry>,
         tx_race: Option<Arc<TxRaceTracker>>,
     ) -> (DeliveryCtx, broadcast::Receiver<Arc<Transaction>>) {
+        filter_registry.set_race_scope([[7u8; 32]].into_iter().collect());
         let (tx_sender, rx) = broadcast::channel(16);
         (
             DeliveryCtx {

@@ -65,6 +65,18 @@ struct RegState {
 pub struct FilterRegistry {
     state: Mutex<RegState>,
     union: ArcSwap<UnionFilter>,
+    /// The operator's configured account set, for **race admission only**.
+    ///
+    /// Independent of `union` on purpose: `union` collapses to
+    /// [`UnionFilter::All`] the moment any subscriber registers an empty
+    /// `accounts` list, which is correct for *delivery* and wrong for the race.
+    /// Under `All` the shred arm would feed the entire decoded firehose into the
+    /// race while every tx-ready source stays server-side filtered to the
+    /// configured accounts — and `TX_RACE` would report a ~100 % slipstream win
+    /// rate that is pure denominator inflation.
+    ///
+    /// Set once at startup and never recomputed by register/unregister.
+    race_scope: ArcSwap<HashSet<[u8; 32]>>,
 }
 
 impl FilterRegistry {
@@ -116,6 +128,36 @@ impl FilterRegistry {
     #[inline]
     pub fn admits<'a>(&self, account_keys: impl Iterator<Item = &'a [u8]>) -> bool {
         self.union.load().admits(account_keys)
+    }
+
+    /// Install the operator's configured account set as the race scope. Called
+    /// once from `main` with [`ResolvedAccounts::decoded`]; no subscriber can
+    /// widen or narrow it.
+    ///
+    /// [`ResolvedAccounts::decoded`]: crate::config::ResolvedAccounts::decoded
+    pub fn set_race_scope(&self, accounts: HashSet<[u8; 32]>) {
+        self.race_scope.store(Arc::new(accounts));
+    }
+
+    /// Whether this transaction is inside the configured race scope.
+    ///
+    /// An **empty** scope admits nothing, which is the honest reading: with no
+    /// configured accounts there is nothing both arms were offered, so nothing
+    /// is raced and every transaction is delivered unraced — the pre-feature
+    /// behaviour. A transaction outside the scope has exactly one possible
+    /// producer, so delivering it unraced cannot double-deliver.
+    #[inline]
+    pub fn in_race_scope<'a>(&self, mut account_keys: impl Iterator<Item = &'a [u8]>) -> bool {
+        let scope = self.race_scope.load();
+        if scope.is_empty() {
+            return false;
+        }
+        account_keys.any(|k| {
+            let Ok(arr) = <&[u8; 32]>::try_from(k) else {
+                return false;
+            };
+            scope.contains(arr)
+        })
     }
 }
 
@@ -183,5 +225,45 @@ mod tests {
         let _g = reg.register(Some([key(1)].into_iter().collect()));
         let short = [1u8; 16];
         assert!(!reg.admits(std::iter::once(&short[..])));
+    }
+
+    /// Delivery follows the subscriber union; race admission follows the
+    /// operator's configured set and is unaffected by an unfiltered subscriber.
+    #[test]
+    fn an_all_subscriber_does_not_widen_the_race_scope() {
+        let reg = FilterRegistry::new();
+        reg.set_race_scope([key(1)].into_iter().collect());
+        let _g = reg.register(None);
+
+        assert!(
+            reg.admits(one(&key(99))),
+            "delivery still honours the All union"
+        );
+        assert!(reg.in_race_scope(one(&key(1))));
+        assert!(
+            !reg.in_race_scope(one(&key(99))),
+            "an out-of-scope tx must never enter the race"
+        );
+    }
+
+    /// With no configured set the race is scoped to nothing, so nothing is raced
+    /// and every transaction is delivered unraced — the pre-feature behaviour.
+    #[test]
+    fn an_empty_race_scope_admits_nothing() {
+        let reg = FilterRegistry::new();
+        let _g = reg.register(None);
+        assert!(!reg.in_race_scope(one(&key(1))));
+    }
+
+    /// Unregistering every subscriber must not disturb the race scope: it is
+    /// startup config, not a derived view of who is connected.
+    #[test]
+    fn the_race_scope_survives_subscriber_churn() {
+        let reg = FilterRegistry::new();
+        reg.set_race_scope([key(1)].into_iter().collect());
+        {
+            let _g = reg.register(Some([key(1)].into_iter().collect()));
+        }
+        assert!(reg.in_race_scope(one(&key(1))));
     }
 }
