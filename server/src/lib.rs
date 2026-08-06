@@ -36,10 +36,16 @@ pub mod listener_metrics {
     // there); named explicitly so the glob above still covers this path.
     pub use solana_slipstream_ingest::LatencyTracker;
 }
+/// The tx race driven over the committed real-shred fixtures, both arms through
+/// the real delivery seam. Test-only, but it lives in `src/` rather than
+/// `tests/` because the seam it exercises is `pub(crate)`.
+#[cfg(test)]
+mod race_over_real_shreds;
 #[allow(dead_code)] // gRPC entry points are consumed from the binary crate
 pub mod server;
 #[allow(dead_code)] // snapshot/summary helpers used only from the binary crate
 mod server_metrics;
+
 // Crate-internal: `DeliveryCtx` carries an `Arc<ServerMetrics>`, and
 // `server_metrics` is deliberately not exported. Widening that module to make
 // this one `pub` would publish internals no consumer asked for; the seam itself

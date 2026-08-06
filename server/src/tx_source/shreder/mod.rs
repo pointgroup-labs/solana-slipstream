@@ -314,7 +314,7 @@ impl ShrederSource {
 /// exactly the divergence this function exists to prevent — it would let the
 /// shreder deliver transactions slipstream structurally cannot, and the win-rate
 /// comparison would stop meaning anything.
-fn parse_body(body: &Bytes) -> Option<(Bytes, SpanKeys)> {
+pub(crate) fn parse_body(body: &Bytes) -> Option<(Bytes, SpanKeys)> {
     let mut pos = 0usize;
     let (signature, keys_offset, num_keys) = parse_transaction_fast(body, &mut pos).ok()?;
     let keys = SpanKeys::new(body.clone(), keys_offset, num_keys)?;
