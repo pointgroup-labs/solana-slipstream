@@ -152,6 +152,25 @@ pub struct DecodeResult {
     /// [`DecodePath::FullSlot`], [`DecodePath::GatewayBatch`]), or where the
     /// set's first-arrival record was already evicted.
     pub fec_first_seen_ns: Option<u64>,
+    /// PoH ticks elapsed inside the slot when the **leader** produced the shreds
+    /// behind this result — the low six bits of the data-shred flags byte, 64
+    /// ticks to a slot, saturating at 63.
+    ///
+    /// **The only leader-side clock on the wire.** Every other stamp in this
+    /// struct records when *we* saw something, which cannot separate "this shred
+    /// reached us late" from "the leader produced it late in its slot". This
+    /// can: subtract `reference_tick × tick_duration` from the arrival and what
+    /// is left is propagation plus our own pipeline.
+    ///
+    /// Resolution is ~6.25 ms at a 400 ms slot, so it is an anchor for
+    /// distributions over many shreds, not a per-shred stopwatch.
+    ///
+    /// Scoped exactly like [`Self::fec_first_seen_ns`] and for the same reason:
+    /// one shredding call produces one FEC set at one tick, so a set-scoped
+    /// result has a single honest value, while [`DecodePath::SlotPrefix`] and
+    /// [`DecodePath::FullSlot`] span many sets produced at different ticks and
+    /// get `None` rather than an arbitrary representative.
+    pub reference_tick: Option<u8>,
 }
 
 impl DecodeResult {
