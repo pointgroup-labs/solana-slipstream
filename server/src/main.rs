@@ -82,6 +82,7 @@ use std::{
 use clap::Parser;
 use log::{error, info, warn};
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 use solana_slipstream_decoder::{
     ShredDecoder, batch,
@@ -98,7 +99,7 @@ use crate::{
     proto::Transaction,
     server::spawn_grpc_server,
     server_metrics::ServerMetrics,
-    tx_source::{TxSourceCtx, build_tx_ready_sources, count_enabled_tx_ready},
+    tx_source::{TxSourceCtx, build_tx_ready_sources, enabled_tx_ready},
 };
 
 #[derive(Parser, Debug)]
@@ -378,18 +379,24 @@ fn main() -> anyhow::Result<()> {
     // process: its `RegistrationGuard` unregisters on drop, so it must outlive
     // run_main_loop (same lifetime discipline as `_jito_rt`). Empty list ⇒ no
     // guard ⇒ the shred path is gated solely by live subscribers, as before.
-    let _config_filter_guard = match config.decoded_account_include() {
-        Some(accounts) => {
-            info!(
-                "Shred-path account filter: {} configured account(s) registered",
-                accounts.len()
-            );
-            Some(filter_registry.register(Some(accounts)))
-        }
-        None => {
-            info!("No account_include configured; shred path gated by subscribers only");
-            None
-        }
+    //
+    // Resolved ONCE here, for both racing arms: the shred path gates on the
+    // decoded keys while a tx-ready source sends the base58 strings to its
+    // provider. A malformed key now fails startup instead of being dropped from
+    // one view and kept in the other.
+    let accounts = config.resolve_account_include()?;
+    // Race admission is scoped to this set and to nothing else — see
+    // `FilterRegistry::in_race_scope`. Independent of the subscriber union.
+    filter_registry.set_race_scope(accounts.decoded.clone());
+    let _config_filter_guard = if accounts.decoded.is_empty() {
+        info!("No account_include configured; shred path gated by subscribers only");
+        None
+    } else {
+        info!(
+            "Shred-path account filter: {} configured account(s) registered",
+            accounts.decoded.len()
+        );
+        Some(filter_registry.register(Some(accounts.decoded.clone())))
     };
 
     let (tx_sender, _) =
@@ -410,9 +417,9 @@ fn main() -> anyhow::Result<()> {
     // holding it), so its width comes from the same enabled-source count the
     // factory will use — one race slot per enabled source plus slot 0 for the
     // shred pipeline.
-    let enabled_tx_ready = count_enabled_tx_ready(&config);
-    let tx_race =
-        (enabled_tx_ready > 0).then(|| Arc::new(TxRaceTracker::new(1 + enabled_tx_ready, 64)));
+    let enabled_sources = enabled_tx_ready(&config);
+    let tx_race = (!enabled_sources.is_empty())
+        .then(|| Arc::new(TxRaceTracker::new(1 + enabled_sources.len(), 64)));
 
     info!("Starting gRPC server...");
     let grpc_handle = spawn_grpc_server(
@@ -530,16 +537,38 @@ fn main() -> anyhow::Result<()> {
     //
     // `race_names` (["slipstream", <source.name()>...]) feeds the TX_RACE metrics
     // columns; when there is no race it collapses to just ["slipstream"], unused.
+    let tx_ready_shutdown = CancellationToken::new();
     let (tx_race_source_names, _tx_ready_rt) = if tx_race.is_some() {
         let ctx = TxSourceCtx {
             delivery: delivery.clone(),
-            exit: exit.clone(),
+            shutdown: tx_ready_shutdown.clone(),
         };
-        let sources = build_tx_ready_sources(&config, &ctx);
+        let sources = build_tx_ready_sources(&enabled_sources, &accounts, &ctx)?;
         // Column names come straight from the built sources, so they can
         // never drift from the race indices the factory just assigned.
         let names = crate::tx_source::race_source_names(&sources);
-        let rt = tokio::runtime::Runtime::new()?;
+        for (src_id, name) in names.iter().enumerate() {
+            info!(
+                "TX_RACE_SOURCE | src{} name={} kind={}",
+                src_id,
+                name,
+                if src_id == 0 {
+                    "shred-pipeline"
+                } else {
+                    "tx-ready"
+                }
+            );
+        }
+        // Two workers, not one-per-core. `Runtime::new()` spawns a worker per
+        // core for a handful of gRPC client streams; on this 47-core box that is
+        // 47 unpinned threads landing on the cores the listeners and decoder
+        // workers claimed via `sched_setaffinity`. Same pattern as
+        // `server::spawn_grpc_server`.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("tx-ready")
+            .enable_all()
+            .build()?;
         for source in sources {
             rt.spawn(async move { source.run().await });
         }
@@ -595,6 +624,9 @@ fn main() -> anyhow::Result<()> {
     );
 
     info!("Shutting down...");
+    // Tell the tx-ready sources to stop before the runtime is dropped, so they
+    // leave their streams deliberately instead of being cancelled mid-poll.
+    tx_ready_shutdown.cancel();
     // Listeners first: they hold clones of the worker senders, so workers stay
     // blocked in recv until every listener thread has dropped its clones. Only
     // then does parallel_decoder.shutdown() see channel disconnect and join.
@@ -1472,31 +1504,43 @@ fn report_metrics(
             if !sources.is_empty() {
                 sources.push(' ');
             }
+            // `mm_head`/`mm_tail`/`mm_len` bisect a mismatch into the region
+            // that actually differs. They have been collected since 139b141 and
+            // printed nowhere, which left the ~55 % duplicate-mismatch rate on
+            // this deployment permanently unexplained.
             let _ = write!(
                 sources,
-                "src{}({}) first={} dup={} mismatch={} dup_mean={}us dup_max={}us",
+                "src{}({}) first={} uncontested={} dup={} mismatch={} \
+                 mm_head={} mm_tail={} mm_len={} dup_mean={}us dup_max={}us \
+                 earlier_lost={} earlier_lost_mean={}us",
                 source.source_id,
                 race_source_names
                     .get(source.source_id)
                     .map(String::as_str)
                     .unwrap_or("unknown"),
                 source.first,
+                source.uncontested,
                 source.duplicate,
                 source.mismatch,
+                source.mismatch_head,
+                source.mismatch_tail,
+                source.mismatch_len,
                 source.duplicate_delta_mean_us,
                 source.duplicate_delta_max_us,
+                source.earlier_but_lost,
+                source.earlier_but_lost_mean_us,
             );
         }
         info!(
-            "RACE | tracked={} highest={} | {}",
-            snap.tracked_shreds, snap.highest_slot, sources
+            "RACE | tracked={} highest={} cross_slot_repeats={} | {}",
+            snap.tracked_shreds, snap.highest_slot, snap.cross_slot_repeats, sources
         );
     }
 
     if let Some(tx_race) = tx_race {
         let snap = tx_race.snapshot();
         let mut sources = String::new();
-        for source in snap.sources {
+        for source in &snap.sources {
             if !sources.is_empty() {
                 sources.push(' ');
             }
@@ -1504,21 +1548,35 @@ fn report_metrics(
             // so a payload mismatch is not a meaningful concept on the tx race.
             let _ = write!(
                 sources,
-                "src{}({}) first={} dup={} dup_mean={}us dup_max={}us",
+                "src{}({}) first={} uncontested={} dup={} dup_mean={}us dup_max={}us \
+                 earlier_lost={} earlier_lost_mean={}us",
                 source.source_id,
                 tx_race_source_names
                     .get(source.source_id)
                     .map(String::as_str)
                     .unwrap_or("unknown"),
                 source.first,
+                source.uncontested,
                 source.duplicate,
                 source.duplicate_delta_mean_us,
                 source.duplicate_delta_max_us,
+                source.earlier_but_lost,
+                source.earlier_but_lost_mean_us,
             );
         }
+        // The two integrity counters lead the line on purpose: if either is
+        // non-zero a peer is feeding garbage, and nothing after the `|` is worth
+        // reading until that is resolved. See docs/tx-race-measurement.md.
+        let rejected_slots: u64 = snap.sources.iter().map(|s| s.rejected_slots).sum();
         info!(
-            "TX_RACE | tracked={} highest={} | {}",
-            snap.tracked_txs, snap.highest_slot, sources
+            "TX_RACE | tracked={} highest={} malformed_sigs={} rejected_slots={} \
+             cross_slot_repeats={} | {}",
+            snap.tracked_txs,
+            snap.highest_slot,
+            snap.malformed_signatures,
+            rejected_slots,
+            snap.cross_slot_repeats,
+            sources
         );
     }
 }
