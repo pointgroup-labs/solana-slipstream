@@ -44,6 +44,7 @@ mod listener_metrics {
 mod replay;
 mod server;
 mod server_metrics;
+mod tx_delivery;
 mod tx_source;
 
 #[cfg(all(target_os = "linux", feature = "afxdp"))]
@@ -429,18 +430,23 @@ fn main() -> anyhow::Result<()> {
         slot_lookback: config.decoder.slot_lookback,
         cleanup_batch_interval: config.decoder.cleanup_batch_interval,
     };
+    // One delivery seam, cloned into every producer. The decoder workers and
+    // every tx-ready source publish through the same code, so the consumer sees
+    // one `Transaction` format regardless of which arm won the race.
+    let delivery = crate::tx_delivery::DeliveryCtx {
+        filter_registry: filter_registry.clone(),
+        tx_sender: tx_sender.clone(),
+        server_metrics: server_metrics.clone(),
+        tx_race: tx_race.clone(),
+    };
     let parallel_decoder = ParallelDecoder::new_with_retention(
         config.decoder.num_threads,
         512,
         exit.clone(),
         (0..config.decoder.num_threads)
             .map(|_| {
-                Box::new(crate::emitter::GrpcEmitter::new(
-                    filter_registry.clone(),
-                    tx_sender.clone(),
-                    server_metrics.clone(),
-                    tx_race.clone(),
-                )) as Box<dyn solana_slipstream_decoder::parallel::Emitter>
+                Box::new(crate::emitter::GrpcEmitter::new(delivery.clone()))
+                    as Box<dyn solana_slipstream_decoder::parallel::Emitter>
             })
             .collect(),
         retention,
@@ -524,26 +530,22 @@ fn main() -> anyhow::Result<()> {
     //
     // `race_names` (["slipstream", <source.name()>...]) feeds the TX_RACE metrics
     // columns; when there is no race it collapses to just ["slipstream"], unused.
-    let (tx_race_source_names, _tx_ready_rt) = match tx_race.clone() {
-        Some(tx_race) => {
-            let ctx = TxSourceCtx {
-                tx_race,
-                tx_sender: tx_sender.clone(),
-                filter_registry: filter_registry.clone(),
-                server_metrics: server_metrics.clone(),
-                exit: exit.clone(),
-            };
-            let sources = build_tx_ready_sources(&config, &ctx);
-            // Column names come straight from the built sources, so they can
-            // never drift from the race indices the factory just assigned.
-            let names = crate::tx_source::race_source_names(&sources);
-            let rt = tokio::runtime::Runtime::new()?;
-            for source in sources {
-                rt.spawn(async move { source.run().await });
-            }
-            (names, Some(rt))
+    let (tx_race_source_names, _tx_ready_rt) = if tx_race.is_some() {
+        let ctx = TxSourceCtx {
+            delivery: delivery.clone(),
+            exit: exit.clone(),
+        };
+        let sources = build_tx_ready_sources(&config, &ctx);
+        // Column names come straight from the built sources, so they can
+        // never drift from the race indices the factory just assigned.
+        let names = crate::tx_source::race_source_names(&sources);
+        let rt = tokio::runtime::Runtime::new()?;
+        for source in sources {
+            rt.spawn(async move { source.run().await });
         }
-        None => (vec!["slipstream".to_string()], None),
+        (names, Some(rt))
+    } else {
+        (vec!["slipstream".to_string()], None)
     };
 
     let mut listeners = Vec::with_capacity(shred_sources.len());

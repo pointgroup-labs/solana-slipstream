@@ -4,7 +4,7 @@
 //! gRPC or similar), in contrast to the raw-UDP shred listeners that feed the
 //! shred-decode pipeline. Both converge on one identity — the transaction
 //! **signature** — and are arbitrated by a single signature-keyed
-//! [`TxRaceTracker`]: the first source to deliver a signature wins and forwards
+//! [`TxRaceTracker`](solana_slipstream_ingest::TxRaceTracker): the first source to deliver a signature wins and forwards
 //! it; a later copy from any other source is dropped so subscribers never see a
 //! double-delivery.
 //!
@@ -29,20 +29,15 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::sync::broadcast;
-
-use solana_slipstream_ingest::TxRaceTracker;
 
 use crate::config::Config;
-use crate::filter_registry::FilterRegistry;
-use crate::proto::Transaction;
-use crate::server_metrics::ServerMetrics;
+use crate::tx_delivery::{DeliveryCtx, OwnedKeys};
 
 use config::TxReadySourceConfig;
 use shreder::ShrederSource;
 
 /// The aggregate slipstream shred pipeline's fixed index in the
-/// [`TxRaceTracker`], used from `GrpcEmitter::emit`. Configured tx-ready sources
+/// [`TxRaceTracker`](solana_slipstream_ingest::TxRaceTracker), used from `GrpcEmitter::emit`. Configured tx-ready sources
 /// occupy indices `1, 2, …` assigned by the source factory.
 pub const SRC_SLIPSTREAM: usize = 0;
 
@@ -71,85 +66,39 @@ pub(crate) trait TxReadySource: Send + Sync {
 /// Cheap to clone: every field is an `Arc` or an `Arc`-backed broadcast sender.
 #[derive(Clone)]
 pub(crate) struct TxSourceCtx {
-    /// Signature-keyed first-wins race shared by the shred pipeline and every
-    /// tx-ready source. Source indices `1..` are handed out by the factory.
-    pub tx_race: Arc<TxRaceTracker>,
-    /// Terminal broadcast hop to gRPC subscribers.
-    pub tx_sender: broadcast::Sender<Arc<Transaction>>,
-    /// Subscriber account filter; the same registry the shred path gates on.
-    pub filter_registry: Arc<FilterRegistry>,
-    /// Server-side counters (increments `tx_sent` on a delivered transaction).
-    pub server_metrics: Arc<ServerMetrics>,
+    /// Filter, race and publish. The *same* seam `GrpcEmitter` publishes
+    /// through, so both producers emit an identical `Transaction` by
+    /// construction rather than by two comments promising they do.
+    pub delivery: DeliveryCtx,
     /// Process-wide shutdown flag; sources drain until it is set.
     pub exit: Arc<AtomicBool>,
 }
 
 impl TxSourceCtx {
-    /// The provider-neutral "won the race → deliver" tail.
+    /// Reduce a provider response to the common shape and hand it to the shared
+    /// delivery seam. `account_keys` are the message's **static** keys (ALT keys
+    /// are not resolved) — the same set the shred path emits.
     ///
-    /// Given a transaction a source has reduced to `(signature, slot, now_ns,
-    /// account_keys, data)`, this:
-    /// 1. applies the shared subscriber [`FilterRegistry`] on the (borrowed)
-    ///    account keys — an out-of-scope transaction returns early (`false`)
-    ///    *before* the race, so it never inflates a source's race counters;
-    /// 2. gates on the race — the first source to present `signature` wins;
-    ///    a later copy from any source returns early (`false`) and is dropped so
-    ///    subscribers never see a double-delivery;
-    /// 3. broadcasts the built proto [`Transaction`] and credits `tx_sent`.
-    ///
-    /// Returns `true` iff the transaction was delivered to the broadcast channel
-    /// (passed the filter, won the race, and had at least one receiver).
-    ///
-    /// `account_keys` are the message's **static** account keys (ALT keys are
-    /// not resolved) — the same set the shred path emits, so server-side account
-    /// filtering behaves identically across sources.
+    /// The old `bool` return is gone: its three meanings (filtered / lost the
+    /// race / no receivers) were documented, read by nobody, and impossible to
+    /// branch on correctly.
     pub(crate) fn forward(
         &self,
         src_id: usize,
-        signature: &[u8],
+        signature: &Bytes,
         slot: u64,
-        now_ns: u64,
+        observed_ns: u64,
         account_keys: Vec<Bytes>,
         data: Bytes,
-    ) -> bool {
-        // Account filter first, then the race gate — the same ordering the shred
-        // path uses in `GrpcEmitter::emit`. Filtering first keeps the race
-        // apples-to-apples: `should_forward_tx` counts every signature it sees,
-        // so an out-of-scope transaction must be dropped before it can inflate a
-        // source's `first`/`dup`. (In practice shreder is already server-side
-        // filtered to the configured accounts, so this local gate rarely rejects
-        // — but the ordering must match the shred path so the counts line up.)
-        if !self
-            .filter_registry
-            .admits(account_keys.iter().map(|k| k.as_ref()))
-        {
-            return false;
-        }
-
-        if !self
-            .tx_race
-            .should_forward_tx(src_id, signature, slot, now_ns)
-        {
-            return false;
-        }
-
-        let proto_tx = Transaction {
-            signature: Bytes::copy_from_slice(signature),
+    ) {
+        self.delivery.deliver(
+            src_id,
+            signature,
             slot,
-            unverified_match: false,
-            received_at_ns: now_ns,
-            account_keys,
+            observed_ns,
+            OwnedKeys(account_keys),
             data,
-        };
-
-        // broadcast::send is non-blocking: Err only when there are zero
-        // receivers, which is the documented broadcast drop contract.
-        if self.tx_sender.send(Arc::new(proto_tx)).is_ok() {
-            self.server_metrics.tx_sent();
-            true
-        } else {
-            false
-        }
+        );
     }
 }
 
@@ -165,7 +114,7 @@ pub(crate) fn unix_now_ns() -> u64 {
 }
 
 /// Count the tx-ready sources that will take a race slot, so the caller can
-/// size the [`TxRaceTracker`] *before* building the sources (they need a ctx
+/// size the [`TxRaceTracker`](solana_slipstream_ingest::TxRaceTracker) *before* building the sources (they need a ctx
 /// holding the tracker). Kept in lock-step with [`build_tx_ready_sources`],
 /// which skips the same disabled entries.
 ///
@@ -184,7 +133,7 @@ pub(crate) fn count_enabled_tx_ready(config: &Config) -> usize {
 /// columns are stable across restarts: index 0 is the shred pipeline
 /// (`slipstream`), then all enabled entries in config order.
 ///
-/// `ctx` must be pre-built with the [`TxRaceTracker`] sized to
+/// `ctx` must be pre-built with the [`TxRaceTracker`](solana_slipstream_ingest::TxRaceTracker) sized to
 /// `1 + count_enabled_tx_ready(config)` — the two are created together in
 /// `main`. Returns the boxed sources indexed `1..`; the shred pipeline holds
 /// index 0 separately.
