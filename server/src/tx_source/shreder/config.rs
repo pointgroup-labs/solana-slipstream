@@ -50,11 +50,30 @@ pub struct ShrederConfig {
     /// nothing. There is no hardcoded default set — the accounts of interest live
     /// entirely in config.
     ///
-    /// Under top-level `subscribe_all` this must be unset: the source subscribes
-    /// with an empty filter (match-all) and a per-source list here would leave it
+    /// Under top-level `subscribe_all` this must be unset: the source then
+    /// subscribes to everything via a single `account_exclude` sentinel (see
+    /// `firehose_exclude_account`), and a per-source list here would leave it
     /// narrower than the shred arm. Config validation rejects the combination.
     #[serde(default)]
     pub account_include: Option<Vec<String>>,
+
+    /// Sole `account_exclude` entry sent when this source subscribes to every
+    /// transaction (i.e. when its resolved `account_include` is empty under
+    /// top-level `subscribe_all`).
+    ///
+    /// The firehose is expressed as an exclusion because this server does not
+    /// serve an all-empty filter — verified against the live endpoint. Excluding
+    /// an address that never appears leaves everything matching.
+    ///
+    /// Overridable because the default is public in this repository and
+    /// `account_exclude` is enforced server-side: anyone who reads it can add the
+    /// sentinel to their own transactions' account keys and disappear from this
+    /// arm while the shred arm still sees them. Rotate to a private 32-byte
+    /// base58 address to close that.
+    ///
+    /// `None` ⇒ the built-in default.
+    #[serde(default)]
+    pub firehose_exclude_account: Option<String>,
 
     /// Base reconnect backoff (ms). The client retries the stream on any error
     /// with exponential backoff from this value up to `max_backoff_ms`.
@@ -95,6 +114,20 @@ impl ShrederConfig {
         if self.connect_timeout_ms == 0 {
             anyhow::bail!("shreder connect_timeout_ms must be > 0");
         }
+        // Checked at startup, not on the first subscribe: a malformed sentinel
+        // would be accepted by the server as an ordinary (nonexistent) account
+        // key, so the stream would look healthy and simply deliver nothing.
+        if let Some(key) = self.firehose_exclude_account.as_deref() {
+            let bytes = bs58::decode(key).into_vec().map_err(|e| {
+                anyhow::anyhow!("shreder firehose_exclude_account {key:?} is not base58: {e}")
+            })?;
+            if bytes.len() != 32 {
+                anyhow::bail!(
+                    "shreder firehose_exclude_account {key:?} decodes to {} bytes, not 32",
+                    bytes.len()
+                );
+            }
+        }
         if self.x_token.as_deref().is_some_and(|t| !t.is_empty())
             && self.endpoint.starts_with("http://")
         {
@@ -134,6 +167,7 @@ mod tests {
             endpoint: "http://localhost:9991".to_string(),
             x_token: None,
             account_include: None,
+            firehose_exclude_account: None,
             reconnect_backoff_ms: 500,
             max_backoff_ms: 10_000,
             connect_timeout_ms: 5_000,
@@ -185,5 +219,22 @@ mod tests {
         let mut c = cfg();
         c.connect_timeout_ms = 0;
         assert!(c.validate().is_err());
+    }
+
+    /// A malformed sentinel is invisible at runtime: the server takes it as an
+    /// ordinary nonexistent account key, so the stream stays healthy and simply
+    /// delivers nothing. Fail at startup instead.
+    #[test]
+    fn a_malformed_firehose_exclude_is_rejected() {
+        let mut c = cfg();
+        c.firehose_exclude_account = Some("not-base58-0OIl".to_string());
+        assert!(c.validate().is_err());
+
+        c.firehose_exclude_account = Some("2g".to_string()); // valid base58, too short
+        assert!(c.validate().is_err());
+
+        c.firehose_exclude_account =
+            Some("JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFG".to_string());
+        assert!(c.validate().is_ok());
     }
 }

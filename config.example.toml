@@ -149,10 +149,21 @@ broadcast_buffer_size = 10000
 # `x_token` over http:// is REFUSED at startup — the token would go out in the
 # clear on every reconnect. Use https:// or drop the token.
 #
-# Under `subscribe_all = true` this source subscribes with an empty (match-all)
-# filter. A per-source `account_include` is a startup error here — empty list
-# included, since "subscribes to nothing" re-read as "everything" would be a
-# reversal nobody wrote. That is why no such key appears in the block below.
+# Under `subscribe_all = true` this source subscribes to EVERY transaction by
+# sending one `account_exclude` entry for an address that never appears. An
+# all-empty filter is NOT served by this vendor — verified against the live
+# endpoint — so the firehose has to carry exactly one constraint, and an
+# exclusion of nothing is the one that changes nothing.
+#
+# `firehose_exclude_account` overrides that sentinel. Worth doing: the default is
+# public in this repository and `account_exclude` is enforced server-side, so a
+# competitor can add it to their own transactions' account keys and vanish from
+# this arm while the shred arm still sees them. Any unused 32-byte base58 address
+# works; keep yours private.
+#
+# A per-source `account_include` is a startup error here — empty list included,
+# since "subscribes to nothing" re-read as "everything" would be a reversal
+# nobody wrote. That is why no such key appears in the block below.
 #
 # With `subscribe_all = false`, add `account_include = ["..."]` to the block to
 # override; omitting it inherits the top-level list, so this source races the
@@ -168,6 +179,7 @@ broadcast_buffer_size = 10000
 # enabled = true
 # endpoint = "https://fra.binary.shreder.xyz:9991"
 # x_token = ""                       # optional; sent as the x-token metadata header
+# firehose_exclude_account = "JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFG"  # ROTATE ME
 # reconnect_backoff_ms = 500
 # max_backoff_ms = 10000
 # connect_timeout_ms = 5000

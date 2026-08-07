@@ -53,6 +53,15 @@ use super::{TxReadySource, TxSourceCtx, unix_now_ns};
 /// filters in the map; one keyed entry carrying `account_include` is enough.
 const FILTER_KEY: &str = "slipstream";
 
+/// Default sole `account_exclude` entry used to subscribe to EVERY transaction.
+///
+/// The all-`0xFF` pubkey: off the ed25519 curve, so no private key exists, and
+/// not reachable as a PDA except by inverting sha256. Nothing legitimately holds
+/// it, so excluding it excludes nothing.
+///
+/// See [`ShrederConfig::firehose_exclude_account`] for why this is overridable.
+pub(crate) const DEFAULT_FIREHOSE_EXCLUDE: &str = "JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFG";
+
 /// shreder.xyz binary-stream source. A [`TxReadySource`] that races each decoded
 /// transaction against the shred pipeline (and every other tx-ready source) on
 /// its signature, then forwards a winner through the shared [`TxSourceCtx`].
@@ -100,7 +109,7 @@ impl ShrederSource {
     /// exit flag is observed. Driven by the [`TxReadySource::run`] impl below.
     async fn run_loop(&self) {
         // `programs=0` would read as "streams nothing", which is the opposite of
-        // what an empty filter asks the server for.
+        // what the firehose subscription asks for — see `subscribe_filter`.
         let programs = if self.account_include.is_empty() {
             "all".to_string()
         } else {
@@ -149,6 +158,52 @@ impl ShrederSource {
         info!("shreder binary source '{}' shut down", self.name);
     }
 
+    /// The one filter entry this source registers with the server.
+    ///
+    /// # Why the firehose is an *exclusion*, not an empty filter
+    ///
+    /// An all-empty filter looks like it should mean "match everything": the
+    /// field numbers in `shreder_binary.proto` are a verbatim copy of
+    /// Yellowstone's, whose matcher short-circuits every list when it is empty.
+    /// That reading is **wrong for this server** — verified against the live
+    /// endpoint, an all-empty filter does not stream. The proto's own comment
+    /// agrees and we did not believe it: "at least one of these account keys must
+    /// be present" makes an empty include list unsatisfiable, not universal.
+    ///
+    /// What the server does honour is a filter whose only constraint is an
+    /// exclusion. Excluding one account that never appears leaves every
+    /// transaction matching, so a single throwaway address in `account_exclude`
+    /// is the firehose. That is what this sends.
+    ///
+    /// # The address is a knob, not a constant, on purpose
+    ///
+    /// Whatever address ships here is public to anyone reading this repository,
+    /// and `account_exclude` is honoured server-side: a competitor who adds the
+    /// sentinel to its own transactions' account keys makes them invisible to
+    /// this arm while the shred arm still sees them. That is a cheap, targeted
+    /// way to win every race against us on the transactions that matter most.
+    /// `firehose_exclude_account` exists so an operator can rotate to a private
+    /// value; the default is only a default.
+    fn subscribe_filter(&self) -> SubscribeRequestFilterBinaryTransactions {
+        if self.account_include.is_empty() {
+            return SubscribeRequestFilterBinaryTransactions {
+                account_include: Vec::new(),
+                account_exclude: vec![
+                    self.config
+                        .firehose_exclude_account
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_FIREHOSE_EXCLUDE.to_string()),
+                ],
+                account_required: Vec::new(),
+            };
+        }
+        SubscribeRequestFilterBinaryTransactions {
+            account_include: self.account_include.clone(),
+            account_exclude: Vec::new(),
+            account_required: Vec::new(),
+        }
+    }
+
     /// One connect → subscribe → drain cycle, bumping `received` per message.
     /// Returns an error to trigger a reconnect, or `Ok` on a clean stream end or
     /// on shutdown.
@@ -183,19 +238,10 @@ impl ShrederSource {
         // subscription, so `_req_tx` must outlive the drain loop below.
         let (req_tx, req_rx) =
             tokio::sync::mpsc::unbounded_channel::<SubscribeBinaryTransactionsRequest>();
-        // Always ONE keyed entry, even for the firehose. An all-empty filter is
-        // the Yellowstone match-all shape (each list short-circuits when empty),
-        // whereas an empty `transactions` map registers no filter at all and
-        // yields nothing. One line apart, opposite outcomes.
+        // Always ONE keyed entry: an empty `transactions` map registers no filter
+        // at all and yields nothing.
         let mut filters = HashMap::new();
-        filters.insert(
-            FILTER_KEY.to_string(),
-            SubscribeRequestFilterBinaryTransactions {
-                account_include: self.account_include.clone(),
-                account_exclude: Vec::new(),
-                account_required: Vec::new(),
-            },
-        );
+        filters.insert(FILTER_KEY.to_string(), self.subscribe_filter());
         req_tx
             .send(SubscribeBinaryTransactionsRequest {
                 transactions: filters,
@@ -495,6 +541,7 @@ mod tests {
             endpoint: "http://localhost:9991".to_string(),
             x_token: None,
             account_include: None,
+            firehose_exclude_account: None,
             reconnect_backoff_ms: 500,
             max_backoff_ms: 10_000,
             connect_timeout_ms: 5_000,
@@ -575,5 +622,59 @@ mod tests {
 
         assert!(rx.try_recv().is_err());
         assert_eq!(source.decode_failures.load(Ordering::Relaxed), 0);
+    }
+
+    /// The empirical finding this encodes: an all-empty filter does NOT stream.
+    /// The firehose has to carry one constraint, so it is expressed as excluding
+    /// an address that never appears.
+    #[test]
+    fn the_firehose_subscribes_by_excluding_an_address_that_never_appears() {
+        let (source, _rx, _guard) = source_with_receiver();
+        let f = source.subscribe_filter();
+
+        assert!(
+            f.account_include.is_empty() && f.account_required.is_empty(),
+            "nothing may constrain which transactions match"
+        );
+        assert_eq!(
+            f.account_exclude,
+            vec![DEFAULT_FIREHOSE_EXCLUDE.to_string()],
+            "exactly one exclusion — an all-empty filter is not served"
+        );
+        // The sentinel must be a real 32-byte pubkey or the server reads it as an
+        // ordinary key and the filter stops meaning what we think.
+        assert_eq!(
+            bs58::decode(DEFAULT_FIREHOSE_EXCLUDE)
+                .into_vec()
+                .expect("base58")
+                .len(),
+            32
+        );
+    }
+
+    /// An operator rotating to a private sentinel is the documented defence
+    /// against a competitor tagging its transactions with the public default.
+    #[test]
+    fn a_configured_sentinel_overrides_the_public_default() {
+        let (mut source, _rx, _guard) = source_with_receiver();
+        let mine = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK".to_string();
+        source.config.firehose_exclude_account = Some(mine.clone());
+        assert_eq!(source.subscribe_filter().account_exclude, vec![mine]);
+    }
+
+    /// A scoped run must not carry the exclusion: `account_include` already
+    /// constrains the match, and adding an exclusion would only risk dropping a
+    /// transaction that happens to touch the sentinel.
+    #[test]
+    fn a_scoped_subscription_sends_the_include_list_and_no_exclusion() {
+        let (mut source, _rx, _guard) = source_with_receiver();
+        source.account_include = vec!["675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8".to_string()];
+        let f = source.subscribe_filter();
+
+        assert_eq!(f.account_include.len(), 1);
+        assert!(
+            f.account_exclude.is_empty(),
+            "the sentinel belongs to the firehose path only"
+        );
     }
 }

@@ -256,6 +256,7 @@ mod tests {
             endpoint: "http://localhost:9991".to_string(),
             x_token: None,
             account_include: None,
+            firehose_exclude_account: None,
             reconnect_backoff_ms: 500,
             max_backoff_ms: 10_000,
             connect_timeout_ms: 5_000,
