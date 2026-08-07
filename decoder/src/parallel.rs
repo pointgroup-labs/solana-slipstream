@@ -1026,6 +1026,7 @@ mod tests {
             first_seen_ns: 0,
             path: DecodePath::FecSet,
             fec_first_seen_ns: None,
+            reference_tick: None,
         });
         emitter.emit(DecodeResult {
             slot: 9,
@@ -1033,6 +1034,7 @@ mod tests {
             first_seen_ns: 0,
             path: DecodePath::FecSet,
             fec_first_seen_ns: None,
+            reference_tick: None,
         });
 
         assert_eq!(*seen.lock().unwrap(), vec![(7, 0), (9, 0)]);

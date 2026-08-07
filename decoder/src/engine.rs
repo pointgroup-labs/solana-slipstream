@@ -27,6 +27,21 @@ const OFFSET_OF_FLAGS: usize = 85;
 const OFFSET_OF_SIZE: usize = 86;
 const DATA_COMPLETE_FLAG: u8 = 0x40; // 0b0100_0000
 const LAST_IN_SLOT_FLAG: u8 = 0xC0; // 0b1100_0000 (includes DATA_COMPLETE)
+/// Low six bits of the flags byte: `reference_tick`, the count of PoH ticks
+/// elapsed inside the slot when the leader shredded this batch. Agave's
+/// `ShredFlags::SHRED_TICK_REFERENCE_MASK`, set in `standard_broadcast_run` as
+/// `last_tick_height + ticks_per_slot - max_tick_height`.
+///
+/// **This is the only leader-side clock a shred carries.** Everything else in
+/// this file times shreds from when *we* saw them, which cannot separate how
+/// late a shred is from how late in its slot it was produced. Six bits over 64
+/// ticks per slot is ~6.25 ms of resolution, saturating at 63 — so shreds
+/// produced in the slot's final tick are indistinguishable from each other.
+///
+/// Meaningful on DATA shreds only. Byte 85 of a CODING shred is the low half of
+/// `num_coding_shreds` (`fec::OFFSET_OF_NUM_CODING_SHREDS`), so masking it there
+/// yields a plausible number that means nothing.
+const TICK_REFERENCE_MASK: u8 = 0x3F; // 0b0011_1111
 
 // Shred variant byte patterns (Solana protocol):
 //   0x5A = LegacyCode, 0xA5 = LegacyData (specific bytes)
@@ -103,6 +118,18 @@ struct ShredInfo {
     index: u32,
     fec_set_index: u32,
     is_last_in_slot: bool,
+    /// PoH ticks elapsed inside the slot when the leader produced this shred —
+    /// see [`TICK_REFERENCE_MASK`]. Carried per shred rather than per FEC set
+    /// even though one shredding call fixes it for the whole set, because the
+    /// recovery path builds `ShredInfo` from a reconstructed shard and has no
+    /// cheaper place to put it.
+    ///
+    /// `Option` rather than a bare `u8` because 0 is a *valid* tick meaning
+    /// "produced at the slot's first instant". A truncated shard that could not
+    /// supply the byte must not read as the earliest possible production time —
+    /// downstream takes a minimum over these, so one fabricated zero would drag
+    /// the whole slot's estimate to the floor and inflate every other sample.
+    reference_tick: Option<u8>,
     /// Data portion only (after headers).
     payload: Bytes,
     /// Full packet — needed for FEC recovery which operates on the whole shred.
@@ -360,6 +387,9 @@ fn parse_shred(data: Bytes, storage: ShredStorage) -> ParseResult {
     let flags = data[OFFSET_OF_FLAGS];
     // LAST_IN_SLOT requires both bits (0xC0) to be set.
     let is_last_in_slot = (flags & LAST_IN_SLOT_FLAG) == LAST_IN_SLOT_FLAG;
+    // Free: the byte is already loaded for the flag test above. Always `Some`
+    // here — the length check at the top of this function guarantees byte 85.
+    let reference_tick = Some(flags & TICK_REFERENCE_MASK);
 
     // `size_field` is the total shred size including headers.
     let size_field = match data[OFFSET_OF_SIZE..OFFSET_OF_SIZE + 2].try_into() {
@@ -390,6 +420,7 @@ fn parse_shred(data: Bytes, storage: ShredStorage) -> ParseResult {
         index,
         fec_set_index,
         is_last_in_slot,
+        reference_tick,
         payload,
         raw_data,
         fec_recovered: false,
@@ -666,6 +697,22 @@ impl ShredDecoder {
             .get(&fec_id.slot)?
             .get(&fec_id.fec_set_index)
             .copied()
+    }
+
+    /// The leader's `reference_tick` for `fec_id` — see [`TICK_REFERENCE_MASK`].
+    ///
+    /// One shredding call produces a whole FEC set at one tick height, so any
+    /// data shred of the set answers for all of them; this reads the set's first
+    /// index and does not scan. `None` when that shred is absent (a set that
+    /// only ever completed by recovering *other* positions) or when it could not
+    /// supply the byte — never a fabricated 0, which downstream would take as
+    /// "produced at the slot's first instant".
+    fn fec_set_reference_tick(&self, fec_id: FecSetId) -> Option<u8> {
+        self.slots
+            .get(&fec_id.slot)?
+            .shreds
+            .get(&fec_id.fec_set_index)?
+            .reference_tick
     }
 
     #[allow(dead_code)] // Public API for metrics consumers
@@ -1369,10 +1416,21 @@ impl ShredDecoder {
                     } else {
                         OFFSET_OF_FLAGS // 85
                     };
-                    let is_last_in_slot = if recovered_data.len() > flags_offset {
-                        recovered_data[flags_offset] & LAST_IN_SLOT_FLAG == LAST_IN_SLOT_FLAG
+                    // Both reads come off the same byte. That Reed-Solomon
+                    // restores it correctly is not an assumption: slot
+                    // finalization has keyed off this exact byte on this exact
+                    // path in production, and byte 85 sits inside the erasure
+                    // range (the shard starts at `erasure_offset` 64 on Merkle
+                    // shreds), so it is covered by the code word rather than
+                    // reconstructed by guesswork.
+                    let (is_last_in_slot, reference_tick) = if recovered_data.len() > flags_offset {
+                        let flags = recovered_data[flags_offset];
+                        (
+                            flags & LAST_IN_SLOT_FLAG == LAST_IN_SLOT_FLAG,
+                            Some(flags & TICK_REFERENCE_MASK),
+                        )
                     } else {
-                        false
+                        (false, None)
                     };
 
                     // Same rule as the live path: only LAST_IN_SLOT finalizes the slot.
@@ -1390,6 +1448,7 @@ impl ShredDecoder {
                         index: shred_index,
                         fec_set_index: fec_id.fec_set_index,
                         is_last_in_slot,
+                        reference_tick,
                         payload,
                         raw_data: recovered_data,
                         fec_recovered: true,
@@ -1466,6 +1525,9 @@ impl ShredDecoder {
             path: DecodePath::FullSlot,
             // A whole slot spans ~67 FEC sets; no single set's wait applies.
             fec_first_seen_ns: None,
+            // Nor any single set's tick: those ~67 sets were produced across the
+            // leader's whole slot, so no one value describes the result.
+            reference_tick: None,
         })
     }
 
@@ -1737,6 +1799,7 @@ impl ShredDecoder {
             first_seen_ns: arrival_ns,
             path: DecodePath::Speculative,
             fec_first_seen_ns: self.fec_set_first_seen(fec_id),
+            reference_tick: self.fec_set_reference_tick(fec_id),
         });
     }
 
@@ -1797,8 +1860,9 @@ impl ShredDecoder {
             first_seen_ns: arrival_ns,
             path: DecodePath::SlotPrefix,
             // The slot-wide prefix run crosses FEC-set boundaries, so no one
-            // set's first arrival describes it.
+            // set's first arrival describes it — nor one set's production tick.
             fec_first_seen_ns: None,
+            reference_tick: None,
         });
         prefix_len
     }
@@ -2055,6 +2119,7 @@ impl ShredDecoder {
                 first_seen_ns,
                 path,
                 fec_first_seen_ns,
+                reference_tick: self.fec_set_reference_tick(fec_id),
             });
         }
 
@@ -2207,6 +2272,7 @@ impl ShredDecoder {
                 DecodePath::CrossFec
             },
             fec_first_seen_ns: self.fec_set_first_seen(successor_id),
+            reference_tick: self.fec_set_reference_tick(successor_id),
         });
 
         // CHAIN-of-3+: if the joined parse is still truncated, the spanning entry
@@ -3025,6 +3091,83 @@ mod tests {
         );
     }
     use super::*;
+
+    /// Minimal well-formed Merkle **data** shred carrying `flags` at byte 85.
+    /// Only the fields `parse_shred` reads are filled; the rest is zero.
+    fn data_shred_with_flags(flags: u8) -> Bytes {
+        let mut buf = vec![0u8; 200];
+        buf[OFFSET_OF_SHRED_VARIANT] = 0x86; // MerkleData, proof_size 6
+        buf[OFFSET_OF_SHRED_SLOT..OFFSET_OF_SHRED_SLOT + 8].copy_from_slice(&7u64.to_le_bytes());
+        buf[OFFSET_OF_SHRED_INDEX..OFFSET_OF_SHRED_INDEX + 4].copy_from_slice(&5u32.to_le_bytes());
+        buf[OFFSET_OF_FEC_SET_INDEX..OFFSET_OF_FEC_SET_INDEX + 4]
+            .copy_from_slice(&0u32.to_le_bytes());
+        buf[OFFSET_OF_FLAGS] = flags;
+        buf[OFFSET_OF_SIZE..OFFSET_OF_SIZE + 2].copy_from_slice(&200u16.to_le_bytes());
+        Bytes::from(buf)
+    }
+
+    fn parsed_tick(flags: u8) -> Option<u8> {
+        match parse_shred(data_shred_with_flags(flags), ShredStorage::AlreadyCompact) {
+            ParseResult::Data(info) => info.reference_tick,
+            other => panic!("expected a data shred, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_data_shred_carries_the_leaders_production_tick() {
+        assert_eq!(parsed_tick(17), Some(17));
+    }
+
+    /// The flags byte is shared: bits 6-7 mark DATA_COMPLETE / LAST_IN_SLOT and
+    /// bits 0-5 are the tick. Reading it unmasked turns every last shred of a
+    /// slot into a tick of 192+, which is not merely wrong but *out of range* —
+    /// and since a larger tick means "produced later", it would push the slot's
+    /// implied start estimate backwards by ~1.2 s.
+    #[test]
+    fn the_slot_completion_flags_do_not_leak_into_the_tick() {
+        assert_eq!(parsed_tick(LAST_IN_SLOT_FLAG | 17), Some(17));
+        assert_eq!(parsed_tick(DATA_COMPLETE_FLAG | 17), Some(17));
+    }
+
+    /// Six bits over 64 ticks: the leader saturates rather than wrapping, so a
+    /// shred produced in the slot's final tick reads 63 and no higher. Nothing
+    /// downstream may treat 63 as exact — it is a floor.
+    #[test]
+    fn the_tick_saturates_at_63_rather_than_wrapping() {
+        assert_eq!(parsed_tick(0xFF), Some(63));
+        assert_eq!(parsed_tick(0x3F), Some(63));
+    }
+
+    /// Byte 85 of a **coding** shred is the low half of `num_coding_shreds`
+    /// (`fec::OFFSET_OF_NUM_CODING_SHREDS`), so masking it there yields a
+    /// plausible tick that means nothing. The guard is structural rather than a
+    /// runtime check — `parse_shred` returns before the flags byte is read —
+    /// and this test is what keeps it that way.
+    #[test]
+    fn a_coding_shred_never_produces_a_tick() {
+        let mut buf = data_shred_with_flags(63).to_vec();
+        buf[OFFSET_OF_SHRED_VARIANT] = 0x46; // MerkleCode, proof_size 6
+        match parse_shred(Bytes::from(buf), ShredStorage::AlreadyCompact) {
+            ParseResult::CodingShred(_) => {}
+            other => panic!("a coding shred must not yield shred info, got {other:?}"),
+        }
+    }
+
+    /// A set whose first-index shred never arrived has no tick to report. It
+    /// must answer `None` and not 0: downstream takes a minimum over these, and
+    /// a fabricated 0 would claim the leader produced it at the slot's first
+    /// instant, dragging the whole slot's estimate to the floor.
+    #[test]
+    fn an_absent_fec_set_reports_no_tick_rather_than_zero() {
+        let decoder = ShredDecoder::new();
+        assert_eq!(
+            decoder.fec_set_reference_tick(FecSetId {
+                slot: 400,
+                fec_set_index: 0
+            }),
+            None
+        );
+    }
 
     #[test]
     fn test_decoder_new() {

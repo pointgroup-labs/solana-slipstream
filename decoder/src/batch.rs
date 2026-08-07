@@ -216,8 +216,10 @@ pub fn parse_batch(data: &Bytes, metrics: &mut BatchMetrics, now_ns: u64) -> Opt
         transactions,
         first_seen_ns: now_ns,
         path: DecodePath::GatewayBatch,
-        // Gateway packets carry pre-extracted transactions; no FEC set exists.
+        // Gateway packets carry pre-extracted transactions; no FEC set exists,
+        // and with no shred there is no flags byte to read a tick out of.
         fec_first_seen_ns: None,
+        reference_tick: None,
     })
 }
 

@@ -144,6 +144,7 @@ mod tests {
             first_seen_ns: 1,
             path: DecodePath::FecSet,
             fec_first_seen_ns: None,
+            reference_tick: None,
         });
 
         let got = rx.try_recv().expect("matching tx must be delivered");
@@ -201,6 +202,7 @@ mod tests {
             first_seen_ns: 1,
             path: DecodePath::FecSet,
             fec_first_seen_ns: None,
+            reference_tick: None,
         });
 
         assert!(rx.try_recv().is_ok());
