@@ -665,4 +665,54 @@ mod tests {
         );
         assert_eq!(decode_lead(encode_lead(i64::MIN)), -LEAD_BIAS_US);
     }
+
+    /// The backstop that stands between a poisoned watermark and OOM. When every
+    /// entry carries the same pinned slot the slot-based `retain` can never drop
+    /// anything, so only a capacity bound is left.
+    #[test]
+    fn a_shard_that_cannot_evict_by_slot_is_capped_by_capacity() {
+        // Retention 1, one constant slot: `min_slot` never advances past
+        // `retained_min_slot`, so `retain` is a no-op for the whole test — exactly
+        // the shape a frozen `highest_slot` produces.
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(1, 1);
+        // Every key lands in shard 0 (`U64Key::shard` masks the low bits).
+        for i in 0..(MAX_ENTRIES_PER_SHARD as u64 + 100) {
+            race.observe(0, U64Key(i * SHARDS as u64), 10, 1_000, ());
+        }
+        assert_eq!(
+            race.capacity_evictions(),
+            1,
+            "the cap must have fired exactly once"
+        );
+        assert!(
+            race.tracked() <= MAX_ENTRIES_PER_SHARD,
+            "tracked={} must stay bounded, not grow with the stream",
+            race.tracked()
+        );
+    }
+
+    /// `dup_mean` used to divide the sum by `duplicate - earlier_but_lost`, two
+    /// independently loaded atomics. This pins the mean to a denominator counted
+    /// in the same arm as the sum, so a workload that is mostly inversions cannot
+    /// underflow it to zero.
+    #[test]
+    fn the_duplicate_mean_survives_a_workload_of_mostly_inversions() {
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(2, 32);
+        // Three inversions: src1 wins the gate while carrying the later stamp.
+        for k in 0..3u64 {
+            race.observe(1, U64Key(k), 10, 5_000_000, ());
+            race.observe(0, U64Key(k), 10, 1_000_000, ());
+        }
+        // One ordinary loss for src0: it arrives 200us after the winner.
+        race.observe(1, U64Key(99), 10, 1_000_000, ());
+        race.observe(0, U64Key(99), 10, 1_200_000, ());
+
+        let s = race.source_stats(0);
+        assert_eq!(s.duplicate, 4);
+        assert_eq!(s.earlier_but_lost, 3);
+        assert_eq!(
+            s.duplicate_delta_mean_us, 200,
+            "the one non-inverted loss, not sum/(4-3) by luck and not 0 by underflow"
+        );
+    }
 }

@@ -143,6 +143,10 @@ pub struct Config {
     pub metrics_interval_secs: u64,
 }
 
+/// Floor for [`Config::race_slot_retention`]. ~25 s at 400 ms slots — far above
+/// any realistic gap between the two arms, which is tens of milliseconds.
+const MIN_RACE_SLOT_RETENTION: u64 = 64;
+
 fn default_metrics_interval() -> u64 {
     10
 }
@@ -354,6 +358,20 @@ impl Config {
             decoded,
             race_scope,
         })
+    }
+
+    /// Slot window the transaction race retains entries for.
+    ///
+    /// Never below `decoder.slot_lookback`: a transaction recovered from a slot
+    /// older than the race window finds its entry already evicted, gates as
+    /// `First`, and is delivered a second time on top of the tx-ready arm's
+    /// earlier copy. `slot_lookback` is operator-settable to 512 against what
+    /// used to be a hardcoded 64 — a margin held by luck rather than by a rule.
+    ///
+    /// The 64 floor stays as the minimum useful window when `slot_lookback` is
+    /// tuned below it.
+    pub fn race_slot_retention(&self) -> u64 {
+        self.decoder.slot_lookback.max(MIN_RACE_SLOT_RETENTION)
     }
 
     pub fn to_server_config(&self) -> ServerConfig {
@@ -1158,5 +1176,77 @@ mod tests {
         merged
             .validate()
             .expect("uncommenting the template in the shipped file must start");
+    }
+
+    /// A key a tx-ready source subscribes to is a key BOTH arms can produce, so
+    /// it must be inside the race scope. Scoping the race to the top-level list
+    /// alone let every such transaction skip the race on both arms and be
+    /// delivered twice — deterministically, with no concurrency involved.
+    #[test]
+    fn the_race_scope_covers_every_enabled_sources_own_accounts() {
+        let toml_str = r#"
+            account_include = ["675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"]
+
+            [[tx_ready_sources]]
+            type = "shreder"
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+            account_include = ["CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"]
+        "#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let r = config.resolve_account_include().expect("valid");
+
+        assert_eq!(r.decoded.len(), 1, "the standing shred filter stays narrow");
+        assert_eq!(r.race_scope.len(), 2, "but the race must cover both arms");
+        assert!(r.race_scope.is_superset(&r.decoded));
+    }
+
+    /// A disabled entry never opens a stream, so it can never be a second
+    /// producer and must not widen the race.
+    #[test]
+    fn a_disabled_source_does_not_widen_the_race_scope() {
+        let toml_str = r#"
+            account_include = ["675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"]
+
+            [[tx_ready_sources]]
+            type = "shreder"
+            enabled = false
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+            account_include = ["CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"]
+        "#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let r = config.resolve_account_include().expect("valid");
+        assert_eq!(r.race_scope.len(), 1);
+    }
+
+    /// A malformed key in a per-source list must fail startup by name, like the
+    /// top-level list, instead of being dropped from the race scope in silence.
+    #[test]
+    fn a_malformed_per_source_key_fails_startup() {
+        let toml_str = r#"
+            [[tx_ready_sources]]
+            type = "shreder"
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+            account_include = ["not-base58-0OIl"]
+        "#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let err = config.resolve_account_include().unwrap_err().to_string();
+        assert!(err.contains("not-base58-0OIl"), "unexpected error: {err}");
+    }
+
+    /// The race window must never be narrower than the decoder's own emission
+    /// window, or a late-recovered transaction re-gates as a fresh win and is
+    /// delivered twice.
+    #[test]
+    fn the_race_retention_never_falls_below_the_decoder_lookback() {
+        let mut c = Config::default();
+        for lookback in [1, 50, 64, 100, MAX_SLOT_LOOKBACK] {
+            c.decoder.slot_lookback = lookback;
+            assert!(
+                c.race_slot_retention() >= lookback,
+                "lookback={lookback} would outlive its own race entries"
+            );
+        }
+        c.decoder.slot_lookback = 1;
+        assert_eq!(c.race_slot_retention(), 64, "and never below the floor");
     }
 }

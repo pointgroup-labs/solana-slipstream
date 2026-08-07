@@ -456,4 +456,124 @@ mod tests {
         assert!(SpanKeys::new(body.clone(), 0, 3).is_none());
         assert!(SpanKeys::new(body, 0, 2).is_some());
     }
+
+    use std::sync::Arc;
+
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::filter_registry::FilterRegistry;
+    use crate::server_metrics::ServerMetrics;
+    use crate::tx_delivery::DeliveryCtx;
+    use solana_slipstream_proto::shreder_binary::{
+        BinaryTransaction, SubscribeUpdateBinaryTransaction,
+    };
+
+    /// A source wired to a real delivery seam, plus the receiver a subscriber
+    /// would hold. `register(None)` stands in for "somebody wants everything", so
+    /// the pre-gate never masks what `handle_response` did or did not forward.
+    fn source_with_receiver() -> (
+        ShrederSource,
+        broadcast::Receiver<Arc<crate::proto::Transaction>>,
+        crate::filter_registry::RegistrationGuard,
+    ) {
+        let (tx_sender, rx) = broadcast::channel(16);
+        let filter_registry = FilterRegistry::new();
+        let guard = filter_registry.register(None);
+        let ctx = TxSourceCtx {
+            delivery: DeliveryCtx {
+                filter_registry,
+                tx_sender,
+                server_metrics: Arc::new(ServerMetrics::new()),
+                tx_race: None,
+            },
+            shutdown: CancellationToken::new(),
+        };
+        let config = ShrederConfig {
+            name: None,
+            enabled: true,
+            endpoint: "http://localhost:9991".to_string(),
+            x_token: None,
+            account_include: None,
+            reconnect_backoff_ms: 500,
+            max_backoff_ms: 10_000,
+            connect_timeout_ms: 5_000,
+        };
+        let source = ShrederSource::new("shreder".to_string(), 1, config, Vec::new(), ctx);
+        (source, rx, guard)
+    }
+
+    fn response(body: Bytes, slot: u64) -> SubscribeBinaryTransactionsResponse {
+        SubscribeBinaryTransactionsResponse {
+            filters: vec!["slipstream".to_string()],
+            transaction: Some(SubscribeUpdateBinaryTransaction {
+                transaction: Some(BinaryTransaction {
+                    signatures: vec![],
+                    binary_transaction: body,
+                }),
+                slot,
+            }),
+        }
+    }
+
+    /// The ordinary path, so the negative cases below mean something.
+    #[test]
+    fn a_well_formed_response_is_delivered_with_the_body_signature() {
+        let (source, mut rx, _guard) = source_with_receiver();
+        let (body, real_sig) = signed_tx();
+        source.handle_response(response(body, 300_000_000));
+
+        let tx = rx.try_recv().expect("must deliver");
+        assert_eq!(tx.signature.as_ref(), &real_sig[..]);
+        assert_eq!(tx.slot, 300_000_000);
+        assert_eq!(source.decode_failures.load(Ordering::Relaxed), 0);
+    }
+
+    /// proto3 uint64 has no presence, so a renamed, renumbered or omitted `slot`
+    /// decodes to 0 on every message with no error — and 0 is always "plausible".
+    /// Forwarding it inserted every entry below the eviction watermark (dropped
+    /// within one slot instead of 64, so the shred arm's copy re-gated as First
+    /// and was delivered twice) and published `slot = 0` to every subscriber.
+    #[test]
+    fn a_response_with_slot_zero_is_dropped_and_counted() {
+        let (source, mut rx, _guard) = source_with_receiver();
+        let (body, _) = signed_tx();
+        source.handle_response(response(body, 0));
+
+        assert!(
+            rx.try_recv().is_err(),
+            "a copy we cannot place in a slot must not reach a subscriber"
+        );
+        assert_eq!(
+            source.decode_failures.load(Ordering::Relaxed),
+            1,
+            "and it must be visible, not silently swallowed"
+        );
+    }
+
+    /// A wire-format disagreement must be counted, or it is indistinguishable
+    /// from "this source simply loses every race".
+    #[test]
+    fn an_undecodable_body_is_counted_and_delivers_nothing() {
+        let (source, mut rx, _guard) = source_with_receiver();
+        source.handle_response(response(Bytes::from_static(&[0xFF; 16]), 300_000_000));
+
+        assert!(rx.try_recv().is_err());
+        assert_eq!(source.decode_failures.load(Ordering::Relaxed), 1);
+    }
+
+    /// The three early returns before any counter: a response carrying no
+    /// transaction at all must be ignored without being booked as a decode fault.
+    #[test]
+    fn an_empty_response_is_ignored_without_counting_a_decode_failure() {
+        let (source, mut rx, _guard) = source_with_receiver();
+        source.handle_response(SubscribeBinaryTransactionsResponse {
+            filters: vec![],
+            transaction: None,
+        });
+        source.handle_response(response(Bytes::new(), 300_000_000));
+
+        assert!(rx.try_recv().is_err());
+        assert_eq!(source.decode_failures.load(Ordering::Relaxed), 0);
+    }
 }

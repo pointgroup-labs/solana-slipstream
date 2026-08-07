@@ -437,7 +437,7 @@ fn main() -> anyhow::Result<()> {
         // gates as First, and is delivered a second time on top of the
         // tx-ready arm's earlier copy. `slot_lookback` is operator-settable to
         // 512 against what used to be a hardcoded 64 — a margin held by luck.
-        let retention = config.decoder.slot_lookback.max(64);
+        let retention = config.race_slot_retention();
         Arc::new(TxRaceTracker::new(1 + enabled_sources.len(), retention))
     });
 
