@@ -86,9 +86,10 @@ use tokio_util::sync::CancellationToken;
 
 use solana_slipstream_decoder::{
     ShredDecoder, batch,
+    latency::percentiles,
     parallel::{DecoderRetentionConfig, ParallelDecoder},
 };
-use solana_slipstream_ingest::{ShredRaceTracker, TxRaceTracker};
+use solana_slipstream_ingest::{ShredRaceTracker, TxRaceTracker, decode_lead};
 
 use crate::{
     config::Config,
@@ -1317,10 +1318,8 @@ fn run_main_loop(
                 &parallel_decoder,
                 &listener_metrics,
                 &server_metrics,
-                races.shred.as_deref(),
-                &races.shred_names,
-                races.tx.as_deref(),
-                &races.tx_names,
+                &races,
+                metrics_interval,
             );
             last_report = Instant::now();
             continue;
@@ -1336,10 +1335,8 @@ fn run_main_loop(
         &parallel_decoder,
         &listener_metrics,
         &server_metrics,
-        races.shred.as_deref(),
-        &races.shred_names,
-        races.tx.as_deref(),
-        &races.tx_names,
+        &races,
+        metrics_interval,
     );
     // Returned, not shut down here: the listeners hold clones of the worker
     // senders, so workers won't see channel disconnect until the listeners stop.
@@ -1428,11 +1425,20 @@ fn report_metrics(
     decoder: &ParallelDecoder,
     listener: &ListenerMetrics,
     server: &ServerMetrics,
-    race: Option<&ShredRaceTracker>,
-    race_source_names: &[String],
-    tx_race: Option<&TxRaceTracker>,
-    tx_race_source_names: &[String],
+    // Taken as the struct rather than as four positional params: `RaceViews`
+    // exists precisely so a tracker cannot be paired with the wrong names vec,
+    // and destructuring it at the call site moved that hazard to the one
+    // function that actually consumes the pairing.
+    races: &RaceViews,
+    // The interval the lead-sample rings cover. Labelled on TX_RACE_LEAD because
+    // those percentiles are windowed while every counter beside them is
+    // cumulative since start — two semantics on adjacent lines.
+    window: Duration,
 ) {
+    let race = races.shred.as_deref();
+    let race_source_names = races.shred_names.as_slice();
+    let tx_race = races.tx.as_deref();
+    let tx_race_source_names = races.tx_names.as_slice();
     let (shred, fec, tracked_slots, tracked_fec_sets, highest_slot, latency_samples, slot_stats) =
         decoder.collect_metrics();
     info!(
@@ -1590,7 +1596,73 @@ fn report_metrics(
             snap.cross_slot_repeats,
             sources
         );
+
+        // Percentile view of the same contests the counters above collapse into
+        // a mean and a max. This is the line that answers "which source delivers
+        // first, and by how much" — a mean hides whether a 500 µs lead is a
+        // steady edge or two outliers over a coin flip.
+        //
+        // Read `lead` as: positive ⇒ this source's copy carried the earlier
+        // stamp. On the `won` side that is the expected sign; a NEGATIVE `won`
+        // percentile means the source won the shard mutex while losing on the
+        // wire. On `lost` the signs invert.
+        //
+        // Bias warning, deliberately not hidden: the two arms stamp `arrival_ns`
+        // at structurally different points of their own pipelines — the shred
+        // arm at the kernel (`SO_TIMESTAMPNS`, before FEC decode and parse), a
+        // tx-ready source in userspace immediately before the gate. That is a
+        // constant offset in the shred arm's favour. These numbers compare a
+        // source against itself over time honestly; reading the cross-arm sign
+        // as a verdict requires measuring that offset first.
+        let mut leads = tx_race.drain_lead_samples();
+        for (source_id, s) in leads.iter_mut().enumerate() {
+            let name = tx_race_source_names
+                .get(source_id)
+                .map(String::as_str)
+                .unwrap_or("unknown");
+            info!(
+                "TX_RACE_LEAD | src{}({}) window={:.1}s | won {} | lost {}",
+                source_id,
+                name,
+                window.as_secs_f64(),
+                fmt_lead_set(&mut s.wins, s.wins_dropped),
+                fmt_lead_set(&mut s.losses, s.losses_dropped),
+            );
+        }
     }
+}
+
+/// Render one lead distribution: count, p50/p90 and — only when the sample count
+/// can support it — p99.
+///
+/// The p99 cut-off is not cosmetic. Nearest-rank p99 over n samples is literally
+/// `sorted[round(0.99 * (n-1))]`, so below ~100 samples it IS the maximum, and an
+/// operator reading `p99=7740us` off 12 contests would be quoting one outlier as
+/// a tail. Printing `p99=n/a` says that out loud.
+fn fmt_lead_set(samples: &mut [u64], dropped: u64) -> String {
+    let n = samples.len();
+    if n == 0 {
+        return "n=0".to_string();
+    }
+    let p = percentiles(samples, &[50.0, 90.0, 99.0]);
+    let p99 = if n >= 100 {
+        format!("{}us", decode_lead(p[2]))
+    } else {
+        "n/a".to_string()
+    };
+    let mut out = format!(
+        "n={} lead_p50={}us p90={}us p99={}",
+        n,
+        decode_lead(p[0]),
+        decode_lead(p[1]),
+        p99,
+    );
+    if dropped > 0 {
+        // The ring wrapped: the percentiles describe the tail of the window, not
+        // the window. Silence here would read as full coverage.
+        let _ = write!(out, " dropped={dropped}");
+    }
+    out
 }
 
 fn env_flag(name: &str) -> bool {

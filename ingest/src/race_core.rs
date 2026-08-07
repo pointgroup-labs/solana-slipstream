@@ -23,6 +23,7 @@ use std::{
 };
 
 use ahash::AHashMap;
+use solana_slipstream_decoder::latency::LatencyTracker;
 
 pub const SHARDS: usize = 64;
 
@@ -96,19 +97,80 @@ pub struct SourceStatsSnapshot {
     pub rejected_slots: u64,
 }
 
+/// Per-(shard, source) capacity of each lead-sample ring. 64 shards x N sources
+/// x 2 rings x 1024 x 8 B = 2 MiB at two sources, allocated once at startup.
+const LEAD_RING_PER_SHARD: usize = 1024;
+
+/// Bias added to a signed µs lead before it enters the unsigned sample ring.
+///
+/// Adding a constant is order-preserving, so nearest-rank percentiles over the
+/// biased values are exact and the render just subtracts it back. A lead beyond
+/// ±10 s is clamped and decodes to exactly ±10_000_000, which is unmistakable in
+/// the log rather than silently wrapping.
+pub const LEAD_BIAS_US: i64 = 10_000_000;
+
+/// Index of the "won by this much" ring within a source's pair.
+const LEAD_WIN: usize = 0;
+/// Index of the "lost by this much" ring.
+const LEAD_LOSS: usize = 1;
+
+#[inline]
+fn encode_lead(lead_us: i64) -> u64 {
+    (lead_us.clamp(-LEAD_BIAS_US, LEAD_BIAS_US) + LEAD_BIAS_US) as u64
+}
+
+/// Undo [`encode_lead`]. Positive means this source's copy was stamped earlier.
+#[inline]
+pub fn decode_lead(sample: u64) -> i64 {
+    sample as i64 - LEAD_BIAS_US
+}
+
 #[derive(Debug)]
 struct Shard<K, X> {
     seen: AHashMap<K, Arrival<X>>,
     retained_min_slot: u64,
+    /// `[win, loss]` lead samples per source.
+    ///
+    /// Lives inside the shard, not in [`Stats`], so recording costs no new lock
+    /// and no new atomic: the shard mutex is already held across the whole
+    /// duplicate arm where a lead is knowable, and `Stats` stays at its current
+    /// atomic footprint.
+    leads: Vec<[LatencyTracker; 2]>,
 }
 
-impl<K, X> Default for Shard<K, X> {
-    fn default() -> Self {
+impl<K, X> Shard<K, X> {
+    fn new(num_sources: usize) -> Self {
         Self {
             seen: AHashMap::new(),
             retained_min_slot: 0,
+            leads: (0..num_sources)
+                .map(|_| {
+                    [
+                        // `with_capacity`, never `new()`: the default ring is
+                        // 65_536 samples, which across 64 shards would be 67 MiB.
+                        LatencyTracker::with_capacity(LEAD_RING_PER_SHARD),
+                        LatencyTracker::with_capacity(LEAD_RING_PER_SHARD),
+                    ]
+                })
+                .collect(),
         }
     }
+}
+
+/// One reporting interval's worth of lead samples for a single source.
+#[derive(Debug, Default, Clone)]
+pub struct SourceLeadSamples {
+    /// Biased samples — decode with [`decode_lead`]. How far ahead of the first
+    /// challenger this source was when it won a contested race.
+    pub wins: Vec<u64>,
+    /// How far ahead of the winner this source was when it lost. Normally
+    /// negative; a positive value is an inversion (it was stamped earlier and
+    /// still lost).
+    pub losses: Vec<u64>,
+    /// Samples recorded but overwritten before the drain, per ring. Non-zero
+    /// means the percentiles cover only the tail of the interval.
+    pub wins_dropped: u64,
+    pub losses_dropped: u64,
 }
 
 #[derive(Debug)]
@@ -125,9 +187,15 @@ pub struct FirstArrivalRace<K: RaceKey, X: Copy> {
 
 impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
     pub fn new(num_sources: usize, slot_retention: u64) -> Self {
+        // Same `max(1)` clamp as `stats` below: `observe` clamps `source_id`
+        // against `stats.len()`, so the two must be sized identically or a
+        // clamped id would index past the lead rings.
+        let num_sources = num_sources.max(1);
         Self {
-            shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect(),
-            stats: (0..num_sources.max(1)).map(|_| Stats::default()).collect(),
+            shards: (0..SHARDS)
+                .map(|_| Mutex::new(Shard::new(num_sources)))
+                .collect(),
+            stats: (0..num_sources).map(|_| Stats::default()).collect(),
             highest_slot: AtomicU64::new(0),
             slot_retention: slot_retention.max(1),
             cross_slot_repeats: AtomicU64::new(0),
@@ -197,6 +265,10 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
             shard.retained_min_slot = min_slot;
         }
 
+        // One `DerefMut` through the guard, so `seen` and `leads` below are
+        // disjoint field borrows rather than two conflicting reborrows.
+        let shard = &mut *shard;
+
         match shard.seen.entry(key) {
             Entry::Vacant(entry) => {
                 entry.insert(Arrival {
@@ -212,12 +284,36 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
             }
             Entry::Occupied(mut entry) => {
                 let winner = *entry.get();
-                if !winner.contested {
+                // A source re-presenting its OWN copy is not a contest. Crediting
+                // `contested_wins` here deflated `uncontested`, and since
+                // `first - uncontested` is read as the head-to-head number, every
+                // shred-path re-emission of one signature inflated it against a
+                // competitor that never offered a copy.
+                let head_to_head = winner.src != source_id;
+                // Same signature from another block: seconds apart, not a race.
+                // Excluded from the lead samples so one re-inclusion cannot drag
+                // a µs-scale p99 into the seconds. (`duplicate_delta_max_us`
+                // below still has no such guard — see the review findings.)
+                let same_event = winner.slot == slot;
+
+                if !winner.contested && head_to_head {
                     entry.get_mut().contested = true;
                     self.stats[winner.src]
                         .contested_wins
                         .fetch_add(1, Ordering::Relaxed);
                 }
+
+                // Signed µs, positive ⇒ the winner's copy was stamped earlier.
+                // Recorded against the FIRST challenger only, so the win-sample
+                // count equals `contested_wins` and the two cross-check.
+                let winner_lead_us = (arrival_ns as i64 - winner.arrival_ns as i64) / 1_000;
+                if head_to_head && same_event {
+                    if !winner.contested {
+                        shard.leads[winner.src][LEAD_WIN].record_us(encode_lead(winner_lead_us));
+                    }
+                    shard.leads[source_id][LEAD_LOSS].record_us(encode_lead(-winner_lead_us));
+                }
+
                 if winner.slot != slot {
                     // Same key, different slot: not a competitor's copy of one
                     // event but the same signature appearing in another block.
@@ -250,6 +346,43 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
                 }
             }
         }
+    }
+
+    /// Take this interval's lead samples, one entry per source, and reset the
+    /// rings.
+    ///
+    /// Destructive and therefore deliberately NOT folded into
+    /// [`source_stats`](Self::source_stats), which callers read more than once
+    /// per interval and which must stay side-effect free.
+    ///
+    /// Windowed, unlike the cumulative counters: an exact percentile over the
+    /// whole run needs unbounded retention, and a p50 pooled over hours cannot
+    /// show a peer degrading — which is the operational question. The renderer
+    /// must label the window so the two semantics are not read as one.
+    pub fn drain_lead_samples(&self) -> Vec<SourceLeadSamples> {
+        let mut out = vec![SourceLeadSamples::default(); self.stats.len()];
+        for shard in &self.shards {
+            let mut shard = shard.lock().expect("race shard mutex poisoned");
+            for (src, rings) in shard.leads.iter_mut().enumerate() {
+                let Some(slot) = out.get_mut(src) else {
+                    continue;
+                };
+                // `recorded_since_drain` counts every record; the drained vec
+                // holds at most `capacity`. The difference is what the ring
+                // overwrote, which is the only honest way to say the
+                // percentiles cover a suffix of the window rather than all of it.
+                let win_recorded = rings[LEAD_WIN].recorded_since_drain();
+                let win = rings[LEAD_WIN].drain_samples();
+                slot.wins_dropped += win_recorded.saturating_sub(win.len() as u64);
+                slot.wins.extend(win);
+
+                let loss_recorded = rings[LEAD_LOSS].recorded_since_drain();
+                let loss = rings[LEAD_LOSS].drain_samples();
+                slot.losses_dropped += loss_recorded.saturating_sub(loss.len() as u64);
+                slot.losses.extend(loss);
+            }
+        }
+        out
     }
 
     /// Mark the winning copy of `key` as actually delivered. Returns false if the
@@ -354,5 +487,134 @@ mod tests {
         assert_eq!(race.source_stats(0).first, 1);
         assert_eq!(race.source_stats(1).duplicate, 1);
         assert_eq!(race.tracked(), 1);
+    }
+
+    /// The win margin is measured against the FIRST challenger only, so the
+    /// drained win count equals `contested_wins` and the two cross-check. A
+    /// third, later copy must not add a second win sample.
+    #[test]
+    fn a_win_lead_is_recorded_against_the_first_challenger_only() {
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(3, 32);
+        race.observe(0, U64Key(7), 10, 1_000_000, ());
+        race.observe(1, U64Key(7), 10, 1_200_000, ());
+        race.observe(2, U64Key(7), 10, 1_900_000, ());
+
+        let leads = race.drain_lead_samples();
+        assert_eq!(
+            leads[0]
+                .wins
+                .iter()
+                .map(|s| decode_lead(*s))
+                .collect::<Vec<_>>(),
+            vec![200],
+            "one win sample, against the first challenger only"
+        );
+        assert_eq!(
+            leads[1]
+                .losses
+                .iter()
+                .map(|s| decode_lead(*s))
+                .collect::<Vec<_>>(),
+            vec![-200]
+        );
+        assert_eq!(
+            leads[2]
+                .losses
+                .iter()
+                .map(|s| decode_lead(*s))
+                .collect::<Vec<_>>(),
+            vec![-900]
+        );
+        assert_eq!(
+            leads[0].wins.len() as u64,
+            race.source_stats(0).first - race.source_stats(0).uncontested
+        );
+    }
+
+    /// A source re-presenting its OWN copy is not a contest. Crediting it
+    /// deflated `uncontested`, and `first - uncontested` is read as the
+    /// head-to-head number — so a shred-path re-emission inflated the score
+    /// against a competitor that never offered a copy.
+    #[test]
+    fn a_self_repeat_is_not_a_contest_and_leaves_no_lead_sample() {
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(2, 32);
+        race.observe(0, U64Key(7), 10, 1_000_000, ());
+        race.observe(0, U64Key(7), 10, 1_500_000, ());
+
+        let s = race.source_stats(0);
+        assert_eq!(s.first, 1);
+        assert_eq!(s.duplicate, 1, "it is still a duplicate");
+        assert_eq!(s.uncontested, 1, "but nobody contested the win");
+
+        let leads = race.drain_lead_samples();
+        assert!(leads[0].wins.is_empty() && leads[0].losses.is_empty());
+    }
+
+    /// The same signature from another block is seconds apart, not a race. One
+    /// such repeat in the ring would drag a µs-scale p99 into the seconds.
+    #[test]
+    fn a_cross_slot_repeat_contributes_no_lead_sample() {
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(2, 32);
+        race.observe(0, U64Key(7), 10, 1_000_000, ());
+        race.observe(1, U64Key(7), 12, 900_000_000, ());
+
+        assert_eq!(race.cross_slot_repeats(), 1);
+        assert_eq!(race.source_stats(1).duplicate, 1);
+        let leads = race.drain_lead_samples();
+        assert!(
+            leads[0].wins.is_empty() && leads[1].losses.is_empty(),
+            "a re-inclusion must not enter the latency distribution"
+        );
+    }
+
+    /// An inversion keeps its sign rather than being clamped to zero: the winner
+    /// took the mutex first while carrying the LATER stamp.
+    #[test]
+    fn an_inversion_is_recorded_as_a_negative_win_lead() {
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(2, 32);
+        race.observe(0, U64Key(7), 10, 5_000_000, ());
+        race.observe(1, U64Key(7), 10, 2_000_000, ());
+
+        let leads = race.drain_lead_samples();
+        assert_eq!(
+            decode_lead(leads[0].wins[0]),
+            -3_000,
+            "won the gate, lost the wire"
+        );
+        assert_eq!(decode_lead(leads[1].losses[0]), 3_000);
+        assert_eq!(race.source_stats(1).earlier_but_lost, 1);
+    }
+
+    /// The drain is windowed and must not disturb the cumulative counters, which
+    /// callers read more than once per interval.
+    #[test]
+    fn the_drain_is_windowed_and_snapshot_stays_non_destructive() {
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(2, 32);
+        race.observe(0, U64Key(7), 10, 1_000_000, ());
+        race.observe(1, U64Key(7), 10, 1_100_000, ());
+
+        assert_eq!(race.drain_lead_samples()[0].wins.len(), 1);
+        assert!(
+            race.drain_lead_samples()[0].wins.is_empty(),
+            "a second drain in the same interval must be empty"
+        );
+        assert_eq!(race.source_stats(0).first, 1, "counters stay cumulative");
+        assert_eq!(race.source_stats(0).first, 1, "and re-readable");
+    }
+
+    /// The bias encoding must be order-preserving across zero, or nearest-rank
+    /// percentiles over the ring would be wrong for any negative lead.
+    #[test]
+    fn the_lead_bias_round_trips_and_preserves_order() {
+        for us in [-9_999_999_i64, -1, 0, 1, 9_999_999] {
+            assert_eq!(decode_lead(encode_lead(us)), us);
+        }
+        assert!(encode_lead(-5) < encode_lead(0) && encode_lead(0) < encode_lead(5));
+        assert_eq!(
+            decode_lead(encode_lead(i64::MAX)),
+            LEAD_BIAS_US,
+            "clamped, not wrapped"
+        );
+        assert_eq!(decode_lead(encode_lead(i64::MIN)), -LEAD_BIAS_US);
     }
 }

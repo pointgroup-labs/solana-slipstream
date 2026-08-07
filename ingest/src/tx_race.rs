@@ -21,7 +21,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::race_core::{FirstArrivalRace, Outcome, RaceKey, SHARDS};
+use crate::race_core::{FirstArrivalRace, Outcome, RaceKey, SHARDS, SourceLeadSamples};
 
 /// A 64-byte transaction signature. `Copy`, so it lives inline in the map.
 pub type SigKey = [u8; 64];
@@ -120,6 +120,14 @@ impl TxRaceTracker {
         if let Ok(key) = <SigKey>::try_from(signature) {
             self.race.mark_delivered(TxRaceKey(key));
         }
+    }
+
+    /// Take this interval's per-source win/loss lead samples and reset the rings.
+    ///
+    /// Destructive — call it once per reporting interval, unlike
+    /// [`snapshot`](Self::snapshot).
+    pub fn drain_lead_samples(&self) -> Vec<SourceLeadSamples> {
+        self.race.drain_lead_samples()
     }
 
     pub fn snapshot(&self) -> TxRaceSnapshot {
