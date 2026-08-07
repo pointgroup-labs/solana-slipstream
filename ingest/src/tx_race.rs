@@ -162,6 +162,7 @@ impl TxRaceTracker {
             highest_slot: self.race.highest_slot(),
             malformed_signatures: self.malformed_signatures.load(Ordering::Relaxed),
             cross_slot_repeats: self.race.cross_slot_repeats(),
+            capacity_evictions: self.race.capacity_evictions(),
             sources,
         }
     }
@@ -179,6 +180,12 @@ pub struct TxRaceSnapshot {
     /// source configured, and delivers once with one configured — so a non-zero
     /// value means enabling the race changes the shred path's own output.
     pub cross_slot_repeats: u64,
+    /// Times a shard hit its entry cap and was cleared wholesale, i.e. dedup was
+    /// dropped for a window. Non-zero invalidates every `first`/`duplicate`
+    /// number beside it — a suppressed copy may simply have been forgotten.
+    /// Surfaced here because a consumer reading only the snapshot would
+    /// otherwise have no way to know its dedup counts are unreliable.
+    pub capacity_evictions: u64,
     pub sources: Vec<TxRaceSourceSnapshot>,
 }
 

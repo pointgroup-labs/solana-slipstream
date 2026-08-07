@@ -1613,12 +1613,13 @@ fn report_metrics(
         let rejected_slots: u64 = snap.sources.iter().map(|s| s.rejected_slots).sum();
         info!(
             "TX_RACE | tracked={} highest={} malformed_sigs={} rejected_slots={} \
-             cross_slot_repeats={} | {}",
+             cross_slot_repeats={} capacity_evictions={} | {}",
             snap.tracked_txs,
             snap.highest_slot,
             snap.malformed_signatures,
             rejected_slots,
             snap.cross_slot_repeats,
+            snap.capacity_evictions,
             sources
         );
 
