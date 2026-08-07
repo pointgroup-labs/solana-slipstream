@@ -97,6 +97,7 @@ mod tests {
     use crate::filter_registry::FilterRegistry;
     use crate::proto::Transaction;
     use crate::server_metrics::ServerMetrics;
+    use crate::tx_delivery::ServerSink;
 
     /// Build the seam the emitter publishes through. Mirrors what `main` wires
     /// up, so a test exercises the same path production does — including the
@@ -109,9 +110,11 @@ mod tests {
         let (tx_sender, rx) = broadcast::channel(16);
         (
             DeliveryCtx {
-                filter_registry,
-                tx_sender,
-                server_metrics: Arc::new(ServerMetrics::new()),
+                sink: Arc::new(ServerSink {
+                    filter_registry,
+                    tx_sender,
+                    server_metrics: Arc::new(ServerMetrics::new()),
+                }),
                 tx_race,
             },
             rx,
@@ -177,6 +180,7 @@ mod tests {
             first_seen_ns: 1,
             path: DecodePath::FecSet,
             fec_first_seen_ns: None,
+            reference_tick: None,
         });
 
         let snap = race.snapshot();

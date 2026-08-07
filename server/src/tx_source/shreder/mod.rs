@@ -37,7 +37,7 @@ use solana_slipstream_decoder::parse_transaction_fast;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Request, metadata::MetadataValue, transport::Endpoint};
 
-use crate::tx_delivery::SpanKeys;
+use crate::tx_delivery::{SpanKeys, TxSink};
 
 use solana_slipstream_proto::shreder_binary::{
     SubscribeBinaryTransactionsRequest, SubscribeBinaryTransactionsResponse,
@@ -65,7 +65,12 @@ pub(crate) const DEFAULT_FIREHOSE_EXCLUDE: &str = "JEKNVnkbo3jma5nREBBJCDoXFVeKk
 /// shreder.xyz binary-stream source. A [`TxReadySource`] that races each decoded
 /// transaction against the shred pipeline (and every other tx-ready source) on
 /// its signature, then forwards a winner through the shared [`TxSourceCtx`].
-pub(crate) struct ShrederSource {
+///
+/// Generic in the sink only because [`TxSourceCtx`] is: the client, its
+/// reconnect/backoff loop, the firehose-sentinel filter and the body-parsing
+/// rules are all sink-agnostic, which is exactly why an embedder can reuse this
+/// rather than write a second copy of them.
+pub struct ShrederSource<S: TxSink> {
     /// Human-readable name for logs and the TX_RACE metrics column. Defaults to
     /// `"shreder"` when the config leaves `name` unset.
     name: String,
@@ -78,21 +83,21 @@ pub(crate) struct ShrederSource {
     /// one, else the top-level `account_include`. Stored concrete so the stream
     /// loop is agnostic to where the list came from.
     account_include: Vec<String>,
-    ctx: TxSourceCtx,
+    ctx: TxSourceCtx<S>,
     /// Bodies that did not bincode-decode, or decoded with no signature.
     /// Non-zero means this peer and we disagree about the wire format.
     decode_failures: AtomicU64,
 }
 
-impl ShrederSource {
+impl<S: TxSink> ShrederSource<S> {
     /// `account_include` is the already-resolved list (source override or the
     /// inherited top-level list) — see [`super::build_tx_ready_sources`].
-    pub(crate) fn new(
+    pub fn new(
         name: String,
         src_id: usize,
         config: ShrederConfig,
         account_include: Vec<String>,
-        ctx: TxSourceCtx,
+        ctx: TxSourceCtx<S>,
     ) -> Self {
         Self {
             name,
@@ -408,7 +413,7 @@ pub(crate) fn parse_body(body: &Bytes) -> Option<(Bytes, SpanKeys)> {
 }
 
 #[async_trait]
-impl TxReadySource for ShrederSource {
+impl<S: TxSink> TxReadySource for ShrederSource<S> {
     fn name(&self) -> &str {
         &self.name
     }
@@ -510,7 +515,7 @@ mod tests {
 
     use crate::filter_registry::FilterRegistry;
     use crate::server_metrics::ServerMetrics;
-    use crate::tx_delivery::DeliveryCtx;
+    use crate::tx_delivery::{DeliveryCtx, ServerSink};
     use solana_slipstream_proto::shreder_binary::{
         BinaryTransaction, SubscribeUpdateBinaryTransaction,
     };
@@ -519,7 +524,7 @@ mod tests {
     /// would hold. `register(None)` stands in for "somebody wants everything", so
     /// the pre-gate never masks what `handle_response` did or did not forward.
     fn source_with_receiver() -> (
-        ShrederSource,
+        ShrederSource<ServerSink>,
         broadcast::Receiver<Arc<crate::proto::Transaction>>,
         crate::filter_registry::RegistrationGuard,
     ) {
@@ -528,9 +533,11 @@ mod tests {
         let guard = filter_registry.register(None);
         let ctx = TxSourceCtx {
             delivery: DeliveryCtx {
-                filter_registry,
-                tx_sender,
-                server_metrics: Arc::new(ServerMetrics::new()),
+                sink: Arc::new(ServerSink {
+                    filter_registry,
+                    tx_sender,
+                    server_metrics: Arc::new(ServerMetrics::new()),
+                }),
                 tx_race: None,
             },
             shutdown: CancellationToken::new(),

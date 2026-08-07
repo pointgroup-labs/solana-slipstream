@@ -461,9 +461,11 @@ fn main() -> anyhow::Result<()> {
     // every tx-ready source publish through the same code, so the consumer sees
     // one `Transaction` format regardless of which arm won the race.
     let delivery = crate::tx_delivery::DeliveryCtx {
-        filter_registry: filter_registry.clone(),
-        tx_sender: tx_sender.clone(),
-        server_metrics: server_metrics.clone(),
+        sink: Arc::new(crate::tx_delivery::ServerSink {
+            filter_registry: filter_registry.clone(),
+            tx_sender: tx_sender.clone(),
+            server_metrics: server_metrics.clone(),
+        }),
         tx_race: tx_race.clone(),
     };
     let parallel_decoder = ParallelDecoder::new_with_retention(

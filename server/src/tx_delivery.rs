@@ -90,18 +90,70 @@ impl AccountKeys for DecodedKeys<'_> {
     }
 }
 
-#[derive(Clone)]
-pub struct DeliveryCtx {
-    pub filter_registry: Arc<FilterRegistry>,
-    pub tx_sender: broadcast::Sender<Arc<Transaction>>,
-    pub server_metrics: Arc<ServerMetrics>,
+/// Where a delivered transaction goes. Implemented by the server (broadcast to
+/// gRPC subscribers) and by any embedder (e.g. a bot pushing onto its own
+/// channel), so the race, the claim protocol and every provider client are
+/// shared rather than reimplemented per consumer.
+///
+/// Extracting this is what makes [`TxDelivery`] and every tx-ready source
+/// reusable outside this binary. Without it a downstream consumer had to
+/// reimplement the provider gRPC client — reconnect, backoff, the
+/// firehose-sentinel filter, shutdown, the body-parsing rules — and every one of
+/// those is a place the two copies drift apart while both look healthy.
+///
+/// Generic methods make this **not** object-safe, deliberately: `publish` takes
+/// `K: AccountKeys` so a transaction that loses the race never materializes its
+/// keys, and `admits` takes a borrowed-key iterator so most transactions are
+/// rejected before anything is allocated. Everything downstream is generic over
+/// `S: TxSink`; nothing uses `dyn TxSink`.
+pub trait TxSink: Send + Sync + 'static {
+    /// Cheap admission test, run BEFORE the race. Racing first would inflate
+    /// the race counters with the whole decoded firehose instead of the
+    /// configured account set.
+    fn admits<'a>(&self, keys: impl Iterator<Item = &'a [u8]>) -> bool;
+
+    /// Whether this transaction is in scope for the race at all. A transaction
+    /// outside the scope has exactly one possible producer, so delivering it
+    /// unraced cannot double-deliver. Defaults to `true`.
+    fn in_race_scope<'a>(&self, keys: impl Iterator<Item = &'a [u8]>) -> bool {
+        let _ = keys;
+        true
+    }
+
+    /// Publish a winner. Return `false` if it reached nobody — the caller then
+    /// hands the race claim back so a competitor's copy may still deliver it.
+    fn publish<K: AccountKeys>(
+        &self,
+        src_id: usize,
+        signature: &Bytes,
+        slot: u64,
+        observed_ns: u64,
+        keys: K,
+        data: Bytes,
+    ) -> bool;
+}
+
+pub struct TxDelivery<S: TxSink> {
+    pub sink: Arc<S>,
     /// `None` disables the race entirely (no tx-ready source configured); the
     /// shred path then delivers every transaction, exactly as before the feature.
     pub tx_race: Option<Arc<TxRaceTracker>>,
 }
 
-impl DeliveryCtx {
-    /// Returns true iff the transaction was published to the broadcast channel.
+/// Hand-written: `#[derive(Clone)]` would add a bogus `S: Clone` bound, and a
+/// sink is shared through an `Arc` precisely so it never has to be cloneable.
+/// Both fields are `Arc`s, so this stays a pair of refcount bumps.
+impl<S: TxSink> Clone for TxDelivery<S> {
+    fn clone(&self) -> Self {
+        Self {
+            sink: Arc::clone(&self.sink),
+            tx_race: self.tx_race.clone(),
+        }
+    }
+}
+
+impl<S: TxSink> TxDelivery<S> {
+    /// Returns true iff the transaction was published to the sink.
     #[inline]
     pub fn deliver<K: AccountKeys>(
         &self,
@@ -112,7 +164,7 @@ impl DeliveryCtx {
         keys: K,
         data: Bytes,
     ) -> bool {
-        if !self.filter_registry.admits(keys.borrowed()) {
+        if !self.sink.admits(keys.borrowed()) {
             return false;
         }
 
@@ -127,30 +179,23 @@ impl DeliveryCtx {
         // `keys.borrowed()` is called twice — once for `admits`, once here. Both
         // return iterators and allocate nothing.
         if let Some(race) = &self.tx_race
-            && self.filter_registry.in_race_scope(keys.borrowed())
+            && self.sink.in_race_scope(keys.borrowed())
             && race.gate(src_id, signature, slot, observed_ns) == TxRaceVerdict::Suppress
         {
             return false;
         }
 
-        let proto_tx = Transaction {
-            signature: signature.clone(),
-            slot,
-            unverified_match: false,
-            received_at_ns: observed_ns,
-            account_keys: keys.owned(),
-            data,
-        };
-
-        // broadcast::send returns Err only when there are zero receivers. The
-        // signature is NOT confirmed in that case, so whichever source presents
-        // it next may still deliver it — a win nobody received must not suppress
-        // the copy that could have been received.
-        if self.tx_sender.send(Arc::new(proto_tx)).is_ok() {
+        // The sink returns false only when the win reached nobody. The signature
+        // is NOT confirmed in that case, so whichever source presents it next may
+        // still deliver it — a win nobody received must not suppress the copy
+        // that could have been received.
+        if self
+            .sink
+            .publish(src_id, signature, slot, observed_ns, keys, data)
+        {
             // No race call on success: the claim was taken when the race was won,
             // so there is no interval in which a delivered signature looks
             // available. This also drops a shard-lock acquisition from the hot path.
-            self.server_metrics.tx_sent();
             true
         } else {
             // Zero receivers. The signature is NOT delivered, so give the claim
@@ -163,6 +208,64 @@ impl DeliveryCtx {
         }
     }
 }
+
+/// The server's own [`TxSink`]: the subscriber union pre-gate, the broadcast
+/// channel every gRPC subscriber reads, and the counter the metrics line prints.
+///
+/// Crate-internal on purpose. It carries an `Arc<ServerMetrics>`, and
+/// `server_metrics` is deliberately not exported — an embedder implements
+/// [`TxSink`] itself rather than reaching for this one.
+pub(crate) struct ServerSink {
+    pub(crate) filter_registry: Arc<FilterRegistry>,
+    pub(crate) tx_sender: broadcast::Sender<Arc<Transaction>>,
+    pub(crate) server_metrics: Arc<ServerMetrics>,
+}
+
+impl TxSink for ServerSink {
+    #[inline]
+    fn admits<'a>(&self, keys: impl Iterator<Item = &'a [u8]>) -> bool {
+        self.filter_registry.admits(keys)
+    }
+
+    #[inline]
+    fn in_race_scope<'a>(&self, keys: impl Iterator<Item = &'a [u8]>) -> bool {
+        self.filter_registry.in_race_scope(keys)
+    }
+
+    #[inline]
+    fn publish<K: AccountKeys>(
+        &self,
+        _src_id: usize,
+        signature: &Bytes,
+        slot: u64,
+        observed_ns: u64,
+        keys: K,
+        data: Bytes,
+    ) -> bool {
+        let proto_tx = Transaction {
+            signature: signature.clone(),
+            slot,
+            unverified_match: false,
+            received_at_ns: observed_ns,
+            account_keys: keys.owned(),
+            data,
+        };
+
+        // broadcast::send returns Err only when there are zero receivers, which
+        // the caller reads as "this win reached nobody" and answers by releasing
+        // the race claim.
+        if self.tx_sender.send(Arc::new(proto_tx)).is_ok() {
+            self.server_metrics.tx_sent();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// The server's delivery seam. An alias rather than a distinct type so
+/// `emitter.rs`, `main.rs` and the tests keep naming one thing.
+pub(crate) type DeliveryCtx = TxDelivery<ServerSink>;
 
 #[cfg(test)]
 mod tests {
@@ -201,9 +304,11 @@ mod tests {
         let guard = registry.register(None);
         (
             DeliveryCtx {
-                filter_registry: registry,
-                tx_sender,
-                server_metrics: Arc::new(ServerMetrics::new()),
+                sink: Arc::new(ServerSink {
+                    filter_registry: registry,
+                    tx_sender,
+                    server_metrics: Arc::new(ServerMetrics::new()),
+                }),
                 tx_race: race,
             },
             rx,
@@ -313,5 +418,92 @@ mod tests {
             sigs.len(),
             "every signature must be delivered once"
         );
+    }
+
+    /// An embedder's sink: no `FilterRegistry`, no broadcast channel, no
+    /// `ServerMetrics`. It admits everything, races everything (the default
+    /// [`TxSink::in_race_scope`]) and pushes winners onto its own buffer — the
+    /// shape a bot embedding this crate actually has.
+    ///
+    /// `accept` models the one thing the claim protocol turns on: whether the
+    /// publish reached anybody.
+    struct CollectingSink {
+        delivered: std::sync::Mutex<Vec<Bytes>>,
+        accept: std::sync::atomic::AtomicBool,
+    }
+
+    impl CollectingSink {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                delivered: std::sync::Mutex::new(Vec::new()),
+                accept: std::sync::atomic::AtomicBool::new(true),
+            })
+        }
+        fn taken(&self) -> Vec<Bytes> {
+            self.delivered.lock().expect("not poisoned").clone()
+        }
+    }
+
+    impl TxSink for CollectingSink {
+        fn admits<'a>(&self, _keys: impl Iterator<Item = &'a [u8]>) -> bool {
+            true
+        }
+
+        fn publish<K: AccountKeys>(
+            &self,
+            _src_id: usize,
+            signature: &Bytes,
+            _slot: u64,
+            _observed_ns: u64,
+            _keys: K,
+            _data: Bytes,
+        ) -> bool {
+            if !self.accept.load(std::sync::atomic::Ordering::Relaxed) {
+                return false;
+            }
+            self.delivered
+                .lock()
+                .expect("not poisoned")
+                .push(signature.clone());
+            true
+        }
+    }
+
+    /// The point of the refactor: a sink that is **not** the server's gets the
+    /// identical race and claim protocol, with no server type in sight. If this
+    /// ever needs a `FilterRegistry` or a `broadcast::Sender` to compile, the
+    /// seam has re-welded itself to the server and an embedder is back to
+    /// reimplementing the provider clients.
+    #[test]
+    fn a_foreign_sink_gets_the_same_race_and_claim_protocol() {
+        let sink = CollectingSink::new();
+        let race = Arc::new(TxRaceTracker::new(2, 32));
+        let delivery = TxDelivery {
+            sink: Arc::clone(&sink),
+            tx_race: Some(Arc::clone(&race)),
+        };
+
+        // The race still suppresses the second copy of a signature.
+        let sig = Bytes::from_static(&[7u8; 64]);
+        assert!(delivery.deliver(0, &sig, 5, 1_000, in_scope(), Bytes::new()));
+        assert!(
+            !delivery.deliver(1, &sig, 5, 2_000, in_scope(), Bytes::new()),
+            "the losing copy must not reach the embedder"
+        );
+        assert_eq!(sink.taken(), vec![sig.clone()], "delivered exactly once");
+
+        // A win that reached nobody hands the claim back, so the next source's
+        // copy may still deliver it.
+        let orphan = Bytes::from_static(&[8u8; 64]);
+        sink.accept
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!delivery.deliver(0, &orphan, 5, 3_000, in_scope(), Bytes::new()));
+        sink.accept
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            delivery.deliver(1, &orphan, 5, 4_000, in_scope(), Bytes::new()),
+            "the claim was released, so the competitor's copy may still deliver"
+        );
+        assert_eq!(sink.taken(), vec![sig, orphan]);
     }
 }

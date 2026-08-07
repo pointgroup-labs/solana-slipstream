@@ -29,7 +29,7 @@ use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, ResolvedAccounts};
-use crate::tx_delivery::{AccountKeys, DeliveryCtx};
+use crate::tx_delivery::{AccountKeys, TxDelivery, TxSink};
 
 use config::TxReadySourceConfig;
 use shreder::ShrederSource;
@@ -48,7 +48,7 @@ pub const SRC_SLIPSTREAM: usize = 0;
 /// deliberately tiny: everything provider-neutral lives in [`TxSourceCtx`], so a
 /// new provider only implements connect/drain/decode.
 #[async_trait]
-pub(crate) trait TxReadySource: Send + Sync {
+pub trait TxReadySource: Send + Sync {
     /// Stable, human-readable name for logs and the TX_RACE metrics column.
     fn name(&self) -> &str;
 
@@ -62,12 +62,15 @@ pub(crate) trait TxReadySource: Send + Sync {
 /// grow the same six constructor arguments.
 ///
 /// Cheap to clone: every field is an `Arc` or an `Arc`-backed broadcast sender.
-#[derive(Clone)]
-pub(crate) struct TxSourceCtx {
+///
+/// Generic over the sink so an embedder gets these sources verbatim — the server
+/// instantiates it with its own broadcast sink, a bot with whatever channel it
+/// already has.
+pub struct TxSourceCtx<S: TxSink> {
     /// Filter, race and publish. The *same* seam `GrpcEmitter` publishes
     /// through, so both producers emit an identical `Transaction` by
     /// construction rather than by two comments promising they do.
-    pub delivery: DeliveryCtx,
+    pub delivery: TxDelivery<S>,
     /// Shutdown signal; sources drain until it fires.
     ///
     /// A token rather than the process-wide `AtomicBool`: a flag can only be
@@ -78,7 +81,18 @@ pub(crate) struct TxSourceCtx {
     pub shutdown: CancellationToken,
 }
 
-impl TxSourceCtx {
+/// Hand-written for the same reason as [`TxDelivery`]'s: `#[derive(Clone)]`
+/// would demand `S: Clone`, which a sink shared behind an `Arc` never needs.
+impl<S: TxSink> Clone for TxSourceCtx<S> {
+    fn clone(&self) -> Self {
+        Self {
+            delivery: self.delivery.clone(),
+            shutdown: self.shutdown.clone(),
+        }
+    }
+}
+
+impl<S: TxSink> TxSourceCtx<S> {
     /// Reduce a provider response to the common shape and hand it to the shared
     /// delivery seam. `account_keys` are the message's **static** keys (ALT keys
     /// are not resolved) — the same set the shred path emits.
@@ -86,7 +100,7 @@ impl TxSourceCtx {
     /// The old `bool` return is gone: its three meanings (filtered / lost the
     /// race / no receivers) were documented, read by nobody, and impossible to
     /// branch on correctly.
-    pub(crate) fn forward<K: AccountKeys>(
+    pub fn forward<K: AccountKeys>(
         &self,
         src_id: usize,
         signature: &Bytes,
@@ -104,7 +118,7 @@ impl TxSourceCtx {
 /// `SO_TIMESTAMPNS` stamps, so cross-source race deltas are meaningful. Every
 /// tx-ready source stamps arrivals with this, never a monotonic `Instant`.
 #[inline]
-pub(crate) fn unix_now_ns() -> u64 {
+pub fn unix_now_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -121,12 +135,19 @@ pub(crate) fn unix_now_ns() -> u64 {
 ///
 /// Empty ⇒ no race: the caller leaves `tx_race = None` and the shred path
 /// delivers unraced, identical to the pre-tx-race behaviour.
-pub(crate) fn enabled_tx_ready(config: &Config) -> Vec<&TxReadySourceConfig> {
-    config
-        .tx_ready_sources
-        .iter()
-        .filter(|s| s.enabled())
-        .collect()
+pub fn enabled_tx_ready(config: &Config) -> Vec<&TxReadySourceConfig> {
+    enabled_tx_ready_from(&config.tx_ready_sources)
+}
+
+/// [`enabled_tx_ready`] over a bare source list.
+///
+/// An embedder configures these sources from its own config format and never
+/// constructs slipstream's [`Config`], so the traversal that fixes both the
+/// tracker width and every `src_id` must be reachable without it. The `&Config`
+/// form delegates here so there is still exactly one traversal, not two kept in
+/// step by a comment.
+pub fn enabled_tx_ready_from(sources: &[TxReadySourceConfig]) -> Vec<&TxReadySourceConfig> {
+    sources.iter().filter(|s| s.enabled()).collect()
 }
 
 /// Build every enabled tx-ready source from the `[[tx_ready_sources]]` list,
@@ -141,10 +162,15 @@ pub(crate) fn enabled_tx_ready(config: &Config) -> Vec<&TxReadySourceConfig> {
 ///
 /// Adding a provider = one new [`TxReadySourceConfig`] variant and one match arm
 /// here that builds its `Box<dyn TxReadySource>`; no other code changes.
-pub(crate) fn build_tx_ready_sources(
+///
+/// Generic over the sink, but the returned sources are `Box<dyn TxReadySource>`:
+/// that trait has no generic methods (`name` and an `async_trait`ed `run`), so
+/// it stays object-safe however the sink is instantiated, and the caller drives
+/// a heterogeneous list without knowing any provider type.
+pub fn build_tx_ready_sources<S: TxSink>(
     enabled: &[&TxReadySourceConfig],
     accounts: &ResolvedAccounts,
-    ctx: &TxSourceCtx,
+    ctx: &TxSourceCtx<S>,
 ) -> anyhow::Result<Vec<Box<dyn TxReadySource>>> {
     let mut sources: Vec<Box<dyn TxReadySource>> = Vec::with_capacity(enabled.len());
 
@@ -232,7 +258,7 @@ fn source_name(enabled: &[&TxReadySourceConfig], idx: usize) -> String {
 /// [`TxReadySource::name`]. This is the single mapping the metrics printer uses
 /// to label race columns, derived straight from the built sources so it can
 /// never drift from the race indices.
-pub(crate) fn race_source_names(sources: &[Box<dyn TxReadySource>]) -> Vec<String> {
+pub fn race_source_names(sources: &[Box<dyn TxReadySource>]) -> Vec<String> {
     std::iter::once("slipstream".to_string())
         .chain(sources.iter().map(|s| s.name().to_string()))
         .collect()
@@ -247,6 +273,7 @@ mod tests {
 
     use crate::filter_registry::FilterRegistry;
     use crate::server_metrics::ServerMetrics;
+    use crate::tx_delivery::ServerSink;
     use crate::tx_source::shreder::ShrederConfig;
 
     fn entry(enabled: bool, name: Option<&str>) -> TxReadySourceConfig {
@@ -271,13 +298,15 @@ mod tests {
         }
     }
 
-    fn test_ctx() -> TxSourceCtx {
+    fn test_ctx() -> TxSourceCtx<ServerSink> {
         let (tx_sender, _rx) = broadcast::channel(16);
         TxSourceCtx {
-            delivery: DeliveryCtx {
-                filter_registry: FilterRegistry::new(),
-                tx_sender,
-                server_metrics: Arc::new(ServerMetrics::new()),
+            delivery: TxDelivery {
+                sink: Arc::new(ServerSink {
+                    filter_registry: FilterRegistry::new(),
+                    tx_sender,
+                    server_metrics: Arc::new(ServerMetrics::new()),
+                }),
                 tx_race: None,
             },
             shutdown: CancellationToken::new(),

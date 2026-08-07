@@ -38,7 +38,7 @@ use solana_slipstream_ingest::TxRaceTracker;
 use crate::filter_registry::{FilterRegistry, RegistrationGuard};
 use crate::proto::Transaction;
 use crate::server_metrics::ServerMetrics;
-use crate::tx_delivery::{AccountKeys, DecodedKeys, DeliveryCtx};
+use crate::tx_delivery::{AccountKeys, DecodedKeys, DeliveryCtx, ServerSink};
 use crate::tx_source::SRC_SLIPSTREAM;
 use crate::tx_source::shreder::parse_body;
 
@@ -157,9 +157,11 @@ fn harness(
     let race = Arc::new(TxRaceTracker::new(2, 64));
     (
         DeliveryCtx {
-            filter_registry: registry,
-            tx_sender,
-            server_metrics: Arc::new(ServerMetrics::new()),
+            sink: Arc::new(ServerSink {
+                filter_registry: registry,
+                tx_sender,
+                server_metrics: Arc::new(ServerMetrics::new()),
+            }),
             tx_race: Some(Arc::clone(&race)),
         },
         race,
@@ -608,7 +610,7 @@ fn a_win_with_no_receiver_does_not_lose_the_transaction() {
     );
 
     // Re-attach a subscriber and let the other arm try.
-    let mut rx2 = ctx.tx_sender.subscribe();
+    let mut rx2 = ctx.sink.tx_sender.subscribe();
     assert!(
         deliver_as_tx_ready(&ctx, r, 2_000),
         "the signature was never delivered, so the tx-ready copy may claim it"

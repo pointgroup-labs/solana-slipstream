@@ -46,12 +46,14 @@ pub mod server;
 #[allow(dead_code)] // snapshot/summary helpers used only from the binary crate
 mod server_metrics;
 
-// Crate-internal: `DeliveryCtx` carries an `Arc<ServerMetrics>`, and
-// `server_metrics` is deliberately not exported. Widening that module to make
-// this one `pub` would publish internals no consumer asked for; the seam itself
-// is plumbing, not API.
+// Public: an embedder implements `TxSink` here and gets the race, the claim
+// protocol and every tx-ready provider client without reimplementing them. What
+// used to keep this crate-internal — `DeliveryCtx` carrying an
+// `Arc<ServerMetrics>` — now lives in `ServerSink`, which stays `pub(crate)`
+// alongside `server_metrics`. So the seam is exported and the server's internals
+// are not.
 #[allow(dead_code)] // the delivery seam is driven from the binary crate
-pub(crate) mod tx_delivery;
+pub mod tx_delivery;
 #[allow(dead_code)] // tx-ready sources are driven from the binary crate
 pub mod tx_source;
 
