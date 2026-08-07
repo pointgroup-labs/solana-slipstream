@@ -14,10 +14,15 @@
 //! [`TxRaceTracker::gate`] answers "may I deliver this copy", which is not the
 //! same question as "did you win". A win that lands while no subscriber is
 //! attached reaches nobody, and burning the signature there would refuse the
-//! other source's copy too — the transaction would be lost by both arms. So the
-//! winner only *claims* delivery, and the claim is confirmed by
-//! [`TxRaceTracker::confirm_delivered`] once the send actually succeeded. Until
-//! then a later copy may take it.
+//! other source's copy too — the transaction would be lost by both arms.
+//!
+//! So the winner claims delivery **at the moment it wins**, and a caller whose
+//! send reached nobody calls [`TxRaceTracker::release_claim`] to give the claim
+//! back. The earlier design claimed late — the entry stayed open until the send
+//! returned — which left a window in which a concurrent loser saw an unclaimed
+//! entry and was also told to deliver. Both arms then broadcast the same
+//! signature. Claiming on the win and releasing on failure covers the same
+//! recovery case with no window at all.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -44,8 +49,8 @@ impl RaceKey for TxRaceKey {
 /// What the caller must do with this copy of a transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxRaceVerdict {
-    /// Deliver it. Call [`confirm_delivered`](TxRaceTracker::confirm_delivered)
-    /// once it actually reached a subscriber.
+    /// Deliver it. Delivery is already claimed; call
+    /// [`release_claim`](TxRaceTracker::release_claim) only if the send fails.
     Deliver,
     /// Another source already delivered this signature. Drop it.
     Suppress,
@@ -113,12 +118,17 @@ impl TxRaceTracker {
         }
     }
 
-    /// Record that this signature actually reached a subscriber, so later copies
-    /// are suppressed rather than re-delivered.
+    /// Give the delivery claim back, because this copy did not reach a subscriber
+    /// (it won during a zero-receiver window). The next source's copy may then
+    /// take it.
+    ///
+    /// Call this ONLY on a failed send. A successful send needs no call: delivery
+    /// is claimed at the moment the race is won, so there is never an interval in
+    /// which a delivered signature looks available to a competitor.
     #[inline]
-    pub fn confirm_delivered(&self, signature: &[u8]) {
+    pub fn release_claim(&self, signature: &[u8]) {
         if let Ok(key) = <SigKey>::try_from(signature) {
-            self.race.mark_delivered(TxRaceKey(key));
+            self.race.release_claim(TxRaceKey(key));
         }
     }
 
@@ -203,7 +213,6 @@ mod tests {
         let race = TxRaceTracker::new(2, 32);
         let s = sig(7);
         assert_eq!(race.gate(0, &s, 10, 1_000), TxRaceVerdict::Deliver);
-        race.confirm_delivered(&s);
         assert_eq!(race.gate(1, &s, 10, 6_000), TxRaceVerdict::Suppress);
 
         let snap = race.snapshot();
@@ -262,11 +271,25 @@ mod tests {
     fn a_win_that_never_delivered_lets_the_next_source_deliver() {
         let race = TxRaceTracker::new(2, 32);
         let s = sig(7);
-        // src0 wins but never confirms delivery (no subscriber at that instant).
+        // src0 wins and claims delivery, then its send reaches nobody, so it
+        // gives the claim back. Only an explicit release reopens the entry now —
+        // merely "has not confirmed yet" no longer does, which is what closed the
+        // double-delivery window.
         assert_eq!(race.gate(0, &s, 10, 1_000), TxRaceVerdict::Deliver);
-        // src1's copy is still a duplicate for stats, but it may deliver.
+        assert_eq!(
+            race.gate(1, &s, 10, 2_000),
+            TxRaceVerdict::Suppress,
+            "before the release the claim is held, so no competitor may take it"
+        );
+        race.release_claim(&s);
+        // src1's copy is still a duplicate for stats, but it may now deliver.
         assert_eq!(race.gate(1, &s, 10, 2_000), TxRaceVerdict::Deliver);
-        assert_eq!(race.snapshot().sources[1].duplicate, 1);
+        assert_eq!(
+            race.snapshot().sources[1].duplicate,
+            2,
+            "src1 presented two copies — the rejected one before the release and \
+             the accepted one after; both are losses on the wire"
+        );
     }
 
     #[test]
@@ -274,7 +297,6 @@ mod tests {
         let race = TxRaceTracker::new(2, 32);
         let s = sig(7);
         assert_eq!(race.gate(0, &s, 10, 1_000), TxRaceVerdict::Deliver);
-        race.confirm_delivered(&s);
         assert_eq!(race.gate(1, &s, 10, 2_000), TxRaceVerdict::Suppress);
     }
 
@@ -284,7 +306,6 @@ mod tests {
         let s = sig(7);
         // src1 reaches the gate first but was stamped 3ms LATER on the wire.
         assert_eq!(race.gate(1, &s, 10, 5_000_000), TxRaceVerdict::Deliver);
-        race.confirm_delivered(&s);
         // src0 was stamped earlier and still lost.
         assert_eq!(race.gate(0, &s, 10, 2_000_000), TxRaceVerdict::Suppress);
 
@@ -320,7 +341,6 @@ mod tests {
         let race = TxRaceTracker::new(2, 64);
         let s = sig(7);
         assert_eq!(race.gate(0, &s, 300_000_000, 1_000), TxRaceVerdict::Deliver);
-        race.confirm_delivered(&s);
 
         // Same source, same signature, later slot — a re-inclusion, not a race loss.
         assert_eq!(
@@ -342,7 +362,6 @@ mod tests {
         let race = TxRaceTracker::new(2, 64);
         let s = sig(7);
         assert_eq!(race.gate(0, &s, 300_000_000, 1_000), TxRaceVerdict::Deliver);
-        race.confirm_delivered(&s);
         assert_eq!(
             race.gate(1, &s, 300_000_000, 2_000),
             TxRaceVerdict::Suppress
@@ -357,14 +376,65 @@ mod tests {
     fn an_uncontested_win_is_separated_from_a_contested_one() {
         let race = TxRaceTracker::new(2, 32);
         assert_eq!(race.gate(0, &sig(1), 10, 1_000), TxRaceVerdict::Deliver);
-        race.confirm_delivered(&sig(1));
         assert_eq!(race.gate(0, &sig(2), 10, 1_000), TxRaceVerdict::Deliver);
-        race.confirm_delivered(&sig(2));
         // Only sig(1) is ever contested.
         assert_eq!(race.gate(1, &sig(1), 10, 2_000), TxRaceVerdict::Suppress);
 
         let snap = race.snapshot();
         assert_eq!(snap.sources[0].first, 2);
         assert_eq!(snap.sources[0].uncontested, 1, "sig(2) was a walkover");
+    }
+
+    /// The invariant no existing test could observe: two arms racing ONE signature
+    /// from two threads must produce exactly one `Deliver`.
+    ///
+    /// This is the regression test for the double-delivery window. Before delivery
+    /// was claimed at the win, a loser whose `gate` landed while the winner was
+    /// still building its proto saw an unclaimed entry and was also told to
+    /// deliver. Every exactly-once test in the repo was a sequential loop, so none
+    /// of them could reach that interleaving — this one fails without the fix.
+    #[test]
+    fn two_threads_racing_one_signature_yield_exactly_one_deliver() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        };
+
+        const ROUNDS: usize = 5_000;
+        let race = Arc::new(TxRaceTracker::new(2, 64));
+        // Both threads meet at the barrier before each signature, so the two
+        // `gate` calls land as close together as the scheduler allows.
+        let barrier = Arc::new(Barrier::new(2));
+        let delivered = Arc::new(AtomicUsize::new(0));
+
+        let handles: Vec<_> = (0..2)
+            .map(|src| {
+                let race = Arc::clone(&race);
+                let barrier = Arc::clone(&barrier);
+                let delivered = Arc::clone(&delivered);
+                std::thread::spawn(move || {
+                    for round in 0..ROUNDS {
+                        let mut s = [0u8; 64];
+                        s[..8].copy_from_slice(&(round as u64).to_le_bytes());
+                        barrier.wait();
+                        if race.gate(src, &s, 300_000_000, 1_000 + src as u64)
+                            == TxRaceVerdict::Deliver
+                        {
+                            delivered.fetch_add(1, AtomicOrdering::Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("racing thread panicked");
+        }
+
+        assert_eq!(
+            delivered.load(AtomicOrdering::Relaxed),
+            ROUNDS,
+            "exactly one Deliver per signature — never two (double delivery), \
+             never zero (the transaction lost by both arms)"
+        );
     }
 }

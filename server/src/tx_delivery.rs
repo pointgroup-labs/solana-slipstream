@@ -147,12 +147,18 @@ impl DeliveryCtx {
         // it next may still deliver it — a win nobody received must not suppress
         // the copy that could have been received.
         if self.tx_sender.send(Arc::new(proto_tx)).is_ok() {
-            if let Some(race) = &self.tx_race {
-                race.confirm_delivered(signature);
-            }
+            // No race call on success: the claim was taken when the race was won,
+            // so there is no interval in which a delivered signature looks
+            // available. This also drops a shard-lock acquisition from the hot path.
             self.server_metrics.tx_sent();
             true
         } else {
+            // Zero receivers. The signature is NOT delivered, so give the claim
+            // back — whichever source presents it next may still deliver it. A win
+            // nobody received must not suppress the copy that could have been.
+            if let Some(race) = &self.tx_race {
+                race.release_claim(signature);
+            }
             false
         }
     }

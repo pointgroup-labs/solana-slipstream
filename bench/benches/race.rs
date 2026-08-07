@@ -57,7 +57,6 @@ fn bench_tx_race_gate(c: &mut Criterion) {
         let race = TxRaceTracker::new(2, 64);
         let s = sig(1);
         assert_eq!(race.gate(0, &s, 300_000_000, 1_000), TxRaceVerdict::Deliver);
-        race.confirm_delivered(&s);
         b.iter(|| std::hint::black_box(race.gate(1, &s, 300_000_000, 2_000)));
     });
 

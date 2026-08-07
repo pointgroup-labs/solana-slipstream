@@ -277,12 +277,41 @@ impl ShrederSource {
         let Some((signature, account_keys)) = parse_body(&bt.binary_transaction) else {
             // Neither gate has run yet, but nothing has been allocated either:
             // the parse is a walk over the buffer, not a decode into SDK types.
-            // Counted, not logged. At firehose rates a systematic encoding
-            // mismatch would emit one `warn!` per message and make log I/O the
-            // bottleneck.
-            self.decode_failures.fetch_add(1, Ordering::Relaxed);
+            // Counted AND surfaced. The counter alone had no reader anywhere in
+            // the tree, so a vendor wire-format change looked identical to "this
+            // source simply loses every race": a healthy stream, a rising message
+            // count, zero deliveries, and no signal. Logged on the first failure
+            // and every 10_000th after, which names the fault immediately without
+            // one `warn!` per message at firehose rate.
+            let n = self.decode_failures.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_multiple_of(10_000) {
+                warn!(
+                    "shreder source '{}': {n} undecodable bodies — this peer and we \
+                     disagree about the wire format; its race column is meaningless",
+                    self.name
+                );
+            }
             return;
         };
+
+        // A shred-decoding vendor cannot legitimately report slot 0, and proto3
+        // uint64 has no presence — a renamed, renumbered or omitted `slot` decodes
+        // to 0 on every message with no error. Forwarding it would insert every
+        // entry below the eviction watermark (dropped within one slot instead of
+        // 64, so the shred arm's copy re-gates as First and is delivered twice)
+        // and publish `slot = 0` to every subscriber. Drop instead: a copy we
+        // cannot place in a slot is worse than no copy.
+        if update.slot == 0 {
+            let n = self.decode_failures.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_multiple_of(10_000) {
+                warn!(
+                    "shreder source '{}': {n} responses with slot=0 — the peer's \
+                     slot field is missing or renumbered; dropping",
+                    self.name
+                );
+            }
+            return;
+        }
 
         self.ctx.forward(
             self.src_id,

@@ -182,8 +182,16 @@ pub struct ResolvedAccounts {
     pub subscribe_all: bool,
     /// Verbatim, for tx-ready sources that filter server-side by string.
     pub base58: Vec<String>,
-    /// Decoded, for the shred path's [`FilterRegistry`] and the race scope.
+    /// Decoded, for the shred path's standing [`FilterRegistry`] entry.
     pub decoded: HashSet<[u8; 32]>,
+    /// Decoded union of `decoded` and every enabled tx-ready source's own
+    /// `account_include`.
+    ///
+    /// Wider than `decoded` on purpose, and only for race admission. A key a
+    /// tx-ready source subscribes to is by definition a key BOTH arms can
+    /// produce, so scoping the race to the top-level list alone let every such
+    /// transaction skip the race on both arms and be delivered twice.
+    pub race_scope: HashSet<[u8; 32]>,
 }
 
 impl Config {
@@ -322,10 +330,29 @@ impl Config {
             })?;
             decoded.insert(arr);
         }
+        // The race scope starts from the shared set and takes in whatever each
+        // enabled source additionally subscribes to. A disabled entry contributes
+        // nothing — it never opens a stream, so it can never be a second producer.
+        let mut race_scope = decoded.clone();
+        for entry in self.tx_ready_sources.iter().filter(|e| e.enabled()) {
+            for key in entry.account_include().unwrap_or(&[]) {
+                let bytes = bs58::decode(key).into_vec().map_err(|e| {
+                    anyhow::anyhow!("tx-ready account_include entry {key:?} is not base58: {e}")
+                })?;
+                let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                    anyhow::anyhow!(
+                        "tx-ready account_include entry {key:?} decodes to {} bytes, not 32",
+                        bytes.len()
+                    )
+                })?;
+                race_scope.insert(arr);
+            }
+        }
         Ok(ResolvedAccounts {
             subscribe_all: self.subscribe_all,
             base58: self.account_include.clone(),
             decoded,
+            race_scope,
         })
     }
 

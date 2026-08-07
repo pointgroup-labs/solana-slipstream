@@ -399,7 +399,7 @@ fn main() -> anyhow::Result<()> {
         filter_registry.set_race_scope_all();
         Some(filter_registry.register(None))
     } else {
-        filter_registry.set_race_scope(accounts.decoded.clone());
+        filter_registry.set_race_scope(accounts.race_scope.clone());
         if accounts.decoded.is_empty() {
             info!("No account_include configured; shred path gated by subscribers only");
             None
@@ -431,8 +431,15 @@ fn main() -> anyhow::Result<()> {
     // factory will use — one race slot per enabled source plus slot 0 for the
     // shred pipeline.
     let enabled_sources = enabled_tx_ready(&config);
-    let tx_race = (!enabled_sources.is_empty())
-        .then(|| Arc::new(TxRaceTracker::new(1 + enabled_sources.len(), 64)));
+    let tx_race = (!enabled_sources.is_empty()).then(|| {
+        // Never below the decoder's emission window: a transaction recovered
+        // from a slot older than the race retention finds its entry evicted,
+        // gates as First, and is delivered a second time on top of the
+        // tx-ready arm's earlier copy. `slot_lookback` is operator-settable to
+        // 512 against what used to be a hardcoded 64 — a margin held by luck.
+        let retention = config.decoder.slot_lookback.max(64);
+        Arc::new(TxRaceTracker::new(1 + enabled_sources.len(), retention))
+    });
 
     info!("Starting gRPC server...");
     let grpc_handle = spawn_grpc_server(
@@ -583,7 +590,24 @@ fn main() -> anyhow::Result<()> {
             .enable_all()
             .build()?;
         for source in sources {
-            rt.spawn(async move { source.run().await });
+            let name = source.name().to_string();
+            // Supervised, not fire-and-forget. Dropping the `JoinHandle` meant a
+            // panicked arm — `.expect("race shard mutex poisoned")` is reachable
+            // whenever any other thread panics holding a shard lock — stopped
+            // forwarding silently while TX_RACE kept printing its frozen column.
+            // An operator then reads "shreder lost the race" for an arm that is
+            // dead, which is indistinguishable from the result being measured.
+            let inner = rt.spawn(async move { source.run().await });
+            rt.spawn(async move {
+                match inner.await {
+                    Ok(()) => {
+                        error!("tx-ready source '{name}' stopped; its TX_RACE column is now frozen")
+                    }
+                    Err(e) => error!(
+                        "tx-ready source '{name}' died ({e}); its TX_RACE column is now frozen"
+                    ),
+                }
+            });
         }
         (names, Some(rt))
     } else {
@@ -1530,7 +1554,7 @@ fn report_metrics(
                 sources,
                 "src{}({}) first={} uncontested={} dup={} mismatch={} \
                  mm_head={} mm_tail={} mm_len={} dup_mean={}us dup_max={}us \
-                 earlier_lost={} earlier_lost_mean={}us",
+                 earlier_lost={} earlier_lost_mean={}us rejected_slots={}",
                 source.source_id,
                 race_source_names
                     .get(source.source_id)
@@ -1547,6 +1571,7 @@ fn report_metrics(
                 source.duplicate_delta_max_us,
                 source.earlier_but_lost,
                 source.earlier_but_lost_mean_us,
+                source.rejected_slots,
             );
         }
         info!(

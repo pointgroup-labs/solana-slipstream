@@ -35,6 +35,11 @@ const MAX_SLOT_JUMP: u64 = 1_000;
 /// No real Solana slot reaches this. Mirrors the decoder engine's absolute bound.
 const MAX_PLAUSIBLE_SLOT: u64 = 10_000_000_000;
 
+/// Hard per-shard entry cap. At 64 shards this is ~1 M tracked keys — far above
+/// the ~100 k a firehose holds inside a 64-slot window, so it never fires in
+/// normal operation and only bounds the pathological case.
+const MAX_ENTRIES_PER_SHARD: usize = 16_384;
+
 /// A key that can locate its own shard without hashing the whole value.
 pub trait RaceKey: Copy + Eq + std::hash::Hash {
     fn shard(&self) -> usize;
@@ -62,9 +67,13 @@ struct Arrival<X> {
     /// Set by the first duplicate. Lets `uncontested` be derived without a
     /// second pass over the map.
     contested: bool,
-    /// Set once a delivery attempt actually reached a subscriber. A win that
-    /// never reached anyone must not suppress the next source's copy.
-    delivered: bool,
+    /// Delivery is claimed the instant the winner is inserted, NOT after its send
+    /// returns. Claiming late left a window in which a concurrent loser saw an
+    /// unclaimed entry and was also told to deliver, so both arms broadcast the
+    /// same signature. The only way an entry reopens is an explicit
+    /// [`release_claim`](FirstArrivalRace::release_claim) from a caller whose send
+    /// failed — so "nobody received it" stays recoverable without the window.
+    claimed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -80,6 +89,14 @@ struct Stats {
     /// Sum of |delta| in µs over `earlier_but_lost`.
     earlier_but_lost_sum_us: AtomicU64,
     duplicate_delta_sum_us: AtomicU64,
+    /// Events folded into `duplicate_delta_sum_us`. Incremented in the same arm
+    /// as the sum so the mean is a ratio of two counts of the SAME event.
+    ///
+    /// It used to be derived as `duplicate - earlier_but_lost`, two independently
+    /// loaded Relaxed atomics that `observe` bumps in separate steps — so a
+    /// concurrent inversion landing between the loads made the denominator
+    /// underflow to 0 and printed `dup_mean=0us` beside a non-zero sum.
+    duplicate_delta_count: AtomicU64,
     duplicate_delta_max_us: AtomicU64,
     /// Slots rejected as implausible. Non-zero means a source is feeding garbage.
     rejected_slots: AtomicU64,
@@ -183,6 +200,10 @@ pub struct FirstArrivalRace<K: RaceKey, X: Copy> {
     /// copy of one event but the same transaction appearing in another block.
     /// Instrumentation only; see [`Self::cross_slot_repeats`].
     cross_slot_repeats: AtomicU64,
+    /// Times a shard hit [`MAX_ENTRIES_PER_SHARD`] and was cleared. Non-zero means
+    /// the slot watermark is not tracking the stream and dedup was dropped for a
+    /// window — investigate before trusting any dedup number.
+    capacity_evictions: AtomicU64,
 }
 
 impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
@@ -199,7 +220,13 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
             highest_slot: AtomicU64::new(0),
             slot_retention: slot_retention.max(1),
             cross_slot_repeats: AtomicU64::new(0),
+            capacity_evictions: AtomicU64::new(0),
         }
+    }
+
+    /// See [`Self::capacity_evictions`].
+    pub fn capacity_evictions(&self) -> u64 {
+        self.capacity_evictions.load(Ordering::Relaxed)
     }
 
     pub fn num_sources(&self) -> usize {
@@ -264,6 +291,16 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
             shard.seen.retain(|_, v| v.slot >= min_slot);
             shard.retained_min_slot = min_slot;
         }
+        // Backstop, independent of slot sanity. If the watermark is ever pinned
+        // — a source reporting one implausible slot makes `sanitize_slot` return
+        // the frozen `highest` for everything after it — then every entry carries
+        // the same slot, the retain above can never drop anything, and the map
+        // grows for the life of the process. Dropping dedup for one window is
+        // recoverable; running out of memory is not.
+        if shard.seen.len() > MAX_ENTRIES_PER_SHARD {
+            shard.seen.clear();
+            self.capacity_evictions.fetch_add(1, Ordering::Relaxed);
+        }
 
         // One `DerefMut` through the guard, so `seen` and `leads` below are
         // disjoint field borrows rather than two conflicting reborrows.
@@ -277,7 +314,8 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
                     src: source_id,
                     extra,
                     contested: false,
-                    delivered: false,
+                    // Claimed here, not after the send: see `Arrival::claimed`.
+                    claimed: true,
                 });
                 self.stats[source_id].first.fetch_add(1, Ordering::Relaxed);
                 Outcome::First
@@ -335,6 +373,7 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
                     stats
                         .duplicate_delta_sum_us
                         .fetch_add(delta_us, Ordering::Relaxed);
+                    stats.duplicate_delta_count.fetch_add(1, Ordering::Relaxed);
                     stats
                         .duplicate_delta_max_us
                         .fetch_max(delta_us, Ordering::Relaxed);
@@ -385,31 +424,40 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
         out
     }
 
-    /// Mark the winning copy of `key` as actually delivered. Returns false if the
-    /// entry is gone (evicted). See [`claim_delivery`](Self::claim_delivery).
-    pub fn mark_delivered(&self, key: K) -> bool {
+    /// Give the claim on `key` back, because this caller's send did not reach a
+    /// subscriber. The next copy to arrive may then take it.
+    ///
+    /// This is the inverse of the old `mark_delivered`, and the asymmetry matters:
+    /// marking success left every winner unclaimed for the duration of its own
+    /// send, which is exactly the window a competitor used to double-deliver.
+    /// Releasing failure keeps the recovery path — a win during a zero-receiver
+    /// window must not swallow the transaction — without ever leaving a delivered
+    /// copy unclaimed.
+    ///
+    /// Returns false if the entry is gone (evicted); nothing to reopen.
+    pub fn release_claim(&self, key: K) -> bool {
         let mut shard = self.shards[key.shard()]
             .lock()
             .expect("race shard mutex poisoned");
         match shard.seen.get_mut(&key) {
             Some(entry) => {
-                entry.delivered = true;
+                entry.claimed = false;
                 true
             }
             None => false,
         }
     }
 
-    /// A losing copy may still deliver when the winner never reached a
-    /// subscriber (it won during a zero-receiver window). Returns true if this
+    /// A losing copy may still deliver when the winner explicitly released its
+    /// claim (its send reached nobody). Returns true if this
     /// caller now owns delivery; the flag flips so only one loser can take it.
     pub fn claim_delivery(&self, key: K) -> bool {
         let mut shard = self.shards[key.shard()]
             .lock()
             .expect("race shard mutex poisoned");
         match shard.seen.get_mut(&key) {
-            Some(entry) if !entry.delivered => {
-                entry.delivered = true;
+            Some(entry) if !entry.claimed => {
+                entry.claimed = true;
                 true
             }
             _ => false,
@@ -435,7 +483,7 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
             duplicate_delta_mean_us: s
                 .duplicate_delta_sum_us
                 .load(Ordering::Relaxed)
-                .checked_div(duplicate.saturating_sub(inverted))
+                .checked_div(s.duplicate_delta_count.load(Ordering::Relaxed))
                 .unwrap_or(0),
             duplicate_delta_max_us: s.duplicate_delta_max_us.load(Ordering::Relaxed),
             rejected_slots: s.rejected_slots.load(Ordering::Relaxed),

@@ -201,6 +201,7 @@ impl ShredRaceTracker {
                     duplicate_delta_max_us: s.duplicate_delta_max_us,
                     earlier_but_lost: s.earlier_but_lost,
                     earlier_but_lost_mean_us: s.earlier_but_lost_mean_us,
+                    rejected_slots: s.rejected_slots,
                 }
             })
             .collect();
@@ -239,6 +240,11 @@ pub struct RaceSourceSnapshot {
     pub mismatch_head: u64,
     pub mismatch_tail: u64,
     pub mismatch_len: u64,
+    /// Slots this source reported that failed the sanity bounds and were pinned
+    /// to the watermark. Collected since the race core was extracted but never
+    /// surfaced on this arm, so a shred source feeding bad slot headers had its
+    /// packets silently re-slotted with no operator signal.
+    pub rejected_slots: u64,
     pub duplicate_delta_mean_us: u64,
     pub duplicate_delta_max_us: u64,
     /// Losses where this source's own `arrival_ns` was *earlier* than the
