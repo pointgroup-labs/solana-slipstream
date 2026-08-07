@@ -308,9 +308,43 @@ mod tests {
     fn the_all_race_scope_can_be_narrowed_again() {
         let reg = FilterRegistry::new();
         reg.set_race_scope_all();
+        {
+            let _standing = reg.register(None);
+            let _narrow = reg.register(Some([key(1)].into_iter().collect()));
+            assert!(
+                reg.in_race_scope(one(&key(99))),
+                "churn must not narrow All"
+            );
+        }
+        assert!(
+            reg.in_race_scope(one(&key(99))),
+            "every subscriber leaving must not narrow All either"
+        );
+
         reg.set_race_scope([key(1)].into_iter().collect());
         assert!(reg.in_race_scope(one(&key(1))));
         assert!(!reg.in_race_scope(one(&key(99))));
+    }
+
+    /// The standing unfiltered registration `subscribe_all` installs must pin the
+    /// delivery union to `All` across subscriber churn — a narrow subscriber
+    /// arriving must not shrink what the shred path is allowed to forward.
+    #[test]
+    fn a_standing_none_registration_pins_the_union_across_churn() {
+        let reg = FilterRegistry::new();
+        let _standing = reg.register(None);
+        assert!(reg.admits(one(&key(99))));
+        {
+            let _narrow = reg.register(Some([key(1)].into_iter().collect()));
+            assert!(
+                reg.admits(one(&key(99))),
+                "a narrow subscriber must not gate"
+            );
+        }
+        assert!(
+            reg.admits(one(&key(99))),
+            "its departure must not gate either"
+        );
     }
 
     /// Unregistering every subscriber must not disturb the race scope: it is

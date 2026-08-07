@@ -150,25 +150,24 @@ broadcast_buffer_size = 10000
 # clear on every reconnect. Use https:// or drop the token.
 #
 # Under `subscribe_all = true` this source subscribes with an empty (match-all)
-# filter and the `account_include` line below MUST stay commented out — its mere
-# presence is a startup error, empty list included. An empty per-source list is
-# documented as "subscribes to nothing", and re-reading it as "everything" under
-# the firehose would be a reversal nobody wrote.
+# filter. A per-source `account_include` is a startup error here — empty list
+# included, since "subscribes to nothing" re-read as "everything" would be a
+# reversal nobody wrote. That is why no such key appears in the block below.
 #
-# With `subscribe_all = false`: omitting `account_include` inherits the top-level
-# list, so this source races the shred path on the same set. Set a per-source list
-# to override it. An enabled source that resolves to an EMPTY set is a startup
-# error, not a silent no-op that still takes a race slot.
+# With `subscribe_all = false`, add `account_include = ["..."]` to the block to
+# override; omitting it inherits the top-level list, so this source races the
+# shred path on the same set. An enabled source that resolves to an EMPTY set is
+# a startup error, not a silent no-op that still takes a race slot.
 #
 # Every line in the block below is a valid key/value the moment its leading
-# "# " is stripped — uncommenting the block wholesale yields parseable TOML.
+# "# " is stripped — uncommenting the block wholesale yields TOML that both
+# parses AND passes validation against the rest of this file as shipped.
 # [[tx_ready_sources]]
 # type = "shreder"
 # name = "shreder-fra"
 # enabled = true
 # endpoint = "https://fra.binary.shreder.xyz:9991"
 # x_token = ""                       # optional; sent as the x-token metadata header
-# account_include = ["..."]          # only with subscribe_all = false; omit to inherit
 # reconnect_backoff_ms = 500
 # max_backoff_ms = 10000
 # connect_timeout_ms = 5000

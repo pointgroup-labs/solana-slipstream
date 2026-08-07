@@ -996,8 +996,12 @@ mod tests {
             resolved.decoded.is_empty(),
             "the example's account_include is commented out under subscribe_all"
         );
-        // Every listed key is a valid 32-byte base58 pubkey (none silently dropped).
-        assert_eq!(resolved.decoded.len(), config.account_include.len());
+        // The "no key silently dropped" check moved to
+        // `the_commented_account_include_uncomments_into_valid_keys`: with the list
+        // commented out it would read `0 == 0` here and assert nothing.
+        config
+            .validate()
+            .expect("the shipped example must pass validation, not merely parse");
     }
 
     /// The example's commented-out `account_include` block must stay valid TOML
@@ -1116,5 +1120,16 @@ mod tests {
         config.tx_ready_sources[0]
             .validate()
             .expect("the template must also pass validation, not merely parse");
+
+        // Per-entry validation cannot see a top-level conflict, so it would pass
+        // while the operator's actual action — uncommenting the block INSIDE the
+        // shipped file — failed startup against `subscribe_all`. Assemble what
+        // they would really be running and validate that.
+        let merged = format!("{text}\n{block}");
+        let merged: Config = toml::from_str(&merged)
+            .unwrap_or_else(|e| panic!("example + uncommented template is not valid TOML: {e}"));
+        merged
+            .validate()
+            .expect("uncommenting the template in the shipped file must start");
     }
 }
