@@ -78,7 +78,7 @@ pub struct TxRaceTracker {
 impl TxRaceTracker {
     pub fn new(num_sources: usize, slot_retention: u64) -> Self {
         Self {
-            race: FirstArrivalRace::new(num_sources, slot_retention),
+            race: FirstArrivalRace::new_tracking_leads(num_sources, slot_retention),
             malformed_signatures: AtomicU64::new(0),
         }
     }

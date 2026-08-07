@@ -156,11 +156,13 @@ struct Shard<K, X> {
 }
 
 impl<K, X> Shard<K, X> {
-    fn new(num_sources: usize) -> Self {
+    /// `lead_sources == 0` allocates no rings at all — see
+    /// [`FirstArrivalRace::new`] for why the shred instantiation wants that.
+    fn new(lead_sources: usize) -> Self {
         Self {
             seen: AHashMap::new(),
             retained_min_slot: 0,
-            leads: (0..num_sources)
+            leads: (0..lead_sources)
                 .map(|_| {
                     [
                         // `with_capacity`, never `new()`: the default ring is
@@ -207,14 +209,32 @@ pub struct FirstArrivalRace<K: RaceKey, X: Copy> {
 }
 
 impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
+    /// Without lead sampling. Use this when nothing reads the distribution.
+    ///
+    /// The rings are not free: they cost `SHARDS x sources x 2 x 1024 x 8` bytes
+    /// (5 MiB for a four-source shred race) and a `record_us` on every contested
+    /// observation. The shred race runs per *packet* — an order of magnitude
+    /// hotter than the tx race — and exposes no drain, so it would pay both for
+    /// samples nobody can read.
     pub fn new(num_sources: usize, slot_retention: u64) -> Self {
+        Self::build(num_sources, slot_retention, false)
+    }
+
+    /// With per-source win/loss lead sampling, drained by
+    /// [`drain_lead_samples`](Self::drain_lead_samples).
+    pub fn new_tracking_leads(num_sources: usize, slot_retention: u64) -> Self {
+        Self::build(num_sources, slot_retention, true)
+    }
+
+    fn build(num_sources: usize, slot_retention: u64, track_leads: bool) -> Self {
         // Same `max(1)` clamp as `stats` below: `observe` clamps `source_id`
         // against `stats.len()`, so the two must be sized identically or a
         // clamped id would index past the lead rings.
         let num_sources = num_sources.max(1);
+        let lead_sources = if track_leads { num_sources } else { 0 };
         Self {
             shards: (0..SHARDS)
-                .map(|_| Mutex::new(Shard::new(num_sources)))
+                .map(|_| Mutex::new(Shard::new(lead_sources)))
                 .collect(),
             stats: (0..num_sources).map(|_| Stats::default()).collect(),
             highest_slot: AtomicU64::new(0),
@@ -345,7 +365,9 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
                 // Recorded against the FIRST challenger only, so the win-sample
                 // count equals `contested_wins` and the two cross-check.
                 let winner_lead_us = (arrival_ns as i64 - winner.arrival_ns as i64) / 1_000;
-                if head_to_head && same_event {
+                // `is_empty()` when this race was built without lead tracking:
+                // no rings, no `record_us`, and no indexing panic.
+                if head_to_head && same_event && !shard.leads.is_empty() {
                     if !winner.contested {
                         shard.leads[winner.src][LEAD_WIN].record_us(encode_lead(winner_lead_us));
                     }
@@ -516,7 +538,7 @@ mod tests {
 
     #[test]
     fn first_wins_and_duplicate_reports_the_winner() {
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(2, 32);
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(2, 32);
         assert!(matches!(
             race.observe(0, U64Key(7), 10, 1_000, ()),
             Outcome::First
@@ -542,7 +564,7 @@ mod tests {
     /// third, later copy must not add a second win sample.
     #[test]
     fn a_win_lead_is_recorded_against_the_first_challenger_only() {
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(3, 32);
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(3, 32);
         race.observe(0, U64Key(7), 10, 1_000_000, ());
         race.observe(1, U64Key(7), 10, 1_200_000, ());
         race.observe(2, U64Key(7), 10, 1_900_000, ());
@@ -585,7 +607,7 @@ mod tests {
     /// against a competitor that never offered a copy.
     #[test]
     fn a_self_repeat_is_not_a_contest_and_leaves_no_lead_sample() {
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(2, 32);
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(2, 32);
         race.observe(0, U64Key(7), 10, 1_000_000, ());
         race.observe(0, U64Key(7), 10, 1_500_000, ());
 
@@ -602,7 +624,7 @@ mod tests {
     /// such repeat in the ring would drag a µs-scale p99 into the seconds.
     #[test]
     fn a_cross_slot_repeat_contributes_no_lead_sample() {
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(2, 32);
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(2, 32);
         race.observe(0, U64Key(7), 10, 1_000_000, ());
         race.observe(1, U64Key(7), 12, 900_000_000, ());
 
@@ -619,7 +641,7 @@ mod tests {
     /// took the mutex first while carrying the LATER stamp.
     #[test]
     fn an_inversion_is_recorded_as_a_negative_win_lead() {
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(2, 32);
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(2, 32);
         race.observe(0, U64Key(7), 10, 5_000_000, ());
         race.observe(1, U64Key(7), 10, 2_000_000, ());
 
@@ -637,7 +659,7 @@ mod tests {
     /// callers read more than once per interval.
     #[test]
     fn the_drain_is_windowed_and_snapshot_stays_non_destructive() {
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(2, 32);
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(2, 32);
         race.observe(0, U64Key(7), 10, 1_000_000, ());
         race.observe(1, U64Key(7), 10, 1_100_000, ());
 
@@ -674,7 +696,7 @@ mod tests {
         // Retention 1, one constant slot: `min_slot` never advances past
         // `retained_min_slot`, so `retain` is a no-op for the whole test — exactly
         // the shape a frozen `highest_slot` produces.
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(1, 1);
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(1, 1);
         // Every key lands in shard 0 (`U64Key::shard` masks the low bits).
         for i in 0..(MAX_ENTRIES_PER_SHARD as u64 + 100) {
             race.observe(0, U64Key(i * SHARDS as u64), 10, 1_000, ());
@@ -697,7 +719,7 @@ mod tests {
     /// underflow it to zero.
     #[test]
     fn the_duplicate_mean_survives_a_workload_of_mostly_inversions() {
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(2, 32);
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(2, 32);
         // Three inversions: src1 wins the gate while carrying the later stamp.
         for k in 0..3u64 {
             race.observe(1, U64Key(k), 10, 5_000_000, ());
@@ -713,6 +735,28 @@ mod tests {
         assert_eq!(
             s.duplicate_delta_mean_us, 200,
             "the one non-inverted loss, not sum/(4-3) by luck and not 0 by underflow"
+        );
+    }
+
+    /// The shred race is instantiated from the same generic core but exposes no
+    /// drain, and runs per *packet* rather than per transaction. It must pay
+    /// neither the rings nor the `record_us`.
+    #[test]
+    fn a_race_built_without_lead_tracking_records_nothing() {
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(2, 32);
+        race.observe(0, U64Key(7), 10, 1_000_000, ());
+        race.observe(1, U64Key(7), 10, 1_200_000, ());
+
+        // The contest itself is still counted — only the distribution is skipped.
+        assert_eq!(race.source_stats(1).duplicate, 1);
+        assert_eq!(race.source_stats(0).uncontested, 0);
+
+        let leads = race.drain_lead_samples();
+        assert!(
+            leads
+                .iter()
+                .all(|l| l.wins.is_empty() && l.losses.is_empty()),
+            "no rings were allocated, so nothing can have been recorded"
         );
     }
 }
