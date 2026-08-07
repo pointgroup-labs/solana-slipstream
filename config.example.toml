@@ -7,25 +7,41 @@
 metrics_interval_secs = 10
 
 
-# Base58 program/account IDs to monitor — the single, shared set of accounts of
-# interest. There is NO hardcoded default; if this is empty and no gRPC client
-# is connected, the shred path forwards nothing.
+# Firehose: subscribe to EVERY transaction on BOTH racing arms.
+#   - Shred path: an unfiltered standing filter, so every decoded transaction is
+#     forwarded even with no gRPC client attached, and the race scope widens to
+#     match.
+#   - tx-ready sources: each subscribes with an empty account filter, which is
+#     the Yellowstone match-all shape.
+# Both arms widen together — that symmetry is what keeps TX_RACE honest. Widening
+# only one would report denominator inflation rather than a race.
+#
+# Mutually exclusive with `account_include` below (top-level OR per-source):
+# a list alongside this key is a startup error, not a silent override.
+#
+# NOTE: this is a TOP-LEVEL key, so it MUST appear before any [table] header —
+# TOML would otherwise fold it into the preceding table.
+subscribe_all = true
+
+
+# Base58 program/account IDs to monitor — the narrow alternative to the firehose
+# above. Set `subscribe_all = false` and uncomment this to scope BOTH arms to one
+# shared set of accounts of interest. There is NO hardcoded default; if this is
+# empty and no gRPC client is connected, the shred path forwards nothing.
 #   - Shred path: registered as a standing filter (unioned with any live gRPC
 #     subscriber filters), so a matching transaction is forwarded even with no
 #     client attached.
 #   - tx-ready sources: each source inherits THIS list as its `account_include`
 #     unless it sets its own, so both paths race on the same program id.
-# Malformed / non-32-byte entries are ignored.
-#
-# NOTE: this is a TOP-LEVEL key, so it MUST appear before any [table] header —
-# TOML would otherwise fold it into the preceding table.
-account_include = [
-  "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",  # Raydium AMM v4
-  "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",  # Raydium CLMM
-  "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",  # Orca Whirlpool
-  "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",  # Meteora DLMM
-  "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",  # PumpSwap
-]
+# A malformed / non-32-byte entry fails startup and is named, rather than being
+# dropped from one arm and kept in the other.
+# account_include = [
+#   "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",  # Raydium AMM v4
+#   "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",  # Raydium CLMM
+#   "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",  # Orca Whirlpool
+#   "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",  # Meteora DLMM
+#   "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",  # PumpSwap
+# ]
 
 
 # Jito Block Engine — authenticated ShredStream.
@@ -133,10 +149,16 @@ broadcast_buffer_size = 10000
 # `x_token` over http:// is REFUSED at startup — the token would go out in the
 # clear on every reconnect. Use https:// or drop the token.
 #
-# Omitting `account_include` inherits the top-level list, so this source races
-# the shred path on the same set. Set a per-source list to override it. An
-# enabled source that resolves to an EMPTY set is a startup error, not a
-# silent no-op that still takes a race slot.
+# Under `subscribe_all = true` this source subscribes with an empty (match-all)
+# filter and the `account_include` line below MUST stay commented out — its mere
+# presence is a startup error, empty list included. An empty per-source list is
+# documented as "subscribes to nothing", and re-reading it as "everything" under
+# the firehose would be a reversal nobody wrote.
+#
+# With `subscribe_all = false`: omitting `account_include` inherits the top-level
+# list, so this source races the shred path on the same set. Set a per-source list
+# to override it. An enabled source that resolves to an EMPTY set is a startup
+# error, not a silent no-op that still takes a race slot.
 #
 # Every line in the block below is a valid key/value the moment its leading
 # "# " is stripped — uncommenting the block wholesale yields parseable TOML.
@@ -146,7 +168,7 @@ broadcast_buffer_size = 10000
 # enabled = true
 # endpoint = "https://fra.binary.shreder.xyz:9991"
 # x_token = ""                       # optional; sent as the x-token metadata header
-# account_include = ["..."]          # optional; omit to inherit the top-level list
+# account_include = ["..."]          # only with subscribe_all = false; omit to inherit
 # reconnect_backoff_ms = 500
 # max_backoff_ms = 10000
 # connect_timeout_ms = 5000

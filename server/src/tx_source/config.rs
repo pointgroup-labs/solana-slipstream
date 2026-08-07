@@ -55,6 +55,18 @@ impl TxReadySourceConfig {
         }
     }
 
+    /// This entry's own account filter, if it overrides the top-level list.
+    /// `None` means "inherit". Read by [`Config::validate`] to reject a list
+    /// configured alongside `subscribe_all`, and by the source factory to
+    /// resolve the inheritance.
+    ///
+    /// [`Config::validate`]: crate::config::Config::validate
+    pub fn account_include(&self) -> Option<&[String]> {
+        match self {
+            TxReadySourceConfig::Shreder(c) => c.account_include.as_deref(),
+        }
+    }
+
     /// Validate this entry's provider-specific config. Called from
     /// [`Config::validate`](crate::config::Config::validate), so a bad entry
     /// fails startup rather than the first reconnect.

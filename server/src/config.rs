@@ -107,6 +107,26 @@ pub struct Config {
     #[serde(default)]
     pub account_include: Vec<String>,
 
+    /// Firehose mode: put BOTH racing arms on the unfiltered stream.
+    ///
+    /// - Shred path: registers as an *unfiltered* standing [`FilterRegistry`]
+    ///   entry, so every decoded transaction is forwarded with no subscriber
+    ///   connected, and the race scope widens to everything.
+    /// - tx-ready sources: each subscribes with an empty account filter.
+    ///
+    /// Deliberately a separate key rather than "an empty `account_include` means
+    /// all". An empty list already means *nothing* in three places, and the
+    /// difference between a dozen programs and the whole of mainnet should be
+    /// one greppable line rather than the absence of one.
+    ///
+    /// Mutually exclusive with any configured account list — see
+    /// [`Config::validate`]. Both arms must widen together or `TX_RACE` reports
+    /// denominator inflation instead of a race.
+    ///
+    /// [`FilterRegistry`]: crate::filter_registry::FilterRegistry
+    #[serde(default)]
+    pub subscribe_all: bool,
+
     /// tx-ready sources: providers that stream already-decoded transactions
     /// (rather than raw shreds). The tx-ready analogue of `shred_sources` — one
     /// flat list whose `type` field picks the provider (e.g. `type = "shreder"`).
@@ -135,6 +155,8 @@ impl Default for Config {
             decoder: DecoderConfigFile::default(),
             server: ServerConfigFile::default(),
             account_include: Vec::new(),
+            // The firehose is never a default: it has to be asked for.
+            subscribe_all: false,
             tx_ready_sources: Vec::new(),
             logging: LoggingConfig::default(),
             metrics_interval_secs: default_metrics_interval(),
@@ -150,6 +172,14 @@ impl Default for Config {
 /// in one is present in the other.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedAccounts {
+    /// Firehose mode — mirrors [`Config::subscribe_all`]. When set, both other
+    /// fields are empty and neither arm filters at all.
+    ///
+    /// Carried here rather than threaded as a second parameter so the "resolved
+    /// once, for both arms" invariant this struct exists to enforce covers the
+    /// all-accounts decision too. Two ways to learn what is monitored is how the
+    /// two arms drifted apart last time.
+    pub subscribe_all: bool,
     /// Verbatim, for tx-ready sources that filter server-side by string.
     pub base58: Vec<String>,
     /// Decoded, for the shred path's [`FilterRegistry`] and the race scope.
@@ -172,6 +202,36 @@ impl Config {
         self.resolve_account_include()?;
         for entry in &self.tx_ready_sources {
             entry.validate()?;
+        }
+        // `subscribe_all` and a configured list are contradictory instructions.
+        // Silently letting one win is how an operator ends up measuring a
+        // different set than the one written in front of them, so name the
+        // conflict instead. Both directions are checked: the top-level list the
+        // shred arm uses, and any per-source override.
+        if self.subscribe_all {
+            if !self.account_include.is_empty() {
+                anyhow::bail!(
+                    "subscribe_all = true together with {} account_include entr(y/ies): \
+                     subscribe_all already streams every account, so the list can only \
+                     narrow one arm and not the other. Remove one of the two.",
+                    self.account_include.len()
+                );
+            }
+            // Rejects the key's mere *presence*, not just a non-empty list. An
+            // empty per-source list is documented as "subscribes to nothing",
+            // which under `subscribe_all` would have to be read as "everything"
+            // instead — the one reading the operator did not write either way.
+            for (idx, entry) in self.tx_ready_sources.iter().enumerate() {
+                if entry.account_include().is_some() {
+                    anyhow::bail!(
+                        "subscribe_all = true but tx_ready_sources[{idx}] ({}) sets its own \
+                         account_include: a narrower source would stay server-side filtered \
+                         while the shred path runs unfiltered, and TX_RACE would report \
+                         denominator inflation rather than a race. Remove the per-source key.",
+                        entry.name().unwrap_or_else(|| entry.kind())
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -263,6 +323,7 @@ impl Config {
             decoded.insert(arr);
         }
         Ok(ResolvedAccounts {
+            subscribe_all: self.subscribe_all,
             base58: self.account_include.clone(),
             decoded,
         })
@@ -707,6 +768,84 @@ mod tests {
     }
 
     #[test]
+    fn subscribe_all_defaults_off_and_survives_resolution() {
+        let toml_str = r#"
+            [server]
+            bind_addr = "0.0.0.0:50051"
+        "#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert!(!config.subscribe_all, "firehose must never be the default");
+        assert!(!config.resolve_account_include().unwrap().subscribe_all);
+
+        let toml_str = r#"
+            subscribe_all = true
+
+            [[tx_ready_sources]]
+            type = "shreder"
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+        "#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        config.validate().expect("firehose with no lists is valid");
+        let resolved = config.resolve_account_include().unwrap();
+        assert!(resolved.subscribe_all);
+        assert!(
+            resolved.base58.is_empty() && resolved.decoded.is_empty(),
+            "both arms carry an empty filter under subscribe_all"
+        );
+    }
+
+    /// A list configured alongside `subscribe_all` would narrow one arm and not
+    /// the other. Naming the conflict beats silently letting one win.
+    #[test]
+    fn subscribe_all_with_a_top_level_list_fails_startup() {
+        let toml_str = r#"
+            subscribe_all = true
+            account_include = ["675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"]
+        "#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("subscribe_all"), "unexpected error: {err}");
+    }
+
+    /// The per-source override is the sneakier half: the shred arm would run
+    /// unfiltered while this source stayed capped server-side, and TX_RACE would
+    /// report denominator inflation rather than a race.
+    #[test]
+    fn subscribe_all_with_a_per_source_list_fails_startup() {
+        let toml_str = r#"
+            subscribe_all = true
+
+            [[tx_ready_sources]]
+            type = "shreder"
+            name = "shreder-fra"
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+            account_include = ["CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"]
+        "#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("shreder-fra"), "unexpected error: {err}");
+    }
+
+    /// Even an EMPTY per-source list is rejected. It is documented as
+    /// "subscribes to nothing", so under `subscribe_all` it would have to be
+    /// re-read as "everything" — a reversal the operator never wrote. Refusing
+    /// the key outright leaves exactly one meaning on the page.
+    #[test]
+    fn subscribe_all_rejects_even_an_empty_per_source_list() {
+        let toml_str = r#"
+            subscribe_all = true
+
+            [[tx_ready_sources]]
+            type = "shreder"
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+            account_include = []
+        "#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("account_include"), "unexpected error: {err}");
+    }
+
+    #[test]
     fn test_shreder_account_include_override_parses() {
         // A per-source account_include is Some(list) and overrides inheritance.
         let toml_str = r#"
@@ -834,9 +973,10 @@ mod tests {
 
     // Asserts the repo's annotated example deserializes against the current
     // schema. Field renames or removals that orphan the example break here.
-    // Also guards the TOML top-level-key placement gotcha: `account_include`
-    // must sit before any [table] header, or it silently folds into that table
-    // and this assertion (non-empty + all keys 32 bytes) fails.
+    // Also guards the TOML top-level-key placement gotcha: the example's
+    // top-level key must sit before any [table] header, or it silently folds
+    // into that table and the assertion below fails. The example ships the
+    // firehose, so `subscribe_all` is the key carrying that guard now.
     #[test]
     fn test_example_file_parses() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -845,15 +985,58 @@ mod tests {
         let config = Config::from_file(&path)
             .unwrap_or_else(|e| panic!("config.example.toml failed to parse: {e}"));
         assert!(!config.shred_sources.is_empty());
+        assert!(
+            config.subscribe_all,
+            "subscribe_all must land at top level, not fold into a [table]"
+        );
         let resolved = config
             .resolve_account_include()
             .expect("example account_include must decode cleanly");
         assert!(
-            !resolved.decoded.is_empty(),
-            "account_include must land at top level, not fold into a [table]"
+            resolved.decoded.is_empty(),
+            "the example's account_include is commented out under subscribe_all"
         );
         // Every listed key is a valid 32-byte base58 pubkey (none silently dropped).
         assert_eq!(resolved.decoded.len(), config.account_include.len());
+    }
+
+    /// The example's commented-out `account_include` block must stay valid TOML
+    /// with valid keys: it is the documented way back to a scoped run, and a
+    /// typo parked in a comment is invisible until the day someone needs it.
+    #[test]
+    fn the_commented_account_include_uncomments_into_valid_keys() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("config.example.toml");
+        let text = std::fs::read_to_string(&path).expect("read example");
+
+        let mut block = String::new();
+        let mut in_block = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("# account_include = [") {
+                in_block = true;
+            }
+            if in_block {
+                block.push_str(trimmed.trim_start_matches("# ").trim_start_matches('#'));
+                block.push('\n');
+                if trimmed.starts_with("# ]") {
+                    break;
+                }
+            }
+        }
+        assert!(!block.is_empty(), "no commented account_include found");
+
+        let config: Config = toml::from_str(&block)
+            .unwrap_or_else(|e| panic!("uncommented account_include is not valid TOML: {e}"));
+        let resolved = config
+            .resolve_account_include()
+            .expect("every commented key must still be valid base58");
+        assert_eq!(
+            resolved.decoded.len(),
+            config.account_include.len(),
+            "no duplicate or silently-dropped key in the commented list"
+        );
     }
 
     /// One typo must fail startup, not silently give the shred path 11 accounts

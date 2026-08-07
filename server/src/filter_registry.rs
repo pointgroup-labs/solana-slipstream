@@ -53,6 +53,32 @@ impl UnionFilter {
     }
 }
 
+/// What the transaction-level race is allowed to cover.
+///
+/// Deliberately a separate type from [`UnionFilter`]: that one is a *derived*
+/// view of who is connected and collapses to `All` whenever any subscriber asks
+/// for everything, while this one is startup config and no subscriber can move
+/// it. They answer different questions — "does anyone want this tx?" versus
+/// "were both arms offered this tx?".
+#[derive(Debug)]
+pub enum RaceScope {
+    /// Both arms were offered the whole stream (`subscribe_all`), so every
+    /// transaction is a fair race.
+    All,
+    /// Only transactions touching one of these keys. An **empty** set admits
+    /// nothing — with no configured accounts there is nothing both arms were
+    /// offered, so nothing is raced.
+    Set(HashSet<[u8; 32]>),
+}
+
+impl Default for RaceScope {
+    /// No scope installed yet ⇒ race nothing. Matches the pre-feature behaviour
+    /// for any consumer that never calls a `set_race_scope*`.
+    fn default() -> Self {
+        RaceScope::Set(HashSet::new())
+    }
+}
+
 #[derive(Default)]
 struct RegState {
     next_id: u64,
@@ -76,7 +102,7 @@ pub struct FilterRegistry {
     /// rate that is pure denominator inflation.
     ///
     /// Set once at startup and never recomputed by register/unregister.
-    race_scope: ArcSwap<HashSet<[u8; 32]>>,
+    race_scope: ArcSwap<RaceScope>,
 }
 
 impl FilterRegistry {
@@ -136,28 +162,39 @@ impl FilterRegistry {
     ///
     /// [`ResolvedAccounts::decoded`]: crate::config::ResolvedAccounts::decoded
     pub fn set_race_scope(&self, accounts: HashSet<[u8; 32]>) {
-        self.race_scope.store(Arc::new(accounts));
+        self.race_scope.store(Arc::new(RaceScope::Set(accounts)));
+    }
+
+    /// Widen the race scope to every transaction. Called from `main` when the
+    /// operator sets `subscribe_all`, which puts *both* arms on the unfiltered
+    /// stream — the shred path via an `All` standing registration, each tx-ready
+    /// source via an empty server-side filter.
+    ///
+    /// Only honest while that symmetry holds. Widening this alone, with the
+    /// tx-ready sources still filtered server-side, is exactly the denominator
+    /// inflation the `race_scope` field was introduced to prevent.
+    pub fn set_race_scope_all(&self) {
+        self.race_scope.store(Arc::new(RaceScope::All));
     }
 
     /// Whether this transaction is inside the configured race scope.
     ///
-    /// An **empty** scope admits nothing, which is the honest reading: with no
-    /// configured accounts there is nothing both arms were offered, so nothing
-    /// is raced and every transaction is delivered unraced — the pre-feature
-    /// behaviour. A transaction outside the scope has exactly one possible
-    /// producer, so delivering it unraced cannot double-deliver.
+    /// A transaction outside the scope has exactly one possible producer, so
+    /// delivering it unraced cannot double-deliver.
     #[inline]
     pub fn in_race_scope<'a>(&self, mut account_keys: impl Iterator<Item = &'a [u8]>) -> bool {
-        let scope = self.race_scope.load();
-        if scope.is_empty() {
-            return false;
+        match &**self.race_scope.load() {
+            RaceScope::All => true,
+            // Checked before iterating: `any` on an empty set would walk every
+            // key of every transaction only to return false.
+            RaceScope::Set(scope) if scope.is_empty() => false,
+            RaceScope::Set(scope) => account_keys.any(|k| {
+                let Ok(arr) = <&[u8; 32]>::try_from(k) else {
+                    return false;
+                };
+                scope.contains(arr)
+            }),
         }
-        account_keys.any(|k| {
-            let Ok(arr) = <&[u8; 32]>::try_from(k) else {
-                return false;
-            };
-            scope.contains(arr)
-        })
     }
 }
 
@@ -253,6 +290,27 @@ mod tests {
         let reg = FilterRegistry::new();
         let _g = reg.register(None);
         assert!(!reg.in_race_scope(one(&key(1))));
+    }
+
+    /// `subscribe_all` puts both arms on the unfiltered stream, so every
+    /// transaction is a fair race — including keys no config ever named.
+    #[test]
+    fn an_all_race_scope_admits_everything() {
+        let reg = FilterRegistry::new();
+        reg.set_race_scope_all();
+        assert!(reg.in_race_scope(one(&key(1))));
+        assert!(reg.in_race_scope(one(&key(99))));
+    }
+
+    /// `All` is startup config like any other scope: it must not be disturbed by
+    /// subscribers arriving or leaving, and it must survive being narrowed back.
+    #[test]
+    fn the_all_race_scope_can_be_narrowed_again() {
+        let reg = FilterRegistry::new();
+        reg.set_race_scope_all();
+        reg.set_race_scope([key(1)].into_iter().collect());
+        assert!(reg.in_race_scope(one(&key(1))));
+        assert!(!reg.in_race_scope(one(&key(99))));
     }
 
     /// Unregistering every subscriber must not disturb the race scope: it is

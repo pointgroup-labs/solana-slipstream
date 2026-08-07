@@ -171,7 +171,11 @@ pub(crate) fn build_tx_ready_sources(
                 // an empty include list as match-everything. We do not control
                 // the remote's reading, so refuse the ambiguous case rather than
                 // guess either way.
-                if account_include.is_empty() {
+                //
+                // `subscribe_all` is that same empty list, but *stated* rather
+                // than inferred: the operator asked for the firehose, so an
+                // empty filter is the instruction and not an ambiguity.
+                if account_include.is_empty() && !accounts.subscribe_all {
                     anyhow::bail!(
                         "tx-ready source '{name}' is enabled with an empty account_include: \
                          set one on the source, or populate the top-level account_include"
@@ -349,5 +353,22 @@ mod tests {
             .resolve_account_include()
             .expect("empty is still valid");
         assert!(build_tx_ready_sources(&enabled, &accounts, &test_ctx()).is_err());
+    }
+
+    /// Same empty list, opposite verdict: under `subscribe_all` the operator
+    /// stated the firehose rather than leaving it to be inferred, so the source
+    /// is built and subscribes with a match-all filter.
+    #[test]
+    fn an_empty_account_set_is_accepted_under_subscribe_all() {
+        let mut config = config_with_sources(&[true]);
+        config.account_include.clear();
+        config.subscribe_all = true;
+        config.validate().expect("firehose with no lists is valid");
+
+        let enabled = enabled_tx_ready(&config);
+        let accounts = config.resolve_account_include().expect("valid");
+        let sources = build_tx_ready_sources(&enabled, &accounts, &test_ctx())
+            .expect("subscribe_all states the empty filter");
+        assert_eq!(race_source_names(&sources), vec!["slipstream", "shreder"]);
     }
 }

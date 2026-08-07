@@ -99,12 +99,19 @@ impl ShrederSource {
     /// exponential backoff on any transport/stream error. Returns only after the
     /// exit flag is observed. Driven by the [`TxReadySource::run`] impl below.
     async fn run_loop(&self) {
+        // `programs=0` would read as "streams nothing", which is the opposite of
+        // what an empty filter asks the server for.
+        let programs = if self.account_include.is_empty() {
+            "all".to_string()
+        } else {
+            self.account_include.len().to_string()
+        };
         info!(
             "Starting shreder binary source '{}' (gRPC client) src{} endpoint={} programs={} auth={}",
             self.name,
             self.src_id,
             self.config.endpoint,
-            self.account_include.len(),
+            programs,
             self.config.x_token.is_some(),
         );
 
@@ -176,6 +183,10 @@ impl ShrederSource {
         // subscription, so `_req_tx` must outlive the drain loop below.
         let (req_tx, req_rx) =
             tokio::sync::mpsc::unbounded_channel::<SubscribeBinaryTransactionsRequest>();
+        // Always ONE keyed entry, even for the firehose. An all-empty filter is
+        // the Yellowstone match-all shape (each list short-circuits when empty),
+        // whereas an empty `transactions` map registers no filter at all and
+        // yields nothing. One line apart, opposite outcomes.
         let mut filters = HashMap::new();
         filters.insert(
             FILTER_KEY.to_string(),

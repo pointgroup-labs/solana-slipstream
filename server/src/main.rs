@@ -385,18 +385,30 @@ fn main() -> anyhow::Result<()> {
     // provider. A malformed key now fails startup instead of being dropped from
     // one view and kept in the other.
     let accounts = config.resolve_account_include()?;
-    // Race admission is scoped to this set and to nothing else — see
+    // Race admission is scoped to the configured set and to nothing else — see
     // `FilterRegistry::in_race_scope`. Independent of the subscriber union.
-    filter_registry.set_race_scope(accounts.decoded.clone());
-    let _config_filter_guard = if accounts.decoded.is_empty() {
-        info!("No account_include configured; shred path gated by subscribers only");
-        None
+    //
+    // `subscribe_all` widens BOTH arms in one step: the standing registration
+    // goes unfiltered (so the shred path forwards every decoded tx with no
+    // subscriber attached) and the race scope widens to match. Widening either
+    // alone is denominator inflation, so they are set together here and nowhere
+    // else; config validation guarantees the tx-ready sources widened too.
+    let _config_filter_guard = if accounts.subscribe_all {
+        info!("subscribe_all: shred path forwards every decoded transaction; race scope = all");
+        filter_registry.set_race_scope_all();
+        Some(filter_registry.register(None))
     } else {
-        info!(
-            "Shred-path account filter: {} configured account(s) registered",
-            accounts.decoded.len()
-        );
-        Some(filter_registry.register(Some(accounts.decoded.clone())))
+        filter_registry.set_race_scope(accounts.decoded.clone());
+        if accounts.decoded.is_empty() {
+            info!("No account_include configured; shred path gated by subscribers only");
+            None
+        } else {
+            info!(
+                "Shred-path account filter: {} configured account(s) registered",
+                accounts.decoded.len()
+            );
+            Some(filter_registry.register(Some(accounts.decoded.clone())))
+        }
     };
 
     let (tx_sender, _) =

@@ -49,6 +49,10 @@ pub struct ShrederConfig {
     /// with this source's own list; `Some([])` deliberately subscribes to
     /// nothing. There is no hardcoded default set — the accounts of interest live
     /// entirely in config.
+    ///
+    /// Under top-level `subscribe_all` this must be unset: the source subscribes
+    /// with an empty filter (match-all) and a per-source list here would leave it
+    /// narrower than the shred arm. Config validation rejects the combination.
     #[serde(default)]
     pub account_include: Option<Vec<String>>,
 
