@@ -6,6 +6,7 @@ use log::{debug, info, warn};
 use subtle::ConstantTimeEq;
 use tokio::sync::broadcast;
 use tokio_stream::{Stream, wrappers::ReceiverStream};
+use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
 use crate::filter_registry::FilterRegistry;
@@ -27,6 +28,17 @@ pub struct SlipstreamImpl {
     tx_sender: broadcast::Sender<Arc<Transaction>>,
     metrics: Arc<ServerMetrics>,
     filter_registry: Arc<FilterRegistry>,
+    /// Fired on shutdown, and the ONLY thing that ends a subscriber task other
+    /// than the client itself going away.
+    ///
+    /// A subscriber used to exit only on client disconnect or on the broadcast
+    /// channel closing — and the channel provably cannot close while the server
+    /// is serving, because this very service owns a `Sender` clone. So with one
+    /// client attached, tonic's graceful shutdown waited on a stream that waited
+    /// on a channel that could not close, and `GrpcServerHandle::shutdown`'s
+    /// `join()` blocked forever. Shutdown has to be *signalled*; it cannot be
+    /// inferred from a channel whose lifetime the server participates in.
+    shutdown: CancellationToken,
 }
 
 impl SlipstreamImpl {
@@ -34,11 +46,13 @@ impl SlipstreamImpl {
         tx_sender: broadcast::Sender<Arc<Transaction>>,
         metrics: Arc<ServerMetrics>,
         filter_registry: Arc<FilterRegistry>,
+        shutdown: CancellationToken,
     ) -> Self {
         Self {
             tx_sender,
             metrics,
             filter_registry,
+            shutdown,
         }
     }
 }
@@ -116,6 +130,7 @@ impl SlipstreamService for SlipstreamImpl {
         let mut broadcast_rx = self.tx_sender.subscribe();
         let metrics = self.metrics.clone();
         let client = client_addr.clone();
+        let shutdown = self.shutdown.clone();
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Transaction, Status>>(1000);
 
@@ -124,7 +139,19 @@ impl SlipstreamService for SlipstreamImpl {
             // task; dropping it removes our filter from the union snapshot.
             let _registration = registration;
             loop {
-                match broadcast_rx.recv().await {
+                // `biased`: check shutdown before the firehose arm, so a busy
+                // broadcast cannot starve it. Breaking here drops `tx`, which
+                // ends the `ReceiverStream`, which completes the h2 stream — the
+                // chain tonic's graceful drain is waiting on.
+                let received = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => {
+                        debug!("Client {} dropped on server shutdown", client);
+                        break;
+                    }
+                    received = broadcast_rx.recv() => received,
+                };
+                match received {
                     Ok(transaction) => {
                         if !transaction_matches_filter(&transaction, &accounts_filter) {
                             continue;
@@ -233,9 +260,11 @@ pub(crate) async fn start_grpc_server(
     tx_sender: broadcast::Sender<Arc<Transaction>>,
     metrics: Arc<ServerMetrics>,
     filter_registry: Arc<FilterRegistry>,
-    shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
+    // Cancel to stop accepting and to release every subscriber. A token that is
+    // never cancelled serves forever, which is what the old `None` meant.
+    shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
-    let service = SlipstreamImpl::new(tx_sender, metrics, filter_registry);
+    let service = SlipstreamImpl::new(tx_sender, metrics, filter_registry, shutdown.clone());
 
     info!("gRPC server starting on {}", config.bind_addr);
 
@@ -254,32 +283,24 @@ pub(crate) async fn start_grpc_server(
         let interceptor = AuthInterceptor::new(token.clone());
         let svc = SlipstreamServiceServer::with_interceptor(service, interceptor);
 
-        if let Some(shutdown_rx) = shutdown {
-            server
-                .add_service(svc)
-                .serve_with_shutdown(config.bind_addr, async {
-                    let _ = shutdown_rx.await;
-                    info!("gRPC server received shutdown signal");
-                })
-                .await
-        } else {
-            server.add_service(svc).serve(config.bind_addr).await
-        }
+        server
+            .add_service(svc)
+            .serve_with_shutdown(config.bind_addr, async {
+                shutdown.cancelled().await;
+                info!("gRPC server received shutdown signal");
+            })
+            .await
     } else {
         warn!("Authentication DISABLED - server is open to all clients");
         let svc = SlipstreamServiceServer::new(service);
 
-        if let Some(shutdown_rx) = shutdown {
-            server
-                .add_service(svc)
-                .serve_with_shutdown(config.bind_addr, async {
-                    let _ = shutdown_rx.await;
-                    info!("gRPC server received shutdown signal");
-                })
-                .await
-        } else {
-            server.add_service(svc).serve(config.bind_addr).await
-        }
+        server
+            .add_service(svc)
+            .serve_with_shutdown(config.bind_addr, async {
+                shutdown.cancelled().await;
+                info!("gRPC server received shutdown signal");
+            })
+            .await
     };
 
     result.map_err(Into::into)
@@ -288,14 +309,18 @@ pub(crate) async fn start_grpc_server(
 /// Handle for managing a spawned gRPC server.
 pub struct GrpcServerHandle {
     thread_handle: std::thread::JoinHandle<()>,
-    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    shutdown: CancellationToken,
 }
 
 impl GrpcServerHandle {
+    /// Stop accepting, release every subscriber, and wait for the server thread.
+    ///
+    /// The token is what makes the `join` terminate: it both ends the accept
+    /// loop and wakes each subscriber task, so every h2 stream completes and
+    /// tonic's graceful drain can finish. Signalling only the accept loop — the
+    /// previous `oneshot` — left the drain waiting on live streams.
     pub fn shutdown(self) {
-        if let Some(tx) = self.shutdown_tx {
-            let _ = tx.send(());
-        }
+        self.shutdown.cancel();
         if let Err(e) = self.thread_handle.join() {
             log::error!("gRPC server thread panicked: {:?}", e);
         }
@@ -308,7 +333,8 @@ pub(crate) fn spawn_grpc_server(
     metrics: Arc<ServerMetrics>,
     filter_registry: Arc<FilterRegistry>,
 ) -> GrpcServerHandle {
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let shutdown = CancellationToken::new();
+    let server_shutdown = shutdown.clone();
 
     let thread_handle = std::thread::Builder::new()
         .name("grpc-server".to_string())
@@ -324,7 +350,7 @@ pub(crate) fn spawn_grpc_server(
                 tx_sender,
                 metrics,
                 filter_registry,
-                Some(shutdown_rx),
+                server_shutdown,
             )) {
                 log::error!("gRPC server error: {}", e);
             }
@@ -335,7 +361,7 @@ pub(crate) fn spawn_grpc_server(
 
     GrpcServerHandle {
         thread_handle,
-        shutdown_tx: Some(shutdown_tx),
+        shutdown,
     }
 }
 
@@ -351,6 +377,79 @@ mod tests {
         assert_eq!(config.bind_addr.port(), 50051);
         assert_eq!(config.broadcast_buffer_size, 10000);
         assert!(config.auth_token.is_none());
+    }
+
+    /// Regression: `shutdown()` must return while a subscriber is still attached.
+    ///
+    /// This is the case the previous design could not handle. A subscriber task
+    /// exited only on client disconnect or on the broadcast channel closing, and
+    /// the channel cannot close while the server runs because `SlipstreamImpl`
+    /// owns a `Sender` clone. Tonic drains rather than drops, so the live h2
+    /// stream held `serve_with_shutdown` open, `block_on` never returned, and
+    /// `join()` blocked forever. Ctrl-C left the process needing a SIGTERM.
+    ///
+    /// The timeout is the assertion: without a shutdown *signal* reaching the
+    /// subscriber task, this test hangs rather than fails.
+    #[test]
+    fn shutdown_returns_while_a_subscriber_is_attached() {
+        use crate::proto::{
+            StreamTransactionsRequest, slipstream_service_client::SlipstreamServiceClient,
+        };
+        use std::time::Duration;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+
+        let (tx, _keep) = broadcast::channel::<Arc<Transaction>>(16);
+        let handle = spawn_grpc_server(
+            ServerConfig {
+                bind_addr: addr,
+                broadcast_buffer_size: 16,
+                auth_token: None,
+                tls_cert_path: None,
+                tls_key_path: None,
+            },
+            tx,
+            Arc::new(ServerMetrics::new()),
+            FilterRegistry::new(),
+        );
+
+        // The client runtime must outlive the shutdown call: dropping it would
+        // close the connection and let the drain finish for the wrong reason.
+        let rt = tokio::runtime::Runtime::new().expect("client runtime");
+        let _stream = rt.block_on(async {
+            let endpoint = format!("http://{addr}");
+            let mut client = None;
+            for _ in 0..50 {
+                match SlipstreamServiceClient::connect(endpoint.clone()).await {
+                    Ok(c) => {
+                        client = Some(c);
+                        break;
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+            let mut client = client.expect("server must accept a connection");
+            client
+                .stream_transactions(StreamTransactionsRequest {
+                    accounts: Vec::new(),
+                })
+                .await
+                .expect("stream opens")
+        });
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            handle.shutdown();
+            let _ = done_tx.send(());
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(15)).is_ok(),
+            "shutdown() did not return with a subscriber attached — the graceful \
+             drain is waiting on a stream that never ends"
+        );
     }
 
     #[test]
@@ -389,7 +488,7 @@ mod tests {
         let (tx, _rx) = broadcast::channel(100);
         let metrics = Arc::new(ServerMetrics::new());
         let registry = FilterRegistry::new();
-        let service = SlipstreamImpl::new(tx, metrics, registry);
+        let service = SlipstreamImpl::new(tx, metrics, registry, CancellationToken::new());
 
         let accounts = vec![String::from("x"); MAX_FILTER_ACCOUNTS + 1];
         let request = Request::new(StreamTransactionsRequest { accounts });
@@ -404,7 +503,7 @@ mod tests {
         let (tx, _rx) = broadcast::channel(100);
         let metrics = Arc::new(ServerMetrics::new());
         let registry = FilterRegistry::new();
-        let service = SlipstreamImpl::new(tx, metrics, registry);
+        let service = SlipstreamImpl::new(tx, metrics, registry, CancellationToken::new());
 
         let request = Request::new(StreamTransactionsRequest { accounts: vec![] });
         assert!(service.stream_transactions(request).await.is_ok());
@@ -415,7 +514,7 @@ mod tests {
         let (tx, _) = broadcast::channel(100);
         let metrics = Arc::new(ServerMetrics::new());
         let registry = FilterRegistry::new();
-        let service = SlipstreamImpl::new(tx, metrics, registry);
+        let service = SlipstreamImpl::new(tx, metrics, registry, CancellationToken::new());
         assert!(Arc::strong_count(&service.metrics) >= 1);
     }
 }
