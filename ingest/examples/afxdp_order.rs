@@ -15,7 +15,6 @@ fn main() {
             queues: vec![0],
             divert_ports: vec![7733],
             tunnel_dsts: vec![],
-            source_id_base: 0,
             race: None,
             retransmit: None,
         },

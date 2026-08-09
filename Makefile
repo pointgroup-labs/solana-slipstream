@@ -219,7 +219,19 @@ remote-sync:
 ## The full CI gate on the server: fmt --check, clippy -D warnings, test.
 ##
 ## Same four commands as .github/workflows/ci.yml, minus audit (own target,
-## it is slow and network-bound). Run this before every commit.
+## it is slow and network-bound), PLUS an `afxdp` pass over `ingest`.
+##
+## `afxdp` is `default = []`, so a plain `--workspace` build never compiles
+## `ingest/src/afxdp.rs` at all — a change to a shared signature can land green
+## and still break every consumer that turns the feature on. That is not
+## hypothetical: it happened once, silently.
+##
+## Scoped to `-p solana-slipstream-ingest` on purpose. `-p solana-slipstream
+## --features afxdp` does NOT build, and has not since before this branch:
+## `main.rs` calls `AfXdpReceiver::new` with six positional arguments against a
+## signature that takes an `AfXdpConfig`. Pre-existing and out of scope here —
+## widen this line to the workspace once that is fixed.
+## Run this before every commit.
 remote-check: remote-sync
 	@echo ">>> cargo fmt --all --check"
 	$(call remote_cargo,cargo fmt --all --check)
@@ -227,6 +239,8 @@ remote-check: remote-sync
 	$(call remote_cargo,cargo clippy --workspace --all-targets --locked -- -D warnings)
 	@echo ">>> cargo test --workspace --locked"
 	$(call remote_cargo,cargo test --workspace --locked)
+	@echo ">>> cargo clippy -p solana-slipstream-ingest --features afxdp"
+	$(call remote_cargo,cargo clippy -p solana-slipstream-ingest --features afxdp --all-targets --locked -- -D warnings)
 	@echo ">>> Gate green on $(SLIP_SERVER)."
 
 ## Clippy only (fastest signal while iterating).
