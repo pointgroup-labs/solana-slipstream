@@ -39,7 +39,11 @@ pub struct GrpcEmitter<S: TxSink> {
 }
 
 impl<S: TxSink> GrpcEmitter<S> {
-    pub(crate) fn new(delivery: TxDelivery<S>, source_id: SourceId) -> Self {
+    /// `pub`, not `pub(crate)`: this is the shred arm's half of the embedder
+    /// seam. The type was already reachable and generic over the sink, but a
+    /// crate-private constructor meant an outside caller could name it and never
+    /// build one — so the tx-ready arm was embeddable and this one was not.
+    pub fn new(delivery: TxDelivery<S>, source_id: SourceId) -> Self {
         Self {
             delivery,
             source_id,

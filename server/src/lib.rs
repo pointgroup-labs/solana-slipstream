@@ -52,6 +52,11 @@ mod server_metrics;
 // `Arc<ServerMetrics>` — now lives in `ServerSink`, which stays `pub(crate)`
 // alongside `server_metrics`. So the seam is exported and the server's internals
 // are not.
+//
+// BOTH arms go through it. `TxDelivery<S>` is instantiated once and handed to
+// `GrpcEmitter::new` (the shred/decoder arm) and to `TxSourceCtx` (every
+// tx-ready provider), so an embedder wiring its own sink gets one delivery
+// contract rather than reimplementing whichever arm the crate left concrete.
 #[allow(dead_code)] // the delivery seam is driven from the binary crate
 pub mod tx_delivery;
 #[allow(dead_code)] // tx-ready sources are driven from the binary crate
