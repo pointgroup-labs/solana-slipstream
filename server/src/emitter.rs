@@ -14,13 +14,21 @@ use solana_slipstream_decoder::DecodeResult;
 use solana_slipstream_decoder::parallel::Emitter;
 
 use crate::listener_metrics::LatencyTracker;
-use crate::tx_delivery::{DecodedKeys, DeliveryCtx};
+use crate::tx_delivery::{DecodedKeys, TxDelivery, TxSink};
 use solana_slipstream_ingest::SourceId;
 
-pub struct GrpcEmitter {
+/// The decoder-side producer: turns each decoded transaction into a `deliver`
+/// call on the shared seam.
+///
+/// Generic over the sink for the same reason [`TxSourceCtx`](crate::tx_source::TxSourceCtx)
+/// is. Until now only the tx-ready arm was: this one was pinned to the server's
+/// concrete `DeliveryCtx`, so an embedder could take the shreder client and the
+/// race but had to reimplement the shred arm's delivery to reach its own
+/// channel. Both arms now publish through one seam instantiated once.
+pub struct GrpcEmitter<S: TxSink> {
     /// Filter, race and publish — shared verbatim with every tx-ready source, so
     /// the two producers cannot drift in what they put on the wire.
-    delivery: DeliveryCtx,
+    delivery: TxDelivery<S>,
     /// This producer's slot in the tx race, minted by the same roster that sized
     /// the tracker. Was a `SRC_SLIPSTREAM` constant imported from `tx_source` —
     /// the decoder side reaching into the tx-ready module for its own identity,
@@ -30,8 +38,8 @@ pub struct GrpcEmitter {
     latency: LatencyTracker,
 }
 
-impl GrpcEmitter {
-    pub(crate) fn new(delivery: DeliveryCtx, source_id: SourceId) -> Self {
+impl<S: TxSink> GrpcEmitter<S> {
+    pub(crate) fn new(delivery: TxDelivery<S>, source_id: SourceId) -> Self {
         Self {
             delivery,
             source_id,
@@ -40,7 +48,7 @@ impl GrpcEmitter {
     }
 }
 
-impl Emitter for GrpcEmitter {
+impl<S: TxSink> Emitter for GrpcEmitter<S> {
     fn emit(&mut self, result: DecodeResult) {
         self.latency.record_from_ns(result.first_seen_ns);
 
@@ -92,6 +100,7 @@ impl Emitter for BenchEmitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tx_delivery::DeliveryCtx;
     use solana_slipstream_ingest::SourceRoster;
 
     /// A standalone shred-pipeline id for tests that build no race. `deliver`
