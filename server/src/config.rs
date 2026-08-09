@@ -1,6 +1,7 @@
 //! Configuration for the transaction streamer.
 
 use std::{
+    collections::HashSet,
     net::{Ipv4Addr, SocketAddr},
     path::Path,
     time::Duration,
@@ -15,6 +16,7 @@ use solana_slipstream_decoder::{
 
 use crate::listener::ListenerConfig;
 use crate::server::ServerConfig;
+use crate::tx_source::config::TxReadySourceConfig;
 
 /// Jito Block Engine authentication and heartbeat parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,12 +91,61 @@ pub struct Config {
     #[serde(default)]
     pub server: ServerConfigFile,
 
+    /// Base58 program/account IDs to monitor, shared by BOTH paths so a run can
+    /// be tested on the same set. It is the single source of accounts of
+    /// interest — there is no hardcoded default anywhere.
+    ///
+    /// - Shred path: registered as a permanent [`FilterRegistry`] entry (unioned
+    ///   with live gRPC subscriber filters), so a matching transaction is
+    ///   forwarded even with no subscriber connected. Empty ⇒ the shred path
+    ///   admits nothing on its own and relies solely on subscribers.
+    /// - tx-ready sources: the default `account_include` any source inherits when
+    ///   it does not set its own (see [`TxReadySourceConfig`]). A source with its
+    ///   own list overrides this entirely.
+    ///
+    /// [`FilterRegistry`]: crate::filter_registry::FilterRegistry
+    #[serde(default)]
+    pub account_include: Vec<String>,
+
+    /// Firehose mode: put BOTH racing arms on the unfiltered stream.
+    ///
+    /// - Shred path: registers as an *unfiltered* standing [`FilterRegistry`]
+    ///   entry, so every decoded transaction is forwarded with no subscriber
+    ///   connected, and the race scope widens to everything.
+    /// - tx-ready sources: each subscribes with an empty account filter.
+    ///
+    /// Deliberately a separate key rather than "an empty `account_include` means
+    /// all". An empty list already means *nothing* in three places, and the
+    /// difference between a dozen programs and the whole of mainnet should be
+    /// one greppable line rather than the absence of one.
+    ///
+    /// Mutually exclusive with any configured account list — see
+    /// [`Config::validate`]. Both arms must widen together or `TX_RACE` reports
+    /// denominator inflation instead of a race.
+    ///
+    /// [`FilterRegistry`]: crate::filter_registry::FilterRegistry
+    #[serde(default)]
+    pub subscribe_all: bool,
+
+    /// tx-ready sources: providers that stream already-decoded transactions
+    /// (rather than raw shreds). The tx-ready analogue of `shred_sources` — one
+    /// flat list whose `type` field picks the provider (e.g. `type = "shreder"`).
+    /// Each enabled entry is a first-class tx-ready source whose decoded
+    /// transactions race the shred pipeline (and each other) on their signatures.
+    /// Empty ⇒ no tx race, shred path delivers unraced.
+    #[serde(default)]
+    pub tx_ready_sources: Vec<TxReadySourceConfig>,
+
     #[serde(default)]
     pub logging: LoggingConfig,
 
     #[serde(default = "default_metrics_interval")]
     pub metrics_interval_secs: u64,
 }
+
+/// Floor for [`Config::race_slot_retention`]. ~25 s at 400 ms slots — far above
+/// any realistic gap between the two arms, which is tens of milliseconds.
+const MIN_RACE_SLOT_RETENTION: u64 = 64;
 
 fn default_metrics_interval() -> u64 {
     10
@@ -107,10 +158,44 @@ impl Default for Config {
             shred_sources: Vec::new(),
             decoder: DecoderConfigFile::default(),
             server: ServerConfigFile::default(),
+            account_include: Vec::new(),
+            // The firehose is never a default: it has to be asked for.
+            subscribe_all: false,
+            tx_ready_sources: Vec::new(),
             logging: LoggingConfig::default(),
             metrics_interval_secs: default_metrics_interval(),
         }
     }
+}
+
+/// The configured account set in the two shapes the two racing arms need, built
+/// from one validated list so they cannot diverge.
+///
+/// `base58.len() == decoded.len()` unless the list itself holds duplicates —
+/// `decoded` is a set. Both are derived from the same entries, so a key present
+/// in one is present in the other.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedAccounts {
+    /// Firehose mode — mirrors [`Config::subscribe_all`]. When set, both other
+    /// fields are empty and neither arm filters at all.
+    ///
+    /// Carried here rather than threaded as a second parameter so the "resolved
+    /// once, for both arms" invariant this struct exists to enforce covers the
+    /// all-accounts decision too. Two ways to learn what is monitored is how the
+    /// two arms drifted apart last time.
+    pub subscribe_all: bool,
+    /// Verbatim, for tx-ready sources that filter server-side by string.
+    pub base58: Vec<String>,
+    /// Decoded, for the shred path's standing [`FilterRegistry`] entry.
+    pub decoded: HashSet<[u8; 32]>,
+    /// Decoded union of `decoded` and every enabled tx-ready source's own
+    /// `account_include`.
+    ///
+    /// Wider than `decoded` on purpose, and only for race admission. A key a
+    /// tx-ready source subscribes to is by definition a key BOTH arms can
+    /// produce, so scoping the race to the top-level list alone let every such
+    /// transaction skip the race on both arms and be delivered twice.
+    pub race_scope: HashSet<[u8; 32]>,
 }
 
 impl Config {
@@ -122,7 +207,45 @@ impl Config {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        self.decoder.validate()
+        self.decoder.validate()?;
+        // Both were previously unvalidated: a malformed account key was dropped
+        // in silence, and a `[[tx_ready_sources]]` entry was never inspected at
+        // all until its first connection attempt.
+        self.resolve_account_include()?;
+        for entry in &self.tx_ready_sources {
+            entry.validate()?;
+        }
+        // `subscribe_all` and a configured list are contradictory instructions.
+        // Silently letting one win is how an operator ends up measuring a
+        // different set than the one written in front of them, so name the
+        // conflict instead. Both directions are checked: the top-level list the
+        // shred arm uses, and any per-source override.
+        if self.subscribe_all {
+            if !self.account_include.is_empty() {
+                anyhow::bail!(
+                    "subscribe_all = true together with {} account_include entr(y/ies): \
+                     subscribe_all already streams every account, so the list can only \
+                     narrow one arm and not the other. Remove one of the two.",
+                    self.account_include.len()
+                );
+            }
+            // Rejects the key's mere *presence*, not just a non-empty list. An
+            // empty per-source list is documented as "subscribes to nothing",
+            // which under `subscribe_all` would have to be read as "everything"
+            // instead — the one reading the operator did not write either way.
+            for (idx, entry) in self.tx_ready_sources.iter().enumerate() {
+                if entry.account_include().is_some() {
+                    anyhow::bail!(
+                        "subscribe_all = true but tx_ready_sources[{idx}] ({}) sets its own \
+                         account_include: a narrower source would stay server-side filtered \
+                         while the shred path runs unfiltered, and TX_RACE would report \
+                         denominator inflation rather than a race. Remove the per-source key.",
+                        entry.name().unwrap_or_else(|| entry.kind())
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns configured `shred_sources`, or a single legacy source from
@@ -157,7 +280,6 @@ impl Config {
             raw_shreds_only: source
                 .raw_shreds_only
                 .unwrap_or(self.listener.raw_shreds_only),
-            source_id: 0,
             race: None,
             retransmit: None,
         }
@@ -175,7 +297,6 @@ impl Config {
             multicast_iface: None,
             bind_device: None,
             raw_shreds_only: self.listener.raw_shreds_only,
-            source_id: 0,
             race: None,
             retransmit: None,
         }
@@ -186,6 +307,69 @@ impl Config {
         DecoderConfig {
             num_threads: self.decoder.num_threads,
         }
+    }
+
+    /// Resolve `account_include` once, for **both** racing arms.
+    ///
+    /// The shred path filters on decoded 32-byte keys while a tx-ready source
+    /// sends the raw base58 strings to its provider. The previous helper
+    /// (`decoded_account_include`, removed) silently dropped anything that did
+    /// not decode, so one typo gave the shred path 11 accounts and the shreder
+    /// 12 — the race stopped being apples-to-apples with no error anywhere.
+    /// This returns both views built from one validated list, and names the
+    /// offending key instead of dropping it.
+    pub fn resolve_account_include(&self) -> anyhow::Result<ResolvedAccounts> {
+        let mut decoded = HashSet::with_capacity(self.account_include.len());
+        for key in &self.account_include {
+            let bytes = bs58::decode(key)
+                .into_vec()
+                .map_err(|e| anyhow::anyhow!("account_include entry {key:?} is not base58: {e}"))?;
+            let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                anyhow::anyhow!(
+                    "account_include entry {key:?} decodes to {} bytes, not 32",
+                    bytes.len()
+                )
+            })?;
+            decoded.insert(arr);
+        }
+        // The race scope starts from the shared set and takes in whatever each
+        // enabled source additionally subscribes to. A disabled entry contributes
+        // nothing — it never opens a stream, so it can never be a second producer.
+        let mut race_scope = decoded.clone();
+        for entry in self.tx_ready_sources.iter().filter(|e| e.enabled()) {
+            for key in entry.account_include().unwrap_or(&[]) {
+                let bytes = bs58::decode(key).into_vec().map_err(|e| {
+                    anyhow::anyhow!("tx-ready account_include entry {key:?} is not base58: {e}")
+                })?;
+                let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                    anyhow::anyhow!(
+                        "tx-ready account_include entry {key:?} decodes to {} bytes, not 32",
+                        bytes.len()
+                    )
+                })?;
+                race_scope.insert(arr);
+            }
+        }
+        Ok(ResolvedAccounts {
+            subscribe_all: self.subscribe_all,
+            base58: self.account_include.clone(),
+            decoded,
+            race_scope,
+        })
+    }
+
+    /// Slot window the transaction race retains entries for.
+    ///
+    /// Never below `decoder.slot_lookback`: a transaction recovered from a slot
+    /// older than the race window finds its entry already evicted, gates as
+    /// `First`, and is delivered a second time on top of the tx-ready arm's
+    /// earlier copy. `slot_lookback` is operator-settable to 512 against what
+    /// used to be a hardcoded 64 — a margin held by luck rather than by a rule.
+    ///
+    /// The 64 floor stays as the minimum useful window when `slot_lookback` is
+    /// tuned below it.
+    pub fn race_slot_retention(&self) -> u64 {
+        self.decoder.slot_lookback.max(MIN_RACE_SLOT_RETENTION)
     }
 
     pub fn to_server_config(&self) -> ServerConfig {
@@ -573,6 +757,192 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_config_without_tx_ready_defaults_empty() {
+        // No [[tx_ready_sources]] ⇒ empty Vec ⇒ no tx race, shred path unraced.
+        let toml_str = r#"
+            [server]
+            bind_addr = "0.0.0.0:50051"
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert!(config.tx_ready_sources.is_empty());
+    }
+
+    #[test]
+    fn test_parse_single_shreder_source() {
+        // A single shreder entry reproduces the previous single-shreder wiring:
+        // one enabled tx-ready source ⇒ TxRaceTracker::new(2, 64). The `type`
+        // tag selects the shreder variant; the rest are ShrederConfig fields.
+        let toml_str = r#"
+            [[tx_ready_sources]]
+            type = "shreder"
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.tx_ready_sources.len(), 1);
+        let TxReadySourceConfig::Shreder(shreder) = &config.tx_ready_sources[0];
+        assert!(shreder.enabled); // defaults to true
+        assert_eq!(shreder.name, None);
+        assert_eq!(shreder.endpoint, "http://fra.binary.shreder.xyz:9991");
+        // Omitted account_include ⇒ None ⇒ inherits the top-level list. There is
+        // no hardcoded default set anymore.
+        assert_eq!(shreder.account_include, None);
+    }
+
+    #[test]
+    fn test_top_level_account_include_defaults_empty() {
+        // No top-level account_include ⇒ empty ⇒ decoded helper yields None, so
+        // the shred path registers no standing filter (subscriber-only gating).
+        let toml_str = r#"
+            [server]
+            bind_addr = "0.0.0.0:50051"
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert!(config.account_include.is_empty());
+        assert!(
+            config
+                .resolve_account_include()
+                .expect("empty is valid")
+                .decoded
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn subscribe_all_defaults_off_and_survives_resolution() {
+        let toml_str = r#"
+            [server]
+            bind_addr = "0.0.0.0:50051"
+        "#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert!(!config.subscribe_all, "firehose must never be the default");
+        assert!(!config.resolve_account_include().unwrap().subscribe_all);
+
+        let toml_str = r#"
+            subscribe_all = true
+
+            [[tx_ready_sources]]
+            type = "shreder"
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+        "#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        config.validate().expect("firehose with no lists is valid");
+        let resolved = config.resolve_account_include().unwrap();
+        assert!(resolved.subscribe_all);
+        assert!(
+            resolved.base58.is_empty() && resolved.decoded.is_empty(),
+            "both arms carry an empty filter under subscribe_all"
+        );
+    }
+
+    /// A list configured alongside `subscribe_all` would narrow one arm and not
+    /// the other. Naming the conflict beats silently letting one win.
+    #[test]
+    fn subscribe_all_with_a_top_level_list_fails_startup() {
+        let toml_str = r#"
+            subscribe_all = true
+            account_include = ["675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"]
+        "#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("subscribe_all"), "unexpected error: {err}");
+    }
+
+    /// The per-source override is the sneakier half: the shred arm would run
+    /// unfiltered while this source stayed capped server-side, and TX_RACE would
+    /// report denominator inflation rather than a race.
+    #[test]
+    fn subscribe_all_with_a_per_source_list_fails_startup() {
+        let toml_str = r#"
+            subscribe_all = true
+
+            [[tx_ready_sources]]
+            type = "shreder"
+            name = "shreder-fra"
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+            account_include = ["CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"]
+        "#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("shreder-fra"), "unexpected error: {err}");
+    }
+
+    /// Even an EMPTY per-source list is rejected. It is documented as
+    /// "subscribes to nothing", so under `subscribe_all` it would have to be
+    /// re-read as "everything" — a reversal the operator never wrote. Refusing
+    /// the key outright leaves exactly one meaning on the page.
+    #[test]
+    fn subscribe_all_rejects_even_an_empty_per_source_list() {
+        let toml_str = r#"
+            subscribe_all = true
+
+            [[tx_ready_sources]]
+            type = "shreder"
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+            account_include = []
+        "#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("account_include"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_shreder_account_include_override_parses() {
+        // A per-source account_include is Some(list) and overrides inheritance.
+        let toml_str = r#"
+            account_include = ["675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"]
+
+            [[tx_ready_sources]]
+            type = "shreder"
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+            account_include = ["CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"]
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let TxReadySourceConfig::Shreder(shreder) = &config.tx_ready_sources[0];
+        assert_eq!(
+            shreder.account_include.as_deref(),
+            Some(["CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK".to_string()].as_slice())
+        );
+    }
+
+    #[test]
+    fn test_parse_multiple_shreder_sources() {
+        // Multiple entries run in parallel; each keeps its own name and the
+        // per-entry `enabled` toggle controls whether it takes a race slot.
+        let toml_str = r#"
+            [[tx_ready_sources]]
+            type = "shreder"
+            name = "shreder-fra"
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+
+            [[tx_ready_sources]]
+            type = "shreder"
+            name = "shreder-ams"
+            endpoint = "http://ams.binary.shreder.xyz:9991"
+            enabled = false
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.tx_ready_sources.len(), 2);
+        assert_eq!(config.tx_ready_sources[0].name(), Some("shreder-fra"));
+        assert!(config.tx_ready_sources[0].enabled());
+        assert_eq!(config.tx_ready_sources[1].name(), Some("shreder-ams"));
+        assert!(!config.tx_ready_sources[1].enabled());
+
+        // Only enabled entries take a race slot: here 1, so the race would be
+        // built with width 1 + 1 = 2.
+        let enabled = config
+            .tx_ready_sources
+            .iter()
+            .filter(|s| s.enabled())
+            .count();
+        assert_eq!(enabled, 1);
+    }
+
+    #[test]
     fn test_parse_config_with_jito_source() {
         let toml_str = r#"
             [[shred_sources]]
@@ -646,6 +1016,10 @@ mod tests {
 
     // Asserts the repo's annotated example deserializes against the current
     // schema. Field renames or removals that orphan the example break here.
+    // Also guards the TOML top-level-key placement gotcha: the example's
+    // top-level key must sit before any [table] header, or it silently folds
+    // into that table and the assertion below fails. The example ships the
+    // firehose, so `subscribe_all` is the key carrying that guard now.
     #[test]
     fn test_example_file_parses() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -654,5 +1028,223 @@ mod tests {
         let config = Config::from_file(&path)
             .unwrap_or_else(|e| panic!("config.example.toml failed to parse: {e}"));
         assert!(!config.shred_sources.is_empty());
+        assert!(
+            config.subscribe_all,
+            "subscribe_all must land at top level, not fold into a [table]"
+        );
+        let resolved = config
+            .resolve_account_include()
+            .expect("example account_include must decode cleanly");
+        assert!(
+            resolved.decoded.is_empty(),
+            "the example's account_include is commented out under subscribe_all"
+        );
+        // The "no key silently dropped" check moved to
+        // `the_commented_account_include_uncomments_into_valid_keys`: with the list
+        // commented out it would read `0 == 0` here and assert nothing.
+        config
+            .validate()
+            .expect("the shipped example must pass validation, not merely parse");
+    }
+
+    /// The example's commented-out `account_include` block must stay valid TOML
+    /// with valid keys: it is the documented way back to a scoped run, and a
+    /// typo parked in a comment is invisible until the day someone needs it.
+    #[test]
+    fn the_commented_account_include_uncomments_into_valid_keys() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("config.example.toml");
+        let text = std::fs::read_to_string(&path).expect("read example");
+
+        let mut block = String::new();
+        let mut in_block = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("# account_include = [") {
+                in_block = true;
+            }
+            if in_block {
+                block.push_str(trimmed.trim_start_matches("# ").trim_start_matches('#'));
+                block.push('\n');
+                if trimmed.starts_with("# ]") {
+                    break;
+                }
+            }
+        }
+        assert!(!block.is_empty(), "no commented account_include found");
+
+        let config: Config = toml::from_str(&block)
+            .unwrap_or_else(|e| panic!("uncommented account_include is not valid TOML: {e}"));
+        let resolved = config
+            .resolve_account_include()
+            .expect("every commented key must still be valid base58");
+        assert_eq!(
+            resolved.decoded.len(),
+            config.account_include.len(),
+            "no duplicate or silently-dropped key in the commented list"
+        );
+    }
+
+    /// One typo must fail startup, not silently give the shred path 11 accounts
+    /// and the shreder 12.
+    #[test]
+    fn a_malformed_account_key_fails_startup() {
+        let config = Config {
+            account_include: vec![
+                "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8".to_string(),
+                "not-valid-base58!!".to_string(),
+            ],
+            ..Config::default()
+        };
+        let err = config.resolve_account_include().unwrap_err().to_string();
+        assert!(
+            err.contains("not-valid-base58!!"),
+            "error must name the bad key: {err}"
+        );
+    }
+
+    /// A key that is valid base58 but the wrong length decodes to something that
+    /// can never match a 32-byte pubkey. Silently dropping it is the same defect
+    /// with a different cause.
+    #[test]
+    fn a_wrong_length_account_key_fails_startup() {
+        let config = Config {
+            account_include: vec!["abc".to_string()],
+            ..Config::default()
+        };
+        let err = config.resolve_account_include().unwrap_err().to_string();
+        assert!(err.contains("not 32"), "error must say why: {err}");
+    }
+
+    #[test]
+    fn both_arms_get_the_same_set() {
+        let config = Config {
+            account_include: vec!["675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8".to_string()],
+            ..Config::default()
+        };
+        let resolved = config.resolve_account_include().expect("valid");
+        assert_eq!(resolved.base58.len(), resolved.decoded.len());
+    }
+
+    /// The commented `[[tx_ready_sources]]` template must be valid TOML the
+    /// moment its `# ` prefixes are stripped. Uncommenting the block wholesale
+    /// is the obvious operator action for a ready-to-use template, and it used
+    /// to yield invalid TOML — two prose lines sat *inside* the block — so the
+    /// process exited at startup.
+    #[test]
+    fn the_commented_tx_ready_template_uncomments_into_valid_toml() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("config.example.toml");
+        let text = std::fs::read_to_string(&path).expect("read example");
+
+        let mut block = String::new();
+        let mut in_block = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("# [[tx_ready_sources]]") {
+                in_block = true;
+            }
+            if in_block {
+                // A bare `#` ends the block; so does any non-comment line.
+                if trimmed == "#" || !trimmed.starts_with('#') {
+                    break;
+                }
+                block.push_str(trimmed.trim_start_matches("# "));
+                block.push('\n');
+            }
+        }
+        assert!(!block.is_empty(), "no commented template found");
+
+        let config: Config = toml::from_str(&block)
+            .unwrap_or_else(|e| panic!("uncommented template is not valid TOML: {e}\n{block}"));
+        assert_eq!(config.tx_ready_sources.len(), 1);
+        config.tx_ready_sources[0]
+            .validate()
+            .expect("the template must also pass validation, not merely parse");
+
+        // Per-entry validation cannot see a top-level conflict, so it would pass
+        // while the operator's actual action — uncommenting the block INSIDE the
+        // shipped file — failed startup against `subscribe_all`. Assemble what
+        // they would really be running and validate that.
+        let merged = format!("{text}\n{block}");
+        let merged: Config = toml::from_str(&merged)
+            .unwrap_or_else(|e| panic!("example + uncommented template is not valid TOML: {e}"));
+        merged
+            .validate()
+            .expect("uncommenting the template in the shipped file must start");
+    }
+
+    /// A key a tx-ready source subscribes to is a key BOTH arms can produce, so
+    /// it must be inside the race scope. Scoping the race to the top-level list
+    /// alone let every such transaction skip the race on both arms and be
+    /// delivered twice — deterministically, with no concurrency involved.
+    #[test]
+    fn the_race_scope_covers_every_enabled_sources_own_accounts() {
+        let toml_str = r#"
+            account_include = ["675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"]
+
+            [[tx_ready_sources]]
+            type = "shreder"
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+            account_include = ["CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"]
+        "#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let r = config.resolve_account_include().expect("valid");
+
+        assert_eq!(r.decoded.len(), 1, "the standing shred filter stays narrow");
+        assert_eq!(r.race_scope.len(), 2, "but the race must cover both arms");
+        assert!(r.race_scope.is_superset(&r.decoded));
+    }
+
+    /// A disabled entry never opens a stream, so it can never be a second
+    /// producer and must not widen the race.
+    #[test]
+    fn a_disabled_source_does_not_widen_the_race_scope() {
+        let toml_str = r#"
+            account_include = ["675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"]
+
+            [[tx_ready_sources]]
+            type = "shreder"
+            enabled = false
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+            account_include = ["CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"]
+        "#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let r = config.resolve_account_include().expect("valid");
+        assert_eq!(r.race_scope.len(), 1);
+    }
+
+    /// A malformed key in a per-source list must fail startup by name, like the
+    /// top-level list, instead of being dropped from the race scope in silence.
+    #[test]
+    fn a_malformed_per_source_key_fails_startup() {
+        let toml_str = r#"
+            [[tx_ready_sources]]
+            type = "shreder"
+            endpoint = "http://fra.binary.shreder.xyz:9991"
+            account_include = ["not-base58-0OIl"]
+        "#;
+        let config: Config = toml::from_str(toml_str).unwrap();
+        let err = config.resolve_account_include().unwrap_err().to_string();
+        assert!(err.contains("not-base58-0OIl"), "unexpected error: {err}");
+    }
+
+    /// The race window must never be narrower than the decoder's own emission
+    /// window, or a late-recovered transaction re-gates as a fresh win and is
+    /// delivered twice.
+    #[test]
+    fn the_race_retention_never_falls_below_the_decoder_lookback() {
+        let mut c = Config::default();
+        for lookback in [1, 50, 64, 100, MAX_SLOT_LOOKBACK] {
+            c.decoder.slot_lookback = lookback;
+            assert!(
+                c.race_slot_retention() >= lookback,
+                "lookback={lookback} would outlive its own race entries"
+            );
+        }
+        c.decoder.slot_lookback = 1;
+        assert_eq!(c.race_slot_retention(), 64, "and never below the floor");
     }
 }

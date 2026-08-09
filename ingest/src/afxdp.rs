@@ -29,6 +29,7 @@ use xdpilone::{BufIdx, IfInfo, Socket, SocketConfig, Umem, UmemConfig};
 
 use crate::listener_metrics::ListenerMetrics;
 use crate::race::ShredRaceTracker;
+use crate::race_core::SourceId;
 use crate::retransmit::ShredRetransmitter;
 use crate::xdp_loader::XdpShredRedirect;
 use solana_slipstream_decoder::parallel::{WorkerRequest, WorkerRouting, route_to_workers};
@@ -145,17 +146,23 @@ pub struct AfXdpConfig {
     /// frame needs both its port and its inner destination listed; plain UDP
     /// ignores this. Empty means no tunnelled frame is ever diverted.
     pub tunnel_dsts: Vec<std::net::Ipv4Addr>,
-    /// Identifies these feeds to the race tracker, as for a UDP source — but as
-    /// a **base**, because one receiver carries as many feeds as it has diverted
-    /// ports. A packet's id is this plus its port's index in `divert_ports`, so
-    /// the caller must reserve `divert_ports.len()` consecutive ids.
+    /// Optional shared first-arrival deduper, paired with **one race id per
+    /// entry in `divert_ports`, in that order**.
     ///
-    /// Labelling by port and not by receiver is what makes a diverted feed
-    /// visible at all: bond members share the port set, so an id per receiver
-    /// reports the LACP hash split and says nothing about which provider
-    /// delivered. A silent provider then looks exactly like a healthy one.
-    pub source_id_base: usize,
-    pub race: Option<Arc<ShredRaceTracker>>,
+    /// A slice and not a single id because one receiver carries as many feeds as
+    /// it has diverted ports. Labelling by port and not by receiver is what makes
+    /// a diverted feed visible at all: bond members share the port set, so an id
+    /// per receiver reports the LACP hash split and says nothing about which
+    /// provider delivered — a silent provider then looks exactly like a healthy
+    /// one.
+    ///
+    /// The ids travel with the tracker for the same reason the UDP listener's
+    /// does: they are only meaningful against that tracker's roster. As a bare
+    /// `source_id_base: usize` the caller had to reserve `divert_ports.len()`
+    /// consecutive slots by hand, and undersizing the tracker was not an error —
+    /// the race clamped every AF_XDP arrival onto its last slot and reported a
+    /// confident lie about which feed was winning.
+    pub race: Option<(Arc<ShredRaceTracker>, Vec<SourceId>)>,
     pub retransmit: Option<Arc<ShredRetransmitter>>,
 }
 
@@ -259,7 +266,6 @@ impl AfXdpReceiver {
             queues,
             divert_ports,
             tunnel_dsts,
-            source_id_base,
             race,
             retransmit,
         } = config;
@@ -308,7 +314,6 @@ impl AfXdpReceiver {
                             queue,
                             worker_senders,
                             num_workers,
-                            source_id_base,
                             divert_ports,
                             race,
                             retransmit,
@@ -529,11 +534,9 @@ struct ReceiverLoop {
     queue: QueueState,
     worker_senders: Vec<Sender<WorkerRequest>>,
     num_workers: usize,
-    source_id_base: usize,
-    /// Index of a port here is its offset from `source_id_base`. Same order as
-    /// the names the caller registered with the race tracker.
+    /// A port's index here selects its race id from the paired `Vec<SourceId>`.
     divert_ports: Vec<u16>,
-    race: Option<Arc<ShredRaceTracker>>,
+    race: Option<(Arc<ShredRaceTracker>, Vec<SourceId>)>,
     retransmit: Option<Arc<ShredRetransmitter>>,
     exit: Arc<AtomicBool>,
     metrics: Arc<ListenerMetrics>,
@@ -545,7 +548,6 @@ fn receiver_loop(loop_state: ReceiverLoop) {
         mut queue,
         worker_senders,
         num_workers,
-        source_id_base,
         divert_ports,
         race,
         retransmit,
@@ -672,8 +674,6 @@ fn receiver_loop(loop_state: ReceiverLoop) {
                     continue;
                 };
 
-                let source_id = source_id_for(source_id_base, &divert_ports, dst_port);
-
                 // One copy out of the UMEM into an owned `Bytes`. This is
                 // deliberate and it is not the next optimisation — it is what
                 // decouples frame lifetime from decoder retention.
@@ -694,10 +694,14 @@ fn receiver_loop(loop_state: ReceiverLoop) {
                 // Same order as the UDP listener: the race filter decides
                 // whether this is a first arrival, and only a first arrival is
                 // worth mirroring to the validator.
-                if race
-                    .as_ref()
-                    .is_some_and(|race| !race.should_forward(source_id, &packet, arrival_ns))
-                {
+                if race.as_ref().is_some_and(|(race, ids)| {
+                    // No id means the caller paired an empty slice with a
+                    // tracker. Forward rather than drop: a packet delivered
+                    // twice is recoverable downstream, one silently dropped
+                    // here is not.
+                    source_id_for(ids, &divert_ports, dst_port)
+                        .is_some_and(|id| !race.should_forward(id, &packet, arrival_ns))
+                }) {
                     continue;
                 }
                 if let Some(rt) = &retransmit {
@@ -781,11 +785,17 @@ fn frame_base(desc: XdpDesc, frame_size: u64) -> u64 {
 /// frame: a shred is worth more than a correct label, and the mislabelling
 /// surfaces as the first feed counting too much rather than as a silent loss.
 #[inline]
-fn source_id_for(base: usize, ports: &[u16], dst_port: u16) -> usize {
+/// The race id for a diverted port: its index in `ports` selects from `ids`.
+///
+/// Falls back to the first id when the port is not diverted or `ids` is short —
+/// the same "attribute it to the base feed" behaviour the `base + index`
+/// arithmetic had, now unable to name a slot the roster does not own.
+fn source_id_for(ids: &[SourceId], ports: &[u16], dst_port: u16) -> Option<SourceId> {
     ports
         .iter()
         .position(|&p| p == dst_port)
-        .map_or(base, |i| base + i)
+        .and_then(|i| ids.get(i).copied())
+        .or_else(|| ids.first().copied())
 }
 
 /// Borrow the received bytes from the UMEM for `desc`.
@@ -931,6 +941,7 @@ fn pin_thread_to_core(core_id: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::race_core::SourceRoster;
 
     /// Regression: the first version of this built the array on the stack and
     /// aborted before any socket was opened. Reaching the assertions at all is
@@ -993,17 +1004,26 @@ mod tests {
     #[test]
     fn source_id_follows_the_port_order() {
         let ports = [20400u16, 20200, 7733];
-        assert_eq!(source_id_for(4, &ports, 20400), 4);
-        assert_eq!(source_id_for(4, &ports, 20200), 5);
-        assert_eq!(source_id_for(4, &ports, 7733), 6);
+        let ids = SourceRoster::numbered(7);
+        let at = |i: usize| ids.id_at(i).expect("slot");
+        let feeds = [at(4), at(5), at(6)];
+        assert_eq!(source_id_for(&feeds, &ports, 20400), Some(at(4)));
+        assert_eq!(source_id_for(&feeds, &ports, 20200), Some(at(5)));
+        assert_eq!(source_id_for(&feeds, &ports, 7733), Some(at(6)));
     }
 
     /// A port the program redirected but this list does not carry must keep the
     /// shred. Losing a label is an accounting error; losing a shred is not.
     #[test]
     fn an_unlisted_port_falls_back_to_the_base() {
-        assert_eq!(source_id_for(4, &[20400u16, 20200], 9999), 4);
-        assert_eq!(source_id_for(0, &[], 20400), 0);
+        let ids = SourceRoster::numbered(7);
+        let at = |i: usize| ids.id_at(i).expect("slot");
+        let feeds = [at(4), at(5)];
+        // Undiverted port, and no ports at all: both fall back to the base feed.
+        assert_eq!(source_id_for(&feeds, &[20400u16, 20200], 9999), Some(at(4)));
+        assert_eq!(source_id_for(&feeds, &[], 20400), Some(at(4)));
+        // An empty id slice can name no slot at all.
+        assert_eq!(source_id_for(&[], &[20400u16], 20400), None);
     }
 
     /// The variable-length IPv4 header is why the UDP offset cannot be a

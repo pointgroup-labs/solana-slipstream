@@ -144,17 +144,37 @@ impl LatencyTracker {
     }
 }
 
+/// Nearest-rank percentiles over `samples`, sorting it **in place**.
+///
+/// Returns one value per entry in `pcts`, in the same order. An empty input
+/// yields all zeros rather than `None`, so a caller rendering a metrics line
+/// never has to branch.
+///
+/// In place, not on a copy: every caller drains a ring it already owns, and the
+/// copy was a full duplicate of the sample set on each report — 320 KB per set
+/// at firehose sample counts. Callers that only have a borrow copy explicitly.
+pub fn percentiles(samples: &mut [u64], pcts: &[f64]) -> Vec<u64> {
+    if samples.is_empty() {
+        return vec![0; pcts.len()];
+    }
+    samples.sort_unstable();
+    let last = samples.len() - 1;
+    pcts.iter()
+        .map(|pct| {
+            let rank = ((pct / 100.0) * last as f64).round() as usize;
+            samples[rank.min(last)]
+        })
+        .collect()
+}
+
 /// Sort a copy of `samples` and return (p50, p99). `None` when empty.
 fn percentiles_sorted(samples: &[u64]) -> Option<(u64, u64)> {
     if samples.is_empty() {
         return None;
     }
     let mut sorted = samples.to_vec();
-    sorted.sort_unstable();
-    let idx = |pct: f64| -> usize { ((pct / 100.0) * (sorted.len() - 1) as f64).round() as usize };
-    let p50 = sorted[idx(50.0).min(sorted.len() - 1)];
-    let p99 = sorted[idx(99.0).min(sorted.len() - 1)];
-    Some((p50, p99))
+    let p = percentiles(&mut sorted, &[50.0, 99.0]);
+    Some((p[0], p[1]))
 }
 
 impl Default for LatencyTracker {

@@ -10,66 +10,64 @@
 //! latency is tracked in an owned [`LatencyTracker`] whose samples are drained
 //! back through the decoder's metrics channel on each `MetricsRequest`.
 
-use std::sync::Arc;
-
-use tokio::sync::broadcast;
-
 use solana_slipstream_decoder::DecodeResult;
 use solana_slipstream_decoder::parallel::Emitter;
 
-use crate::filter_registry::FilterRegistry;
 use crate::listener_metrics::LatencyTracker;
-use crate::proto::Transaction;
-use crate::server_metrics::ServerMetrics;
+use crate::tx_delivery::{DecodedKeys, TxDelivery, TxSink};
+use solana_slipstream_ingest::SourceId;
 
-pub struct GrpcEmitter {
-    filter_registry: Arc<FilterRegistry>,
-    tx_sender: broadcast::Sender<Arc<Transaction>>,
-    server_metrics: Arc<ServerMetrics>,
+/// The decoder-side producer: turns each decoded transaction into a `deliver`
+/// call on the shared seam.
+///
+/// Generic over the sink for the same reason [`TxSourceCtx`](crate::tx_source::TxSourceCtx)
+/// is. Until now only the tx-ready arm was: this one was pinned to the server's
+/// concrete `DeliveryCtx`, so an embedder could take the shreder client and the
+/// race but had to reimplement the shred arm's delivery to reach its own
+/// channel. Both arms now publish through one seam instantiated once.
+pub struct GrpcEmitter<S: TxSink> {
+    /// Filter, race and publish — shared verbatim with every tx-ready source, so
+    /// the two producers cannot drift in what they put on the wire.
+    delivery: TxDelivery<S>,
+    /// This producer's slot in the tx race, minted by the same roster that sized
+    /// the tracker. Was a `SRC_SLIPSTREAM` constant imported from `tx_source` —
+    /// the decoder side reaching into the tx-ready module for its own identity,
+    /// and a number no type tied to the race it indexed.
+    source_id: SourceId,
     /// Owned per worker; drained on `MetricsRequest` via [`drain_latency`](Self::drain_latency).
     latency: LatencyTracker,
 }
 
-impl GrpcEmitter {
-    pub(crate) fn new(
-        filter_registry: Arc<FilterRegistry>,
-        tx_sender: broadcast::Sender<Arc<Transaction>>,
-        server_metrics: Arc<ServerMetrics>,
-    ) -> Self {
+impl<S: TxSink> GrpcEmitter<S> {
+    /// `pub`, not `pub(crate)`: this is the shred arm's half of the embedder
+    /// seam. The type was already reachable and generic over the sink, but a
+    /// crate-private constructor meant an outside caller could name it and never
+    /// build one — so the tx-ready arm was embeddable and this one was not.
+    pub fn new(delivery: TxDelivery<S>, source_id: SourceId) -> Self {
         Self {
-            filter_registry,
-            tx_sender,
-            server_metrics,
+            delivery,
+            source_id,
             latency: LatencyTracker::new(),
         }
     }
 }
 
-impl Emitter for GrpcEmitter {
+impl<S: TxSink> Emitter for GrpcEmitter<S> {
     fn emit(&mut self, result: DecodeResult) {
         self.latency.record_from_ns(result.first_seen_ns);
 
         for tx in result.transactions {
-            // Gate on borrowed keys: a rejected tx never materializes them.
-            if !self.filter_registry.admits(tx.account_keys()) {
-                continue;
-            }
-
-            let proto_tx = Transaction {
-                signature: tx.signature.clone(),
-                slot: result.slot,
-                unverified_match: false,
-                received_at_ns: result.first_seen_ns,
-                account_keys: tx.account_keys_bytes(),
-                data: tx.data,
-            };
-
-            // broadcast::send is non-blocking: returns Err only when there are
-            // zero receivers. Dropping txs in that window is the documented
-            // broadcast contract (subscribers see post-subscribe traffic only).
-            if self.tx_sender.send(Arc::new(proto_tx)).is_ok() {
-                self.server_metrics.tx_sent();
-            }
+            // `DecodedKeys` borrows `tx` for the filter while `tx.data` is
+            // cloned: `Bytes::clone` is a refcount bump, not a copy, and the
+            // keys are only materialized once the transaction has passed.
+            self.delivery.deliver(
+                self.source_id,
+                &tx.signature,
+                result.slot,
+                result.first_seen_ns,
+                DecodedKeys(&tx),
+                tx.data.clone(),
+            );
         }
     }
 
@@ -106,8 +104,49 @@ impl Emitter for BenchEmitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tx_delivery::DeliveryCtx;
+    use solana_slipstream_ingest::SourceRoster;
+
+    /// A standalone shred-pipeline id for tests that build no race. `deliver`
+    /// ignores the id when `tx_race` is `None`, but the type still demands one —
+    /// which is the point: there is no id that belongs to no roster.
+    fn shred_id() -> SourceId {
+        SourceRoster::numbered(1).id_at(0).expect("slot 0 exists")
+    }
+    use std::sync::Arc;
+
     use bytes::Bytes;
+    use tokio::sync::broadcast;
+
     use solana_slipstream_decoder::{DecodePath, DecodeResult, DecodedTransaction};
+    use solana_slipstream_ingest::TxRaceTracker;
+
+    use crate::filter_registry::FilterRegistry;
+    use crate::proto::Transaction;
+    use crate::server_metrics::ServerMetrics;
+    use crate::tx_delivery::ServerSink;
+
+    /// Build the seam the emitter publishes through. Mirrors what `main` wires
+    /// up, so a test exercises the same path production does — including the
+    /// race scope, without which the race gate is skipped entirely.
+    fn delivery(
+        filter_registry: Arc<FilterRegistry>,
+        tx_race: Option<Arc<TxRaceTracker>>,
+    ) -> (DeliveryCtx, broadcast::Receiver<Arc<Transaction>>) {
+        filter_registry.set_race_scope([[7u8; 32]].into_iter().collect());
+        let (tx_sender, rx) = broadcast::channel(16);
+        (
+            DeliveryCtx {
+                sink: Arc::new(ServerSink {
+                    filter_registry,
+                    tx_sender,
+                    server_metrics: Arc::new(ServerMetrics::new()),
+                }),
+                tx_race,
+            },
+            rx,
+        )
+    }
 
     /// Keys are a span into `data`, so the fixture's `data` *is* the key array.
     fn tx(sig: u8, key: u8) -> DecodedTransaction {
@@ -126,9 +165,8 @@ mod tests {
         filter.insert([7u8; 32]);
         let _guard = registry.register(Some(filter));
 
-        let (tx_sender, mut rx) = broadcast::channel(16);
-        let metrics = Arc::new(ServerMetrics::new());
-        let mut emitter = GrpcEmitter::new(registry, tx_sender, metrics);
+        let (ctx, mut rx) = delivery(registry, None);
+        let mut emitter = GrpcEmitter::new(ctx, shred_id());
 
         emitter.emit(DecodeResult {
             slot: 5,
@@ -147,14 +185,47 @@ mod tests {
         );
     }
 
+    /// Regression: an out-of-scope transaction must be filtered *before* the
+    /// race, so it never increments the race counters. Racing before filtering
+    /// (the old order) let the whole decoded firehose inflate `first`, even for
+    /// a single configured program.
+    #[test]
+    fn out_of_scope_tx_never_enters_the_race() {
+        let registry = FilterRegistry::new();
+        let mut filter = std::collections::HashSet::new();
+        filter.insert([7u8; 32]);
+        let _guard = registry.register(Some(filter));
+
+        let race = Arc::new(TxRaceTracker::new(SourceRoster::numbered(1), 50));
+        let (ctx, _rx) = delivery(registry, Some(Arc::clone(&race)));
+        let mut emitter = GrpcEmitter::new(ctx, shred_id());
+
+        // tx(1,7) matches the filter; tx(2,9) does not.
+        emitter.emit(DecodeResult {
+            slot: 5,
+            transactions: vec![tx(1, 7), tx(2, 9)],
+            first_seen_ns: 1,
+            path: DecodePath::FecSet,
+            fec_first_seen_ns: None,
+            reference_tick: None,
+        });
+
+        let snap = race.snapshot();
+        // Only the in-scope signature reached the race: one tracked, one `first`.
+        assert_eq!(snap.tracked, 1, "out-of-scope tx must not be tracked");
+        assert_eq!(
+            snap.sources[0].first, 1,
+            "race must count only filter-matching transactions"
+        );
+    }
+
     #[test]
     fn emit_with_all_filter_delivers_everything() {
         let registry = FilterRegistry::new();
         let _guard = registry.register(None);
 
-        let (tx_sender, mut rx) = broadcast::channel(16);
-        let metrics = Arc::new(ServerMetrics::new());
-        let mut emitter = GrpcEmitter::new(registry, tx_sender, metrics);
+        let (ctx, mut rx) = delivery(registry, None);
+        let mut emitter = GrpcEmitter::new(ctx, shred_id());
 
         emitter.emit(DecodeResult {
             slot: 5,

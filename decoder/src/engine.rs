@@ -630,7 +630,9 @@ impl ShredDecoder {
     /// [`Self::STATS_SETTLE_SLOTS`] past it — and its dedup entry is dropped
     /// with it rather than by a blanket reset.
     pub fn drain_slot_decode_stats(&mut self) -> Vec<SlotDecodeStats> {
-        let cutoff = self.highest_slot_seen.saturating_sub(Self::STATS_SETTLE_SLOTS);
+        let cutoff = self
+            .highest_slot_seen
+            .saturating_sub(Self::STATS_SETTLE_SLOTS);
         let settled: Vec<Slot> = self
             .slot_decode_stats
             .keys()
@@ -3083,7 +3085,8 @@ mod tests {
         assert!(decoder.drain_slot_decode_stats().is_empty());
         decoder.record_fec_set_seen(200, 0, 3_000);
         assert_eq!(
-            decoder.slot_stats_mut(200).fec_sets_seen, 1,
+            decoder.slot_stats_mut(200).fec_sets_seen,
+            1,
             "the dedup was reset, so the set was counted as seen twice"
         );
     }

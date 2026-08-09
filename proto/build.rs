@@ -22,7 +22,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &["protos/jito/"],
         )?;
 
+    // shreder.xyz binary transaction stream: client-only (slipstream is a pure
+    // consumer). `.bytes(...)` keeps the two payload fields as `bytes::Bytes`
+    // so the raw `VersionedTransaction` bytes reach the emitter zero-copy,
+    // matching the slipstream `Transaction.data` hot path.
+    tonic_prost_build::configure()
+        .bytes("BinaryTransaction.binary_transaction")
+        .bytes("BinaryTransaction.signatures")
+        .build_server(false)
+        .build_client(true)
+        .compile_protos(&["protos/shreder_binary.proto"], &["protos/"])?;
+
     println!("cargo:rerun-if-changed=protos/slipstream.proto");
+    println!("cargo:rerun-if-changed=protos/shreder_binary.proto");
     println!("cargo:rerun-if-changed=protos/jito/auth.proto");
     println!("cargo:rerun-if-changed=protos/jito/shredstream.proto");
     println!("cargo:rerun-if-changed=protos/jito/shared.proto");

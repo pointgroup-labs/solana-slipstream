@@ -226,6 +226,40 @@ The reference-numbers block above also reports `parse_shred_real/solana_ledger` 
 cargo bench -p slipstream-bench -- --quick "(extract_slot_compare|extract_slot_real|parse_header_real|parse_tx_real|parse_shred_real|batch_throughput_real|slipstream_decode_modes_real|speculative_prefix)"
 ```
 
+## Race gates
+
+Per-item tax of the two first-arrival races. Both are called once per
+transaction (tx race) or once per packet (shred race) on the delivery path.
+
+**Measurement environment — different box from every other table in this file.**
+These were taken on the build server, not the M2 Max, so they are *not*
+comparable to the numbers above:
+
+- **Hardware:** AMD EPYC 9474F (48 cores), Ubuntu 24.04, `x86_64`
+- **Toolchain:** `rustc 1.97.1`, criterion 0.8.2
+- **Profile:** workspace `[profile.bench]` (`lto = "off"`, `codegen-units = 16`)
+- **Mode:** `make remote-bench ARGS='--bench race -- --quick'`
+- **Commit:** `2785c2a` (tx-level race, shared `FirstArrivalRace` core)
+
+| Bench | Time | What it is |
+|---|---|---|
+| `tx_race_gate/duplicate` | **45.8 ns** | Hit path: shard lock, lookup, delta arithmetic. **The steady-state number** — in a two-source race roughly half of all calls land here. |
+| `tx_race_gate/evict` | **61.0 ns** | Miss path with the slot advancing every call, so the per-shard `retain` scan runs and the map stays bounded. This is what production actually does. |
+| `tx_race_gate/first` | 427 ns | **Upper bound only.** Inserts a fresh key per iteration at a fixed slot, so nothing is ever evicted and the map grows unboundedly — dominated by allocation and rehashing, not by the gate. Do not quote it as the cost of a cache miss. |
+| `shred_race_gate/duplicate` | **34.5 ns** | Hit path including the fingerprint comparison, which is the shred race's own extra work over the shared core. |
+| `shred_race_gate/first` | 409 ns | Same upper-bound caveat as above, plus the 1203-byte packet fixture is rebuilt per iteration. |
+
+Read against the pipeline: `ShredDecoder::process_packets` is ~3.5 µs per shred,
+so the shred race's steady-state 34.5 ns is ~1 % of it. On the tx side the gate
+is ~46 ns against a broadcast fanout that already costs one `Arc` bump per
+subscriber.
+
+### Run it
+
+```bash
+make remote-bench ARGS='--bench race -- --quick'
+```
+
 ## Decoder profiling
 
 The binary has a `--profile-decoder <pcap>` mode that replays the pcap through

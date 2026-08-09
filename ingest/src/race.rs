@@ -1,17 +1,22 @@
 //! Optional first-arrival dedup for racing multiple shred sources.
+//!
+//! The race itself — sharding, eviction, the per-source counters — lives in
+//! [`crate::race_core`]. What is specific to shreds and stays here: parsing a
+//! packet into a race key, and the payload fingerprint that turns "these two
+//! copies of an immutable shred disagree" from detectable into diagnosable.
 
 use std::{
     hash::{Hash, Hasher},
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
-use ahash::{AHashMap, AHasher};
+use ahash::AHasher;
 use solana_slipstream_decoder::{ParsedShredHeader, parse_shred_header};
 
-const SHARDS: usize = 64;
+use crate::race_core::{
+    FirstArrivalRace, Outcome, RaceKey, RaceStatsSnapshot, SHARDS, SourceId, SourceRoster,
+    SourceStatsSnapshot,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ShredRaceKey {
@@ -43,9 +48,11 @@ impl ShredRaceKey {
             }),
         }
     }
+}
 
+impl RaceKey for ShredRaceKey {
     #[inline]
-    fn shard(self) -> usize {
+    fn shard(&self) -> usize {
         ((self.slot as usize)
             ^ (self.index as usize)
             ^ (self.position as usize)
@@ -82,7 +89,11 @@ impl PacketFingerprint {
         if full_packet_hash || packet.len() <= 192 {
             // Too short to bisect: hash it whole and attribute any mismatch to
             // the head, which is where the shred header lives.
-            return Self { len: packet.len(), head: hash_of(packet), tail: 0 };
+            return Self {
+                len: packet.len(),
+                head: hash_of(packet),
+                tail: 0,
+            };
         }
         Self {
             len: packet.len(),
@@ -92,46 +103,17 @@ impl PacketFingerprint {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct FirstArrival {
-    arrival_ns: u64,
-    fingerprint: PacketFingerprint,
-}
-
-#[derive(Debug)]
-struct SourceRaceStats {
-    first: AtomicU64,
-    duplicate: AtomicU64,
-    mismatch: AtomicU64,
-    /// Which region of a mismatching duplicate differs. A shred is immutable,
-    /// so two honest copies cannot differ at all — these say which half to
-    /// look at when they do.
-    mismatch_head: AtomicU64,
-    mismatch_tail: AtomicU64,
-    mismatch_len: AtomicU64,
-    duplicate_delta_sum_us: AtomicU64,
-    duplicate_delta_max_us: AtomicU64,
-}
-
-impl SourceRaceStats {
-    fn new() -> Self {
-        Self {
-            first: AtomicU64::new(0),
-            duplicate: AtomicU64::new(0),
-            mismatch: AtomicU64::new(0),
-            mismatch_head: AtomicU64::new(0),
-            mismatch_tail: AtomicU64::new(0),
-            mismatch_len: AtomicU64::new(0),
-            duplicate_delta_sum_us: AtomicU64::new(0),
-            duplicate_delta_max_us: AtomicU64::new(0),
-        }
-    }
-}
-
+/// The shred-only half of the per-source counters. Everything else — first,
+/// duplicate, the deltas — comes from the shared core.
+///
+/// A shred is immutable, so two honest copies cannot differ at all. When they
+/// do, these say which half to look at.
 #[derive(Debug, Default)]
-struct RaceShard {
-    seen: AHashMap<ShredRaceKey, FirstArrival>,
-    retained_min_slot: u64,
+struct MismatchStats {
+    total: AtomicU64,
+    head: AtomicU64,
+    tail: AtomicU64,
+    len: AtomicU64,
 }
 
 /// Shared first-arrival deduper for multiple listeners racing the same shreds.
@@ -142,162 +124,163 @@ struct RaceShard {
 /// and the source's `mismatch` counter is incremented.
 #[derive(Debug)]
 pub struct ShredRaceTracker {
-    shards: Vec<Mutex<RaceShard>>,
-    stats: Vec<SourceRaceStats>,
-    highest_slot: AtomicU64,
-    slot_retention: u64,
+    race: FirstArrivalRace<ShredRaceKey, PacketFingerprint>,
+    mismatch: Vec<MismatchStats>,
     full_packet_hash: bool,
 }
 
 impl ShredRaceTracker {
-    pub fn new(num_sources: usize, slot_retention: u64) -> Self {
-        Self::new_with_full_fingerprint(num_sources, slot_retention, false)
+    pub fn new(roster: SourceRoster, slot_retention: u64) -> Self {
+        Self::new_with_full_fingerprint(roster, slot_retention, false)
     }
 
     pub fn new_with_full_fingerprint(
-        num_sources: usize,
+        roster: SourceRoster,
         slot_retention: u64,
         full_packet_hash: bool,
     ) -> Self {
-        let shards = (0..SHARDS)
-            .map(|_| Mutex::new(RaceShard::default()))
-            .collect();
-        let stats = (0..num_sources.max(1))
-            .map(|_| SourceRaceStats::new())
-            .collect();
         Self {
-            shards,
-            stats,
-            highest_slot: AtomicU64::new(0),
-            slot_retention: slot_retention.max(1),
+            mismatch: (0..roster.len())
+                .map(|_| MismatchStats::default())
+                .collect(),
+            race: FirstArrivalRace::new(roster, slot_retention),
             full_packet_hash,
         }
+    }
+
+    /// The competitors this race was built over — their ids and their labels.
+    pub fn roster(&self) -> &SourceRoster {
+        self.race.roster()
+    }
+
+    /// The competitor racing at `index`, or `None` if the roster has no such
+    /// slot. For callers that hold a positional id — a listener's ordinal, say —
+    /// and need the race's own id for it.
+    pub fn source(&self, index: usize) -> Option<SourceId> {
+        self.race.roster().id_at(index)
     }
 
     /// Returns true if this packet is the first observed copy and should be
     /// routed to decoder workers. Non-shred packets are forwarded unchanged.
     #[inline]
-    pub fn should_forward(&self, source_id: usize, packet: &[u8], arrival_ns: u64) -> bool {
+    pub fn should_forward(&self, source_id: SourceId, packet: &[u8], arrival_ns: u64) -> bool {
         let Some(key) = ShredRaceKey::from_packet(packet) else {
             return true;
         };
-        let source_id = source_id.min(self.stats.len().saturating_sub(1));
         let fingerprint = PacketFingerprint::new(packet, self.full_packet_hash);
 
-        let prev_highest = self.highest_slot.fetch_max(key.slot, Ordering::Relaxed);
-        let highest = prev_highest.max(key.slot);
-        let min_slot = highest.saturating_sub(self.slot_retention);
-
-        let mut shard = self.shards[key.shard()]
-            .lock()
-            .expect("shred race shard mutex poisoned");
-        if min_slot > shard.retained_min_slot {
-            shard.seen.retain(|k, _| k.slot >= min_slot);
-            shard.retained_min_slot = min_slot;
-        }
-
-        match shard.seen.entry(key) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(FirstArrival {
-                    arrival_ns,
-                    fingerprint,
-                });
-                self.stats[source_id].first.fetch_add(1, Ordering::Relaxed);
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                let first = *entry.get();
-                let delta_us = arrival_ns.saturating_sub(first.arrival_ns) / 1_000;
-                let stats = &self.stats[source_id];
-                stats.duplicate.fetch_add(1, Ordering::Relaxed);
-                if first.fingerprint != fingerprint {
-                    stats.mismatch.fetch_add(1, Ordering::Relaxed);
-                    if first.fingerprint.len != fingerprint.len {
-                        stats.mismatch_len.fetch_add(1, Ordering::Relaxed);
+        match self
+            .race
+            .observe(source_id, key, key.slot, arrival_ns, fingerprint)
+        {
+            Outcome::First => true,
+            Outcome::Duplicate { winner_extra, .. } => {
+                if winner_extra != fingerprint {
+                    // Sized from the same roster that minted `source_id`, so the
+                    // index is in range by construction — no clamp, and no
+                    // clamp's silent bucket-merge behind it.
+                    let stats = &self.mismatch[source_id.index()];
+                    stats.total.fetch_add(1, Ordering::Relaxed);
+                    if winner_extra.len != fingerprint.len {
+                        stats.len.fetch_add(1, Ordering::Relaxed);
                     }
-                    if first.fingerprint.head != fingerprint.head {
-                        stats.mismatch_head.fetch_add(1, Ordering::Relaxed);
+                    if winner_extra.head != fingerprint.head {
+                        stats.head.fetch_add(1, Ordering::Relaxed);
                     }
-                    if first.fingerprint.tail != fingerprint.tail {
-                        stats.mismatch_tail.fetch_add(1, Ordering::Relaxed);
+                    if winner_extra.tail != fingerprint.tail {
+                        stats.tail.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                stats
-                    .duplicate_delta_sum_us
-                    .fetch_add(delta_us, Ordering::Relaxed);
-                stats
-                    .duplicate_delta_max_us
-                    .fetch_max(delta_us, Ordering::Relaxed);
                 false
             }
         }
     }
 
     pub fn snapshot(&self) -> RaceSnapshot {
-        let tracked_shreds = self
-            .shards
-            .iter()
-            .map(|shard| {
-                shard
-                    .lock()
-                    .expect("shred race shard mutex poisoned")
-                    .seen
-                    .len()
-            })
-            .sum();
         let sources = self
-            .stats
-            .iter()
-            .enumerate()
-            .map(|(source_id, stats)| {
-                let duplicate = stats.duplicate.load(Ordering::Relaxed);
-                let delta_sum = stats.duplicate_delta_sum_us.load(Ordering::Relaxed);
+            .race
+            .roster()
+            .ids()
+            .map(|source_id| {
+                let mm = &self.mismatch[source_id.index()];
                 RaceSourceSnapshot {
                     source_id,
-                    first: stats.first.load(Ordering::Relaxed),
-                    duplicate,
-                    mismatch: stats.mismatch.load(Ordering::Relaxed),
-                    mismatch_head: stats.mismatch_head.load(Ordering::Relaxed),
-                    mismatch_tail: stats.mismatch_tail.load(Ordering::Relaxed),
-                    mismatch_len: stats.mismatch_len.load(Ordering::Relaxed),
-                    duplicate_delta_mean_us: delta_sum.checked_div(duplicate).unwrap_or(0),
-                    duplicate_delta_max_us: stats.duplicate_delta_max_us.load(Ordering::Relaxed),
+                    name: self.race.roster().name(source_id).to_string(),
+                    stats: self.race.source_stats(source_id),
+                    mismatch: mm.total.load(Ordering::Relaxed),
+                    mismatch_head: mm.head.load(Ordering::Relaxed),
+                    mismatch_tail: mm.tail.load(Ordering::Relaxed),
+                    mismatch_len: mm.len.load(Ordering::Relaxed),
                 }
             })
             .collect();
         RaceSnapshot {
-            tracked_shreds,
-            highest_slot: self.highest_slot.load(Ordering::Relaxed),
+            race: self.race.stats(),
             sources,
         }
     }
 }
 
+/// Shred-race counters. Derefs to [`RaceStatsSnapshot`], so `snap.tracked` and
+/// `snap.highest_slot` read as plain fields.
+///
+/// On this arm `cross_slot_repeats` should be 0 — the slot is part of the key —
+/// so a non-zero value means a source is feeding slots that do not survive the
+/// sanity bounds.
 #[derive(Debug, Clone)]
 pub struct RaceSnapshot {
-    pub tracked_shreds: usize,
-    pub highest_slot: u64,
+    race: RaceStatsSnapshot,
     pub sources: Vec<RaceSourceSnapshot>,
 }
 
+impl std::ops::Deref for RaceSnapshot {
+    type Target = RaceStatsSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.race
+    }
+}
+
+/// Per-source shred-race counters: the shared set, plus where two copies of one
+/// immutable packet disagreed.
+///
+/// Derefs to [`SourceStatsSnapshot`] for `first`, `duplicate`, `rejected_slots`
+/// and the delta fields. Only the `mismatch_*` counters are declared here,
+/// because only this arm holds two payloads it can compare.
 #[derive(Debug, Clone)]
 pub struct RaceSourceSnapshot {
-    pub source_id: usize,
-    pub first: u64,
-    pub duplicate: u64,
+    pub source_id: SourceId,
+    /// The roster label. Carried on the snapshot so a reporter needs no parallel
+    /// name vector to render this row — that vector was maintained separately
+    /// from the race width and printed `unknown` whenever the two disagreed.
+    pub name: String,
+    stats: SourceStatsSnapshot,
     pub mismatch: u64,
     /// Where the mismatching duplicates differ. Sums may exceed `mismatch`:
     /// one packet can differ in more than one region.
     pub mismatch_head: u64,
     pub mismatch_tail: u64,
     pub mismatch_len: u64,
-    pub duplicate_delta_mean_us: u64,
-    pub duplicate_delta_max_us: u64,
+}
+
+impl std::ops::Deref for RaceSourceSnapshot {
+    type Target = SourceStatsSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.stats
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The race's own id for positional competitor `i`. These tests race fixed,
+    /// numbered sources; a `SourceId` is mintable only by the roster that sized
+    /// the race, so there is no literal to write here.
+    fn src(race: &ShredRaceTracker, i: usize) -> SourceId {
+        race.source(i).expect("roster has this slot")
+    }
 
     fn packet(slot: u64, index: u32) -> Vec<u8> {
         let mut p = vec![0u8; 88];
@@ -322,10 +305,10 @@ mod tests {
 
     #[test]
     fn first_source_wins_and_later_copy_is_dropped() {
-        let race = ShredRaceTracker::new(2, 32);
+        let race = ShredRaceTracker::new(SourceRoster::numbered(2), 32);
         let p = packet(10, 7);
-        assert!(race.should_forward(0, &p, 1_000));
-        assert!(!race.should_forward(1, &p, 6_000));
+        assert!(race.should_forward(src(&race, 0), &p, 1_000));
+        assert!(!race.should_forward(src(&race, 1), &p, 6_000));
 
         let snap = race.snapshot();
         assert_eq!(snap.sources[0].first, 1);
@@ -338,7 +321,7 @@ mod tests {
     /// differs, or it answers the wrong question about the 55 % this exists for.
     #[test]
     fn a_mismatch_is_attributed_to_the_region_that_differs() {
-        let race = ShredRaceTracker::new(3, 32);
+        let race = ShredRaceTracker::new(SourceRoster::numbered(3), 32);
         // A real shred is 1203/1228 bytes; the helper builds the 88-byte header
         // only, so pad it past the 192-byte floor where the bisection applies.
         let mut p = packet(10, 7);
@@ -350,15 +333,27 @@ mod tests {
         let n = tail_only.len();
         tail_only[n - 10] ^= 0xff; // inside the last 96 bytes
 
-        assert!(race.should_forward(0, &p, 1_000));
-        assert!(!race.should_forward(1, &head_only, 2_000));
-        assert!(!race.should_forward(2, &tail_only, 3_000));
+        assert!(race.should_forward(src(&race, 0), &p, 1_000));
+        assert!(!race.should_forward(src(&race, 1), &head_only, 2_000));
+        assert!(!race.should_forward(src(&race, 2), &tail_only, 3_000));
 
         let snap = race.snapshot();
-        assert_eq!(snap.sources[1].mismatch_head, 1, "head change not attributed");
-        assert_eq!(snap.sources[1].mismatch_tail, 0, "tail flagged for a head change");
-        assert_eq!(snap.sources[2].mismatch_tail, 1, "tail change not attributed");
-        assert_eq!(snap.sources[2].mismatch_head, 0, "head flagged for a tail change");
+        assert_eq!(
+            snap.sources[1].mismatch_head, 1,
+            "head change not attributed"
+        );
+        assert_eq!(
+            snap.sources[1].mismatch_tail, 0,
+            "tail flagged for a head change"
+        );
+        assert_eq!(
+            snap.sources[2].mismatch_tail, 1,
+            "tail change not attributed"
+        );
+        assert_eq!(
+            snap.sources[2].mismatch_head, 0,
+            "head flagged for a tail change"
+        );
         // Lengths are equal here, which is exactly the production case:
         // `tcpdump` shows both feeds carrying the same 1203/1228 payloads.
         assert_eq!(snap.sources[1].mismatch_len, 0);
@@ -367,13 +362,13 @@ mod tests {
 
     #[test]
     fn payload_mismatch_is_counted() {
-        let race = ShredRaceTracker::new(2, 32);
+        let race = ShredRaceTracker::new(SourceRoster::numbered(2), 32);
         let p = packet(10, 7);
         let mut different = p.clone();
         different[87] = 1;
 
-        assert!(race.should_forward(0, &p, 1_000));
-        assert!(!race.should_forward(1, &different, 2_000));
+        assert!(race.should_forward(src(&race, 0), &p, 1_000));
+        assert!(!race.should_forward(src(&race, 1), &different, 2_000));
 
         let snap = race.snapshot();
         assert_eq!(snap.sources[1].duplicate, 1);
@@ -382,9 +377,9 @@ mod tests {
 
     #[test]
     fn coding_position_is_part_of_identity() {
-        let race = ShredRaceTracker::new(1, 32);
-        assert!(race.should_forward(0, &coding_packet(10, 32, 0), 1_000));
-        assert!(race.should_forward(0, &coding_packet(10, 32, 1), 2_000));
+        let race = ShredRaceTracker::new(SourceRoster::numbered(1), 32);
+        assert!(race.should_forward(src(&race, 0), &coding_packet(10, 32, 0), 1_000));
+        assert!(race.should_forward(src(&race, 0), &coding_packet(10, 32, 1), 2_000));
 
         let snap = race.snapshot();
         assert_eq!(snap.sources[0].first, 2);
@@ -394,14 +389,14 @@ mod tests {
 
     #[test]
     fn full_fingerprint_counts_middle_payload_mismatch() {
-        let race = ShredRaceTracker::new_with_full_fingerprint(2, 32, true);
+        let race = ShredRaceTracker::new_with_full_fingerprint(SourceRoster::numbered(2), 32, true);
         let mut p = packet(10, 7);
         p.resize(512, 0);
         let mut different = p.clone();
         different[256] = 1;
 
-        assert!(race.should_forward(0, &p, 1_000));
-        assert!(!race.should_forward(1, &different, 2_000));
+        assert!(race.should_forward(src(&race, 0), &p, 1_000));
+        assert!(!race.should_forward(src(&race, 1), &different, 2_000));
 
         let snap = race.snapshot();
         assert_eq!(snap.sources[1].duplicate, 1);
@@ -410,15 +405,15 @@ mod tests {
 
     #[test]
     fn old_slots_are_evicted() {
-        let race = ShredRaceTracker::new(1, 2);
-        assert!(race.should_forward(0, &packet(10, 1), 1_000));
-        assert!(race.should_forward(0, &packet(13, 1), 2_000));
-        assert!(race.should_forward(0, &packet(10, 1), 3_000));
+        let race = ShredRaceTracker::new(SourceRoster::numbered(1), 2);
+        assert!(race.should_forward(src(&race, 0), &packet(10, 1), 1_000));
+        assert!(race.should_forward(src(&race, 0), &packet(13, 1), 2_000));
+        assert!(race.should_forward(src(&race, 0), &packet(10, 1), 3_000));
     }
 
     #[test]
     fn non_shred_packets_are_forwarded() {
-        let race = ShredRaceTracker::new(1, 32);
-        assert!(race.should_forward(0, &[1, 2, 3], 1_000));
+        let race = ShredRaceTracker::new(SourceRoster::numbered(1), 32);
+        assert!(race.should_forward(src(&race, 0), &[1, 2, 3], 1_000));
     }
 }

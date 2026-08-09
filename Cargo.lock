@@ -5630,6 +5630,7 @@ dependencies = [
  "criterion",
  "solana-ledger",
  "solana-slipstream-decoder",
+ "solana-slipstream-ingest",
  "tikv-jemallocator",
 ]
 
@@ -7837,6 +7838,8 @@ dependencies = [
  "ahash 0.8.12",
  "anyhow",
  "arc-swap",
+ "async-trait",
+ "bincode",
  "bs58",
  "bytes",
  "clap",
@@ -7856,6 +7859,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "toml",
  "tonic 0.14.6",
 ]

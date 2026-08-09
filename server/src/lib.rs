@@ -36,10 +36,31 @@ pub mod listener_metrics {
     // there); named explicitly so the glob above still covers this path.
     pub use solana_slipstream_ingest::LatencyTracker;
 }
+/// The tx race driven over the committed real-shred fixtures, both arms through
+/// the real delivery seam. Test-only, but it lives in `src/` rather than
+/// `tests/` because the seam it exercises is `pub(crate)`.
+#[cfg(test)]
+mod race_over_real_shreds;
 #[allow(dead_code)] // gRPC entry points are consumed from the binary crate
 pub mod server;
 #[allow(dead_code)] // snapshot/summary helpers used only from the binary crate
 mod server_metrics;
+
+// Public: an embedder implements `TxSink` here and gets the race, the claim
+// protocol and every tx-ready provider client without reimplementing them. What
+// used to keep this crate-internal — `DeliveryCtx` carrying an
+// `Arc<ServerMetrics>` — now lives in `ServerSink`, which stays `pub(crate)`
+// alongside `server_metrics`. So the seam is exported and the server's internals
+// are not.
+//
+// BOTH arms go through it. `TxDelivery<S>` is instantiated once and handed to
+// `GrpcEmitter::new` (the shred/decoder arm) and to `TxSourceCtx` (every
+// tx-ready provider), so an embedder wiring its own sink gets one delivery
+// contract rather than reimplementing whichever arm the crate left concrete.
+#[allow(dead_code)] // the delivery seam is driven from the binary crate
+pub mod tx_delivery;
+#[allow(dead_code)] // tx-ready sources are driven from the binary crate
+pub mod tx_source;
 
 pub mod proto {
     pub use solana_slipstream_proto::slipstream::*;

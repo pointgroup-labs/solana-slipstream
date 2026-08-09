@@ -44,6 +44,8 @@ mod listener_metrics {
 mod replay;
 mod server;
 mod server_metrics;
+mod tx_delivery;
+mod tx_source;
 
 #[cfg(all(target_os = "linux", feature = "afxdp"))]
 mod afxdp {
@@ -80,12 +82,14 @@ use std::{
 use clap::Parser;
 use log::{error, info, warn};
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 use solana_slipstream_decoder::{
     ShredDecoder, batch,
+    latency::percentiles,
     parallel::{DecoderRetentionConfig, ParallelDecoder},
 };
-use solana_slipstream_ingest::ShredRaceTracker;
+use solana_slipstream_ingest::{ShredRaceTracker, SourceRoster, TxRaceTracker, decode_lead};
 
 use crate::{
     config::Config,
@@ -96,6 +100,7 @@ use crate::{
     proto::Transaction,
     server::spawn_grpc_server,
     server_metrics::ServerMetrics,
+    tx_source::{TxSourceCtx, build_tx_ready_sources, enabled_tx_ready},
 };
 
 #[derive(Parser, Debug)]
@@ -224,6 +229,11 @@ struct BenchArgs {
     #[arg(long, default_value = "4")]
     threads: usize,
 }
+
+/// How long shutdown waits for one tx-ready source to leave its stream before
+/// giving up on it. Long enough for an in-flight gRPC message to land, short
+/// enough that a wedged provider cannot hold the process open.
+const TX_READY_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -366,8 +376,79 @@ fn main() -> anyhow::Result<()> {
     let listener_metrics = Arc::new(ListenerMetrics::new());
     let server_metrics = Arc::new(ServerMetrics::new());
     let filter_registry = FilterRegistry::new();
+
+    // Permanent shred-path account filter from `account_include`. It registers
+    // as a standing entry in the same union the gRPC subscribers feed, so a
+    // transaction touching a configured account is forwarded even with no
+    // subscriber connected — which is what makes a shred-vs-tx-ready race on the
+    // same program id observable without a client attached. Held for the whole
+    // process: its `RegistrationGuard` unregisters on drop, so it must outlive
+    // run_main_loop (same lifetime discipline as `_jito_rt`). Empty list ⇒ no
+    // guard ⇒ the shred path is gated solely by live subscribers, as before.
+    //
+    // Resolved ONCE here, for both racing arms: the shred path gates on the
+    // decoded keys while a tx-ready source sends the base58 strings to its
+    // provider. A malformed key now fails startup instead of being dropped from
+    // one view and kept in the other.
+    let accounts = config.resolve_account_include()?;
+    // Race admission is scoped to the configured set and to nothing else — see
+    // `FilterRegistry::in_race_scope`. Independent of the subscriber union.
+    //
+    // `subscribe_all` widens BOTH arms in one step: the standing registration
+    // goes unfiltered (so the shred path forwards every decoded tx with no
+    // subscriber attached) and the race scope widens to match. Widening either
+    // alone is denominator inflation, so they are set together here and nowhere
+    // else; config validation guarantees the tx-ready sources widened too.
+    let _config_filter_guard = if accounts.subscribe_all {
+        info!("subscribe_all: shred path forwards every decoded transaction; race scope = all");
+        filter_registry.set_race_scope_all();
+        Some(filter_registry.register(None))
+    } else {
+        filter_registry.set_race_scope(accounts.race_scope.clone());
+        if accounts.decoded.is_empty() {
+            info!("No account_include configured; shred path gated by subscribers only");
+            None
+        } else {
+            info!(
+                "Shred-path account filter: {} configured account(s) registered",
+                accounts.decoded.len()
+            );
+            Some(filter_registry.register(Some(accounts.decoded.clone())))
+        }
+    };
+
     let (tx_sender, _) =
         broadcast::channel::<Arc<Transaction>>(config.server.broadcast_buffer_size);
+
+    // Transaction-level race across every enabled tx-ready source. The race has
+    // one slot per competitor: src0 = the slipstream shred pipeline, then one
+    // slot per configured source (assigned by `build_tx_ready_sources`).
+    // `slot_retention` = 64 covers cross-source slot skew so a late loser is
+    // still recognized as a duplicate, not a fresh win.
+    //
+    // With zero enabled tx-ready sources there is no race (`tx_race = None`) and
+    // the shred path delivers unraced — identical to the pre-tx-race behavior. A
+    // single `[[shreder]]` yields `TxRaceTracker::new(2, 64)`, byte-for-byte the
+    // previous single-shreder wiring.
+    //
+    // The tracker must be sized before the sources are built (they clone a ctx
+    // holding it), so its width comes from the same enabled-source count the
+    // factory will use — one race slot per enabled source plus slot 0 for the
+    // shred pipeline.
+    let enabled_sources = enabled_tx_ready(&config);
+    // One roster: the tracker's width, the shred pipeline's id, every tx-ready
+    // source's id and every metrics column name all come out of it. Built before
+    // the tracker because the tracker is sized from it.
+    let race_ids = crate::tx_source::tx_race_roster(&enabled_sources);
+    let tx_race = (!enabled_sources.is_empty()).then(|| {
+        // Never below the decoder's emission window: a transaction recovered
+        // from a slot older than the race retention finds its entry evicted,
+        // gates as First, and is delivered a second time on top of the
+        // tx-ready arm's earlier copy. `slot_lookback` is operator-settable to
+        // 512 against what used to be a hardcoded 64 — a margin held by luck.
+        let retention = config.race_slot_retention();
+        Arc::new(TxRaceTracker::new(race_ids.roster.clone(), retention))
+    });
 
     info!("Starting gRPC server...");
     let grpc_handle = spawn_grpc_server(
@@ -385,6 +466,17 @@ fn main() -> anyhow::Result<()> {
         slot_lookback: config.decoder.slot_lookback,
         cleanup_batch_interval: config.decoder.cleanup_batch_interval,
     };
+    // One delivery seam, cloned into every producer. The decoder workers and
+    // every tx-ready source publish through the same code, so the consumer sees
+    // one `Transaction` format regardless of which arm won the race.
+    let delivery = crate::tx_delivery::DeliveryCtx {
+        sink: Arc::new(crate::tx_delivery::ServerSink {
+            filter_registry: filter_registry.clone(),
+            tx_sender: tx_sender.clone(),
+            server_metrics: server_metrics.clone(),
+        }),
+        tx_race: tx_race.clone(),
+    };
     let parallel_decoder = ParallelDecoder::new_with_retention(
         config.decoder.num_threads,
         512,
@@ -392,9 +484,8 @@ fn main() -> anyhow::Result<()> {
         (0..config.decoder.num_threads)
             .map(|_| {
                 Box::new(crate::emitter::GrpcEmitter::new(
-                    filter_registry.clone(),
-                    tx_sender.clone(),
-                    server_metrics.clone(),
+                    delivery.clone(),
+                    race_ids.shred,
                 )) as Box<dyn solana_slipstream_decoder::parallel::Emitter>
             })
             .collect(),
@@ -419,8 +510,14 @@ fn main() -> anyhow::Result<()> {
                 source_id, name, source.bind_addr
             );
         }
+        // Same list that labels the RACE_SOURCE lines above, so a column can
+        // never be labelled `unknown` beside a live counter.
+        let mut roster = SourceRoster::new();
+        for name in &race_source_names {
+            roster.add(name);
+        }
         Some(Arc::new(ShredRaceTracker::new_with_full_fingerprint(
-            shred_sources.len(),
+            roster,
             64,
             full_fingerprint,
         )))
@@ -470,13 +567,93 @@ fn main() -> anyhow::Result<()> {
         None
     };
 
+    // tx-ready source runtime: same lifetime pattern as `_jito_rt`. Every
+    // configured source's reconnect loop is spawned onto this one runtime and
+    // forwards winning transactions straight to the broadcast channel; dropping
+    // the Runtime on shutdown cancels them all, so it must outlive
+    // run_main_loop. Guarded on `tx_race` — it exists iff at least one tx-ready
+    // source is enabled (both derive from the same enabled count above).
+    //
+    // `race_names` (["slipstream", <source.name()>...]) feeds the TX_RACE metrics
+    // columns; when there is no race it collapses to just ["slipstream"], unused.
+    let tx_ready_shutdown = CancellationToken::new();
+    let tx_ready_arm = if tx_race.is_some() {
+        let ctx = TxSourceCtx {
+            delivery: delivery.clone(),
+            shutdown: tx_ready_shutdown.clone(),
+        };
+        let sources =
+            build_tx_ready_sources(&enabled_sources, &accounts, &ctx, &race_ids.tx_ready)?;
+        for id in race_ids.roster.ids() {
+            info!(
+                "TX_RACE_SOURCE | src{} name={} kind={}",
+                id.index(),
+                race_ids.roster.name(id),
+                if id == race_ids.shred {
+                    "shred-pipeline"
+                } else {
+                    "tx-ready"
+                }
+            );
+        }
+        // Two workers, not one-per-core. `Runtime::new()` spawns a worker per
+        // core for a handful of gRPC client streams; on this 47-core box that is
+        // 47 unpinned threads landing on the cores the listeners and decoder
+        // workers claimed via `sched_setaffinity`. Same pattern as
+        // `server::spawn_grpc_server`.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("tx-ready")
+            .enable_all()
+            .build()?;
+        let mut supervisors = Vec::with_capacity(sources.len());
+        for source in sources {
+            let name = source.name().to_string();
+            let stopping = tx_ready_shutdown.clone();
+            // Supervised, not fire-and-forget. Dropping the `JoinHandle` meant a
+            // panicked arm — `.expect("race shard mutex poisoned")` is reachable
+            // whenever any other thread panics holding a shard lock — stopped
+            // forwarding silently while TX_RACE kept printing its frozen column.
+            // An operator then reads "shreder lost the race" for an arm that is
+            // dead, which is indistinguishable from the result being measured.
+            let inner = rt.spawn(async move { source.run().await });
+            supervisors.push(rt.spawn(async move {
+                match inner.await {
+                    // A source returning *because we asked it to* is not a
+                    // failure. Logging every clean stop at `error!` trained the
+                    // eye to skip the one line that reports a real one.
+                    Ok(()) if stopping.is_cancelled() => {
+                        info!("tx-ready source '{name}' shut down")
+                    }
+                    Ok(()) => error!(
+                        "tx-ready source '{name}' stopped on its own; its TX_RACE column is now frozen"
+                    ),
+                    Err(e) => error!(
+                        "tx-ready source '{name}' died ({e}); its TX_RACE column is now frozen"
+                    ),
+                }
+            }));
+        }
+        Some((rt, supervisors))
+    } else {
+        None
+    };
+
     let mut listeners = Vec::with_capacity(shred_sources.len());
     if !afxdp_active {
         info!("Starting UDP listeners...");
         for (source_id, source) in shred_sources.iter().enumerate() {
             let mut listener_config = config.to_listener_config_for_source(source);
-            listener_config.source_id = source_id;
-            listener_config.race = race_tracker.clone();
+            // The race and this listener's slot in it travel as one value, so a
+            // listener cannot carry an index for a race it was never entered in.
+            // `source(source_id)` resolves because the roster was built from
+            // this same `shred_sources` list.
+            listener_config.race = race_tracker.as_ref().map(|race| {
+                let id = race
+                    .source(source_id)
+                    .expect("shred roster was built from this same source list");
+                (race.clone(), id)
+            });
             let name = source.name.as_deref().unwrap_or("unnamed");
 
             let listener = ShredListener::new(
@@ -507,12 +684,34 @@ fn main() -> anyhow::Result<()> {
         exit.clone(),
         listener_metrics.clone(),
         server_metrics.clone(),
-        race_tracker.clone(),
-        race_source_names,
+        RaceViews {
+            shred: race_tracker.clone(),
+            tx: tx_race.clone(),
+        },
         metrics_interval,
     );
 
     info!("Shutting down...");
+    // Cancel *and join*. Cancelling alone was fire-and-forget: the runtime was
+    // dropped at the end of `main`, which aborts mid-poll whatever had not
+    // finished, so a source's own shutdown path might never run. Bounded,
+    // because a wedged source must delay exit, not prevent it.
+    tx_ready_shutdown.cancel();
+    if let Some((rt, supervisors)) = tx_ready_arm {
+        rt.block_on(async {
+            for handle in supervisors {
+                if tokio::time::timeout(TX_READY_SHUTDOWN_GRACE, handle)
+                    .await
+                    .is_err()
+                {
+                    warn!(
+                        "a tx-ready source did not stop within {:?}; abandoning it",
+                        TX_READY_SHUTDOWN_GRACE
+                    );
+                }
+            }
+        });
+    }
     // Listeners first: they hold clones of the worker senders, so workers stay
     // blocked in recv until every listener thread has dropped its clones. Only
     // then does parallel_decoder.shutdown() see channel disconnect and join.
@@ -1011,7 +1210,6 @@ fn run_bench_live(bind_addr: &str, duration_secs: u64, num_workers: usize) -> an
         multicast_iface: None,
         bind_device: None,
         raw_shreds_only: false,
-        source_id: 0,
         race: None,
         // Benchmarks measure this process, not a validator's block completeness.
         retransmit: None,
@@ -1151,6 +1349,15 @@ fn run_loopback_bench_rtc(pcap_path: &str, rate_pps: u64) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// The two race trackers and their metrics column labels, passed together so
+/// `run_main_loop` and `report_metrics` cannot receive a tracker paired with the
+/// wrong names vec — they are two `Vec<String>` with nothing else to tell them
+/// apart.
+struct RaceViews {
+    shred: Option<Arc<ShredRaceTracker>>,
+    tx: Option<Arc<TxRaceTracker>>,
+}
+
 /// Metrics-ticker loop. With worker-direct emit, the hot path never passes
 /// through this thread — listeners route to workers, workers broadcast to gRPC.
 /// This loop owns the decoder solely for lifecycle (shutdown). When metrics are
@@ -1161,8 +1368,7 @@ fn run_main_loop(
     exit: Arc<AtomicBool>,
     listener_metrics: Arc<ListenerMetrics>,
     server_metrics: Arc<ServerMetrics>,
-    race_tracker: Option<Arc<ShredRaceTracker>>,
-    race_source_names: Vec<String>,
+    races: RaceViews,
     metrics_interval: Option<Duration>,
 ) -> ParallelDecoder {
     let Some(metrics_interval) = metrics_interval else {
@@ -1181,8 +1387,8 @@ fn run_main_loop(
                 &parallel_decoder,
                 &listener_metrics,
                 &server_metrics,
-                race_tracker.as_deref(),
-                &race_source_names,
+                &races,
+                metrics_interval,
             );
             last_report = Instant::now();
             continue;
@@ -1198,8 +1404,8 @@ fn run_main_loop(
         &parallel_decoder,
         &listener_metrics,
         &server_metrics,
-        race_tracker.as_deref(),
-        &race_source_names,
+        &races,
+        metrics_interval,
     );
     // Returned, not shut down here: the listeners hold clones of the worker
     // senders, so workers won't see channel disconnect until the listeners stop.
@@ -1288,9 +1494,18 @@ fn report_metrics(
     decoder: &ParallelDecoder,
     listener: &ListenerMetrics,
     server: &ServerMetrics,
-    race: Option<&ShredRaceTracker>,
-    race_source_names: &[String],
+    // Each tracker now carries its own roster, so the names that label its
+    // columns come off the snapshot rather than from a parallel vec this
+    // function had to be handed alongside. `RaceViews` survives only to keep the
+    // two optional trackers together.
+    races: &RaceViews,
+    // The interval the lead-sample rings cover. Labelled on TX_RACE_LEAD because
+    // those percentiles are windowed while every counter beside them is
+    // cumulative since start — two semantics on adjacent lines.
+    window: Duration,
 ) {
+    let race = races.shred.as_deref();
+    let tx_race = races.tx.as_deref();
     let (shred, fec, tracked_slots, tracked_fec_sets, highest_slot, latency_samples, slot_stats) =
         decoder.collect_metrics();
     info!(
@@ -1370,30 +1585,160 @@ fn report_metrics(
     if let Some(race) = race {
         let snap = race.snapshot();
         let mut sources = String::new();
-        for source in snap.sources {
+        for source in &snap.sources {
             if !sources.is_empty() {
                 sources.push(' ');
             }
+            // `mm_head`/`mm_tail`/`mm_len` bisect a mismatch into the region
+            // that actually differs. They have been collected since 139b141 and
+            // printed nowhere, which left the ~55 % duplicate-mismatch rate on
+            // this deployment permanently unexplained.
             let _ = write!(
                 sources,
-                "src{}({}) first={} dup={} mismatch={} dup_mean={}us dup_max={}us",
-                source.source_id,
-                race_source_names
-                    .get(source.source_id)
-                    .map(String::as_str)
-                    .unwrap_or("unknown"),
+                "src{}({}) first={} uncontested={} dup={} mismatch={} \
+                 mm_head={} mm_tail={} mm_len={} dup_mean={}us dup_max={}us \
+                 earlier_lost={} earlier_lost_mean={}us rejected_slots={}",
+                source.source_id.index(),
+                source.name,
                 source.first,
+                source.uncontested,
                 source.duplicate,
                 source.mismatch,
+                source.mismatch_head,
+                source.mismatch_tail,
+                source.mismatch_len,
                 source.duplicate_delta_mean_us,
                 source.duplicate_delta_max_us,
+                source.earlier_but_lost,
+                source.earlier_but_lost_mean_us,
+                source.rejected_slots,
             );
         }
+        // `capacity_evictions` reaches this line only because both arms now share
+        // one counter struct. The core has collected it since de75ad6 and the
+        // hand-copied shred snapshot dropped it, so a shard clearing wholesale —
+        // which invalidates every `first`/`dup` number on this line — was
+        // visible on TX_RACE and invisible here.
         info!(
-            "RACE | tracked={} highest={} | {}",
-            snap.tracked_shreds, snap.highest_slot, sources
+            "RACE | tracked={} highest={} cross_slot_repeats={} capacity_evictions={} | {}",
+            snap.tracked,
+            snap.highest_slot,
+            snap.cross_slot_repeats,
+            snap.capacity_evictions,
+            sources
         );
     }
+
+    if let Some(tx_race) = tx_race {
+        let snap = tx_race.snapshot();
+        let mut sources = String::new();
+        for source in &snap.sources {
+            if !sources.is_empty() {
+                sources.push(' ');
+            }
+            // No `mismatch` here: a signature already pins the transaction bytes,
+            // so a payload mismatch is not a meaningful concept on the tx race.
+            let _ = write!(
+                sources,
+                "src{}({}) first={} uncontested={} dup={} dup_mean={}us dup_max={}us \
+                 earlier_lost={} earlier_lost_mean={}us",
+                source.source_id.index(),
+                source.name,
+                source.first,
+                source.uncontested,
+                source.duplicate,
+                source.duplicate_delta_mean_us,
+                source.duplicate_delta_max_us,
+                source.earlier_but_lost,
+                source.earlier_but_lost_mean_us,
+            );
+        }
+        // The two integrity counters lead the line on purpose: if either is
+        // non-zero a peer is feeding garbage, and nothing after the `|` is worth
+        // reading until that is resolved. See docs/tx-race-measurement.md.
+        let rejected_slots: u64 = snap.sources.iter().map(|s| s.rejected_slots).sum();
+        info!(
+            "TX_RACE | tracked={} highest={} malformed_sigs={} rejected_slots={} \
+             cross_slot_repeats={} capacity_evictions={} | {}",
+            snap.tracked,
+            snap.highest_slot,
+            snap.malformed_signatures,
+            rejected_slots,
+            snap.cross_slot_repeats,
+            snap.capacity_evictions,
+            sources
+        );
+
+        // Percentile view of the same contests the counters above collapse into
+        // a mean and a max. This is the line that answers "which source delivers
+        // first, and by how much" — a mean hides whether a 500 µs lead is a
+        // steady edge or two outliers over a coin flip.
+        //
+        // Read `lead` as: positive ⇒ this source's copy carried the earlier
+        // stamp. On the `won` side that is the expected sign; a NEGATIVE `won`
+        // percentile means the source won the shard mutex while losing on the
+        // wire. On `lost` the signs invert.
+        //
+        // Bias warning, deliberately not hidden: the two arms stamp `arrival_ns`
+        // at structurally different points of their own pipelines — the shred
+        // arm at the kernel (`SO_TIMESTAMPNS`, before FEC decode and parse), a
+        // tx-ready source in userspace immediately before the gate. That is a
+        // constant offset in the shred arm's favour. These numbers compare a
+        // source against itself over time honestly; reading the cross-arm sign
+        // as a verdict requires measuring that offset first.
+        let mut leads = tx_race.drain_lead_samples();
+        for (source_id, s) in leads.iter_mut().enumerate() {
+            // `drain_lead_samples` returns one entry per roster slot, so the
+            // index always resolves; the old `unwrap_or("unknown")` could only
+            // ever have fired on a names vec that had drifted from the race.
+            let name = tx_race
+                .roster()
+                .id_at(source_id)
+                .map(|id| tx_race.roster().name(id))
+                .unwrap_or("unknown");
+            info!(
+                "TX_RACE_LEAD | src{}({}) window={:.1}s | won {} | lost {}",
+                source_id,
+                name,
+                window.as_secs_f64(),
+                fmt_lead_set(&mut s.wins, s.wins_dropped),
+                fmt_lead_set(&mut s.losses, s.losses_dropped),
+            );
+        }
+    }
+}
+
+/// Render one lead distribution: count, p50/p90 and — only when the sample count
+/// can support it — p99.
+///
+/// The p99 cut-off is not cosmetic. Nearest-rank p99 over n samples is literally
+/// `sorted[round(0.99 * (n-1))]`, so below ~100 samples it IS the maximum, and an
+/// operator reading `p99=7740us` off 12 contests would be quoting one outlier as
+/// a tail. Printing `p99=n/a` says that out loud.
+fn fmt_lead_set(samples: &mut [u64], dropped: u64) -> String {
+    let n = samples.len();
+    if n == 0 {
+        return "n=0".to_string();
+    }
+    let p = percentiles(samples, &[50.0, 90.0, 99.0]);
+    let p99 = if n >= 100 {
+        format!("{}us", decode_lead(p[2]))
+    } else {
+        "n/a".to_string()
+    };
+    let mut out = format!(
+        "n={} lead_p50={}us p90={}us p99={}",
+        n,
+        decode_lead(p[0]),
+        decode_lead(p[1]),
+        p99,
+    );
+    if dropped > 0 {
+        // The ring wrapped: the percentiles describe the tail of the window, not
+        // the window. Silence here would read as full coverage.
+        let _ = write!(out, " dropped={dropped}");
+    }
+    out
 }
 
 fn env_flag(name: &str) -> bool {
