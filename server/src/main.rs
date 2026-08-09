@@ -230,6 +230,11 @@ struct BenchArgs {
     threads: usize,
 }
 
+/// How long shutdown waits for one tx-ready source to leave its stream before
+/// giving up on it. Long enough for an in-flight gRPC message to land, short
+/// enough that a wedged provider cannot hold the process open.
+const TX_READY_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
@@ -572,7 +577,7 @@ fn main() -> anyhow::Result<()> {
     // `race_names` (["slipstream", <source.name()>...]) feeds the TX_RACE metrics
     // columns; when there is no race it collapses to just ["slipstream"], unused.
     let tx_ready_shutdown = CancellationToken::new();
-    let _tx_ready_rt = if tx_race.is_some() {
+    let tx_ready_arm = if tx_race.is_some() {
         let ctx = TxSourceCtx {
             delivery: delivery.clone(),
             shutdown: tx_ready_shutdown.clone(),
@@ -601,8 +606,10 @@ fn main() -> anyhow::Result<()> {
             .thread_name("tx-ready")
             .enable_all()
             .build()?;
+        let mut supervisors = Vec::with_capacity(sources.len());
         for source in sources {
             let name = source.name().to_string();
+            let stopping = tx_ready_shutdown.clone();
             // Supervised, not fire-and-forget. Dropping the `JoinHandle` meant a
             // panicked arm — `.expect("race shard mutex poisoned")` is reachable
             // whenever any other thread panics holding a shard lock — stopped
@@ -610,18 +617,24 @@ fn main() -> anyhow::Result<()> {
             // An operator then reads "shreder lost the race" for an arm that is
             // dead, which is indistinguishable from the result being measured.
             let inner = rt.spawn(async move { source.run().await });
-            rt.spawn(async move {
+            supervisors.push(rt.spawn(async move {
                 match inner.await {
-                    Ok(()) => {
-                        error!("tx-ready source '{name}' stopped; its TX_RACE column is now frozen")
+                    // A source returning *because we asked it to* is not a
+                    // failure. Logging every clean stop at `error!` trained the
+                    // eye to skip the one line that reports a real one.
+                    Ok(()) if stopping.is_cancelled() => {
+                        info!("tx-ready source '{name}' shut down")
                     }
+                    Ok(()) => error!(
+                        "tx-ready source '{name}' stopped on its own; its TX_RACE column is now frozen"
+                    ),
                     Err(e) => error!(
                         "tx-ready source '{name}' died ({e}); its TX_RACE column is now frozen"
                     ),
                 }
-            });
+            }));
         }
-        Some(rt)
+        Some((rt, supervisors))
     } else {
         None
     };
@@ -679,9 +692,26 @@ fn main() -> anyhow::Result<()> {
     );
 
     info!("Shutting down...");
-    // Tell the tx-ready sources to stop before the runtime is dropped, so they
-    // leave their streams deliberately instead of being cancelled mid-poll.
+    // Cancel *and join*. Cancelling alone was fire-and-forget: the runtime was
+    // dropped at the end of `main`, which aborts mid-poll whatever had not
+    // finished, so a source's own shutdown path might never run. Bounded,
+    // because a wedged source must delay exit, not prevent it.
     tx_ready_shutdown.cancel();
+    if let Some((rt, supervisors)) = tx_ready_arm {
+        rt.block_on(async {
+            for handle in supervisors {
+                if tokio::time::timeout(TX_READY_SHUTDOWN_GRACE, handle)
+                    .await
+                    .is_err()
+                {
+                    warn!(
+                        "a tx-ready source did not stop within {:?}; abandoning it",
+                        TX_READY_SHUTDOWN_GRACE
+                    );
+                }
+            }
+        });
+    }
     // Listeners first: they hold clones of the worker senders, so workers stay
     // blocked in recv until every listener thread has dropped its clones. Only
     // then does parallel_decoder.shutdown() see channel disconnect and join.
