@@ -26,7 +26,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::race_core::{FirstArrivalRace, Outcome, RaceKey, SHARDS, SourceLeadSamples};
+use crate::race_core::{
+    FirstArrivalRace, Outcome, RaceKey, RaceStatsSnapshot, SHARDS, SourceLeadSamples,
+    SourceStatsSnapshot,
+};
 
 /// A 64-byte transaction signature. `Copy`, so it lives inline in the map.
 pub type SigKey = [u8; 64];
@@ -142,69 +145,61 @@ impl TxRaceTracker {
 
     pub fn snapshot(&self) -> TxRaceSnapshot {
         let sources = (0..self.race.num_sources())
-            .map(|source_id| {
-                let s = self.race.source_stats(source_id);
-                TxRaceSourceSnapshot {
-                    source_id,
-                    first: s.first,
-                    uncontested: s.uncontested,
-                    duplicate: s.duplicate,
-                    duplicate_delta_mean_us: s.duplicate_delta_mean_us,
-                    duplicate_delta_max_us: s.duplicate_delta_max_us,
-                    earlier_but_lost: s.earlier_but_lost,
-                    earlier_but_lost_mean_us: s.earlier_but_lost_mean_us,
-                    rejected_slots: s.rejected_slots,
-                }
+            .map(|source_id| TxRaceSourceSnapshot {
+                source_id,
+                stats: self.race.source_stats(source_id),
             })
             .collect();
         TxRaceSnapshot {
-            tracked_txs: self.race.tracked(),
-            highest_slot: self.race.highest_slot(),
+            race: self.race.stats(),
             malformed_signatures: self.malformed_signatures.load(Ordering::Relaxed),
-            cross_slot_repeats: self.race.cross_slot_repeats(),
-            capacity_evictions: self.race.capacity_evictions(),
             sources,
         }
     }
 }
 
+/// Tx-race counters. Derefs to [`RaceStatsSnapshot`], so `snap.tracked` and
+/// `snap.capacity_evictions` read as plain fields.
+///
+/// On this arm `cross_slot_repeats` counts the same signature presented from two
+/// different slots. Every one is a transaction the shred path would have
+/// delivered twice with no tx-ready source configured and delivers once with one
+/// configured — so a non-zero value means enabling the race changes the shred
+/// path's own output.
 #[derive(Debug, Clone)]
 pub struct TxRaceSnapshot {
-    pub tracked_txs: usize,
-    pub highest_slot: u64,
+    race: RaceStatsSnapshot,
     /// Non-zero only when a peer is feeding garbage. Investigate before trusting
     /// any other number on the line.
+    ///
+    /// Arm-specific: only the tx race parses a signature off the wire, so only
+    /// it can be handed one that is not 64 bytes.
     pub malformed_signatures: u64,
-    /// The same signature presented from two different slots. Every one is a
-    /// transaction the shred path would have delivered twice with no tx-ready
-    /// source configured, and delivers once with one configured — so a non-zero
-    /// value means enabling the race changes the shred path's own output.
-    pub cross_slot_repeats: u64,
-    /// Times a shard hit its entry cap and was cleared wholesale, i.e. dedup was
-    /// dropped for a window. Non-zero invalidates every `first`/`duplicate`
-    /// number beside it — a suppressed copy may simply have been forgotten.
-    /// Surfaced here because a consumer reading only the snapshot would
-    /// otherwise have no way to know its dedup counts are unreliable.
-    pub capacity_evictions: u64,
     pub sources: Vec<TxRaceSourceSnapshot>,
 }
 
+impl std::ops::Deref for TxRaceSnapshot {
+    type Target = RaceStatsSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.race
+    }
+}
+
+/// Per-source tx-race counters. Derefs to [`SourceStatsSnapshot`]; this arm adds
+/// none of its own, because a signature carries no payload to compare.
 #[derive(Debug, Clone)]
 pub struct TxRaceSourceSnapshot {
     pub source_id: usize,
-    /// Wins, including walkovers. `first - uncontested` is the head-to-head number.
-    pub first: u64,
-    /// Wins no other source ever contested.
-    pub uncontested: u64,
-    pub duplicate: u64,
-    /// Excludes inversions rather than clamping them to zero, so it is
-    /// comparable across sources.
-    pub duplicate_delta_mean_us: u64,
-    pub duplicate_delta_max_us: u64,
-    /// Losses where this source's own stamp was *earlier* than the winner's.
-    pub earlier_but_lost: u64,
-    pub earlier_but_lost_mean_us: u64,
-    pub rejected_slots: u64,
+    stats: SourceStatsSnapshot,
+}
+
+impl std::ops::Deref for TxRaceSourceSnapshot {
+    type Target = SourceStatsSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.stats
+    }
 }
 
 #[cfg(test)]
@@ -227,7 +222,7 @@ mod tests {
         assert_eq!(snap.sources[1].duplicate, 1);
         assert_eq!(snap.sources[1].duplicate_delta_mean_us, 5);
         assert_eq!(snap.sources[1].duplicate_delta_max_us, 5);
-        assert_eq!(snap.tracked_txs, 1);
+        assert_eq!(snap.tracked, 1);
     }
 
     #[test]
@@ -270,7 +265,7 @@ mod tests {
         let race = TxRaceTracker::new(1, 32);
         let short = [1u8; 32];
         assert_eq!(race.gate(0, &short, 10, 1_000), TxRaceVerdict::Suppress);
-        assert_eq!(race.snapshot().tracked_txs, 0);
+        assert_eq!(race.snapshot().tracked, 0);
         assert_eq!(race.snapshot().malformed_signatures, 1);
     }
 

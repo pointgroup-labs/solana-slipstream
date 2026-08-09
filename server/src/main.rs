@@ -1576,9 +1576,14 @@ fn report_metrics(
                 source.rejected_slots,
             );
         }
+        // `capacity_evictions` reaches this line only because both arms now share
+        // one counter struct. The core has collected it since de75ad6 and the
+        // hand-copied shred snapshot dropped it, so a shard clearing wholesale —
+        // which invalidates every `first`/`dup` number on this line — was
+        // visible on TX_RACE and invisible here.
         info!(
-            "RACE | tracked={} highest={} cross_slot_repeats={} | {}",
-            snap.tracked_shreds, snap.highest_slot, snap.cross_slot_repeats, sources
+            "RACE | tracked={} highest={} cross_slot_repeats={} capacity_evictions={} | {}",
+            snap.tracked, snap.highest_slot, snap.cross_slot_repeats, snap.capacity_evictions, sources
         );
     }
 
@@ -1616,7 +1621,7 @@ fn report_metrics(
         info!(
             "TX_RACE | tracked={} highest={} malformed_sigs={} rejected_slots={} \
              cross_slot_repeats={} capacity_evictions={} | {}",
-            snap.tracked_txs,
+            snap.tracked,
             snap.highest_slot,
             snap.malformed_signatures,
             rejected_slots,

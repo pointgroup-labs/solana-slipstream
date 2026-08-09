@@ -13,7 +13,9 @@ use std::{
 use ahash::AHasher;
 use solana_slipstream_decoder::{ParsedShredHeader, parse_shred_header};
 
-use crate::race_core::{FirstArrivalRace, Outcome, RaceKey, SHARDS};
+use crate::race_core::{
+    FirstArrivalRace, Outcome, RaceKey, RaceStatsSnapshot, SHARDS, SourceStatsSnapshot,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ShredRaceKey {
@@ -186,71 +188,66 @@ impl ShredRaceTracker {
             .mismatch
             .iter()
             .enumerate()
-            .map(|(source_id, mm)| {
-                let s = self.race.source_stats(source_id);
-                RaceSourceSnapshot {
-                    source_id,
-                    first: s.first,
-                    uncontested: s.uncontested,
-                    duplicate: s.duplicate,
-                    mismatch: mm.total.load(Ordering::Relaxed),
-                    mismatch_head: mm.head.load(Ordering::Relaxed),
-                    mismatch_tail: mm.tail.load(Ordering::Relaxed),
-                    mismatch_len: mm.len.load(Ordering::Relaxed),
-                    duplicate_delta_mean_us: s.duplicate_delta_mean_us,
-                    duplicate_delta_max_us: s.duplicate_delta_max_us,
-                    earlier_but_lost: s.earlier_but_lost,
-                    earlier_but_lost_mean_us: s.earlier_but_lost_mean_us,
-                    rejected_slots: s.rejected_slots,
-                }
+            .map(|(source_id, mm)| RaceSourceSnapshot {
+                source_id,
+                stats: self.race.source_stats(source_id),
+                mismatch: mm.total.load(Ordering::Relaxed),
+                mismatch_head: mm.head.load(Ordering::Relaxed),
+                mismatch_tail: mm.tail.load(Ordering::Relaxed),
+                mismatch_len: mm.len.load(Ordering::Relaxed),
             })
             .collect();
         RaceSnapshot {
-            tracked_shreds: self.race.tracked(),
-            highest_slot: self.race.highest_slot(),
-            cross_slot_repeats: self.race.cross_slot_repeats(),
+            race: self.race.stats(),
             sources,
         }
     }
 }
 
+/// Shred-race counters. Derefs to [`RaceStatsSnapshot`], so `snap.tracked` and
+/// `snap.highest_slot` read as plain fields.
+///
+/// On this arm `cross_slot_repeats` should be 0 — the slot is part of the key —
+/// so a non-zero value means a source is feeding slots that do not survive the
+/// sanity bounds.
 #[derive(Debug, Clone)]
 pub struct RaceSnapshot {
-    pub tracked_shreds: usize,
-    pub highest_slot: u64,
-    /// The same packet key seen under two different slots. Should be 0 for
-    /// shreds — the slot is part of the key — so a non-zero value means a source
-    /// is feeding slots that do not survive the sanity bounds.
-    pub cross_slot_repeats: u64,
+    race: RaceStatsSnapshot,
     pub sources: Vec<RaceSourceSnapshot>,
 }
 
+impl std::ops::Deref for RaceSnapshot {
+    type Target = RaceStatsSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.race
+    }
+}
+
+/// Per-source shred-race counters: the shared set, plus where two copies of one
+/// immutable packet disagreed.
+///
+/// Derefs to [`SourceStatsSnapshot`] for `first`, `duplicate`, `rejected_slots`
+/// and the delta fields. Only the `mismatch_*` counters are declared here,
+/// because only this arm holds two payloads it can compare.
 #[derive(Debug, Clone)]
 pub struct RaceSourceSnapshot {
     pub source_id: usize,
-    /// Wins, including walkovers no other source contested.
-    pub first: u64,
-    /// Wins no other source ever presented a copy for. `first - uncontested` is
-    /// the head-to-head number.
-    pub uncontested: u64,
-    pub duplicate: u64,
+    stats: SourceStatsSnapshot,
     pub mismatch: u64,
     /// Where the mismatching duplicates differ. Sums may exceed `mismatch`:
     /// one packet can differ in more than one region.
     pub mismatch_head: u64,
     pub mismatch_tail: u64,
     pub mismatch_len: u64,
-    /// Slots this source reported that failed the sanity bounds and were pinned
-    /// to the watermark. Collected since the race core was extracted but never
-    /// surfaced on this arm, so a shred source feeding bad slot headers had its
-    /// packets silently re-slotted with no operator signal.
-    pub rejected_slots: u64,
-    pub duplicate_delta_mean_us: u64,
-    pub duplicate_delta_max_us: u64,
-    /// Losses where this source's own `arrival_ns` was *earlier* than the
-    /// winner's — races the wall clock says it should have won.
-    pub earlier_but_lost: u64,
-    pub earlier_but_lost_mean_us: u64,
+}
+
+impl std::ops::Deref for RaceSourceSnapshot {
+    type Target = SourceStatsSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.stats
+    }
 }
 
 #[cfg(test)]

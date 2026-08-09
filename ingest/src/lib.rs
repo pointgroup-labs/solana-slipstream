@@ -27,7 +27,10 @@ pub use xdp_loader::XdpShredRedirect;
 // resolving; it moved down into the decoder because the emitters that record
 // into it are defined there, and this crate depends on that one.
 pub use race::{RaceSnapshot, RaceSourceSnapshot, ShredRaceTracker};
-pub use race_core::{SourceLeadSamples, decode_lead};
+// `RaceStatsSnapshot`/`SourceStatsSnapshot` are the deref targets of every arm's
+// snapshot type, so they are part of the public read API even though no arm
+// returns one directly. Re-exported so a consumer can name what it is holding.
+pub use race_core::{RaceStatsSnapshot, SourceLeadSamples, SourceStatsSnapshot, decode_lead};
 pub use retransmit::{RetransmitSnapshot, ShredRetransmitter};
 pub use solana_slipstream_decoder::LatencyTracker;
 pub use tx_race::{TxRaceSnapshot, TxRaceSourceSnapshot, TxRaceTracker, TxRaceVerdict};

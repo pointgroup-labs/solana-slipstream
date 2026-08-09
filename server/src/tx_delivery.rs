@@ -371,7 +371,7 @@ mod tests {
         assert!(c.deliver(0, &sig, 5, 1_000, other, Bytes::new()));
 
         let snap = race.snapshot();
-        assert_eq!(snap.tracked_txs, 0, "out-of-scope tx must not be tracked");
+        assert_eq!(snap.tracked, 0, "out-of-scope tx must not be tracked");
         assert_eq!(snap.sources[0].first, 0);
     }
 

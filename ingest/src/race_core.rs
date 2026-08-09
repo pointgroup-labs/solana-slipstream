@@ -102,16 +102,53 @@ struct Stats {
     rejected_slots: AtomicU64,
 }
 
+/// The per-source counters every race arm has, whatever it races over.
+///
+/// An arm's own snapshot type embeds this and derefs to it rather than
+/// re-declaring the fields, so a counter added here reaches every arm with no
+/// per-arm edit. That is not hypothetical tidiness: while the arms hand-copied
+/// these fields, `rejected_slots` was collected by the core and surfaced by
+/// neither, so a source feeding bad slot headers had its packets silently
+/// re-slotted with no operator signal.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SourceStatsSnapshot {
+    /// Wins, including walkovers. `first - uncontested` is the head-to-head
+    /// number; `first` alone says almost nothing until the walkovers come off.
     pub first: u64,
     pub duplicate: u64,
+    /// Wins no other source ever presented a copy for.
     pub uncontested: u64,
+    /// Losses where this source's own `arrival_ns` was *earlier* than the
+    /// winner's — races the wall clock says it should have won.
     pub earlier_but_lost: u64,
     pub earlier_but_lost_mean_us: u64,
+    /// Excludes inversions rather than clamping them to zero, so it stays
+    /// comparable across sources.
     pub duplicate_delta_mean_us: u64,
     pub duplicate_delta_max_us: u64,
+    /// Slots this source reported that failed the sanity bounds and were pinned
+    /// to the watermark. Non-zero means a source is feeding bad slot headers.
     pub rejected_slots: u64,
+}
+
+/// The race-wide counters every arm has, as opposed to the per-source
+/// [`SourceStatsSnapshot`]. Together these two are the entire shared surface.
+///
+/// Arm-specific interpretation of a field belongs on the arm's own snapshot
+/// type — `cross_slot_repeats` means something different to a race keyed on
+/// `(slot, index)` than to one keyed on a bare signature.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RaceStatsSnapshot {
+    /// Keys currently held for dedup, summed across every shard.
+    pub tracked: usize,
+    pub highest_slot: u64,
+    /// The same key presented from two different slots — see
+    /// [`FirstArrivalRace::cross_slot_repeats`].
+    pub cross_slot_repeats: u64,
+    /// Times a shard hit its entry cap and was cleared wholesale, i.e. dedup was
+    /// dropped for a window. Non-zero invalidates every `first`/`duplicate`
+    /// number beside it — a suppressed copy may simply have been forgotten.
+    pub capacity_evictions: u64,
 }
 
 /// Per-(shard, source) capacity of each lead-sample ring. 64 shards x N sources
@@ -509,6 +546,20 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
                 .unwrap_or(0),
             duplicate_delta_max_us: s.duplicate_delta_max_us.load(Ordering::Relaxed),
             rejected_slots: s.rejected_slots.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The race-wide counters in one call.
+    ///
+    /// Not a consistent point-in-time view — the counters are Relaxed atomics
+    /// that move independently, exactly as they did when each was read through
+    /// its own accessor. What it buys is that an arm cannot forget one.
+    pub fn stats(&self) -> RaceStatsSnapshot {
+        RaceStatsSnapshot {
+            tracked: self.tracked(),
+            highest_slot: self.highest_slot(),
+            cross_slot_repeats: self.cross_slot_repeats(),
+            capacity_evictions: self.capacity_evictions(),
         }
     }
 

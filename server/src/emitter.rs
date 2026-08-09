@@ -185,7 +185,7 @@ mod tests {
 
         let snap = race.snapshot();
         // Only the in-scope signature reached the race: one tracked, one `first`.
-        assert_eq!(snap.tracked_txs, 1, "out-of-scope tx must not be tracked");
+        assert_eq!(snap.tracked, 1, "out-of-scope tx must not be tracked");
         assert_eq!(
             snap.sources[SRC_SLIPSTREAM].first, 1,
             "race must count only filter-matching transactions"
