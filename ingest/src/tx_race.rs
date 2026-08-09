@@ -27,8 +27,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::race_core::{
-    FirstArrivalRace, Outcome, RaceKey, RaceStatsSnapshot, SHARDS, SourceLeadSamples,
-    SourceStatsSnapshot,
+    FirstArrivalRace, Outcome, RaceKey, RaceStatsSnapshot, SHARDS, SourceId, SourceLeadSamples,
+    SourceRoster, SourceStatsSnapshot,
 };
 
 /// A 64-byte transaction signature. `Copy`, so it lives inline in the map.
@@ -79,11 +79,22 @@ pub struct TxRaceTracker {
 }
 
 impl TxRaceTracker {
-    pub fn new(num_sources: usize, slot_retention: u64) -> Self {
+    pub fn new(roster: SourceRoster, slot_retention: u64) -> Self {
         Self {
-            race: FirstArrivalRace::new_tracking_leads(num_sources, slot_retention),
+            race: FirstArrivalRace::new_tracking_leads(roster, slot_retention),
             malformed_signatures: AtomicU64::new(0),
         }
+    }
+
+    /// The competitors this race was built over — their ids and their labels.
+    pub fn roster(&self) -> &SourceRoster {
+        self.race.roster()
+    }
+
+    /// The competitor racing at `index`, or `None` if the roster has no such
+    /// slot. The only route from a positional index to a [`SourceId`].
+    pub fn source(&self, index: usize) -> Option<SourceId> {
+        self.race.roster().id_at(index)
     }
 
     /// Race one copy of a transaction.
@@ -97,7 +108,7 @@ impl TxRaceTracker {
     #[inline]
     pub fn gate(
         &self,
-        source_id: usize,
+        source_id: SourceId,
         signature: &[u8],
         slot: u64,
         arrival_ns: u64,
@@ -144,9 +155,12 @@ impl TxRaceTracker {
     }
 
     pub fn snapshot(&self) -> TxRaceSnapshot {
-        let sources = (0..self.race.num_sources())
+        let roster = self.race.roster();
+        let sources = roster
+            .ids()
             .map(|source_id| TxRaceSourceSnapshot {
                 source_id,
+                name: roster.name(source_id).to_string(),
                 stats: self.race.source_stats(source_id),
             })
             .collect();
@@ -190,7 +204,10 @@ impl std::ops::Deref for TxRaceSnapshot {
 /// none of its own, because a signature carries no payload to compare.
 #[derive(Debug, Clone)]
 pub struct TxRaceSourceSnapshot {
-    pub source_id: usize,
+    pub source_id: SourceId,
+    /// The roster label. Carried here so a reporter needs no parallel name
+    /// vector — see [`RaceSourceSnapshot::name`](crate::race::RaceSourceSnapshot).
+    pub name: String,
     stats: SourceStatsSnapshot,
 }
 
@@ -206,16 +223,28 @@ impl std::ops::Deref for TxRaceSourceSnapshot {
 mod tests {
     use super::*;
 
+    /// See the equivalent in [`crate::race`]: ids come from the roster, never
+    /// from a literal.
+    fn src(race: &TxRaceTracker, i: usize) -> SourceId {
+        race.source(i).expect("roster has this slot")
+    }
+
     fn sig(byte: u8) -> [u8; 64] {
         [byte; 64]
     }
 
     #[test]
     fn first_source_wins_and_later_copy_is_dropped() {
-        let race = TxRaceTracker::new(2, 32);
+        let race = TxRaceTracker::new(SourceRoster::numbered(2), 32);
         let s = sig(7);
-        assert_eq!(race.gate(0, &s, 10, 1_000), TxRaceVerdict::Deliver);
-        assert_eq!(race.gate(1, &s, 10, 6_000), TxRaceVerdict::Suppress);
+        assert_eq!(
+            race.gate(src(&race, 0), &s, 10, 1_000),
+            TxRaceVerdict::Deliver
+        );
+        assert_eq!(
+            race.gate(src(&race, 1), &s, 10, 6_000),
+            TxRaceVerdict::Suppress
+        );
 
         let snap = race.snapshot();
         assert_eq!(snap.sources[0].first, 1);
@@ -227,9 +256,15 @@ mod tests {
 
     #[test]
     fn distinct_signatures_are_independent() {
-        let race = TxRaceTracker::new(2, 32);
-        assert_eq!(race.gate(0, &sig(1), 10, 1_000), TxRaceVerdict::Deliver);
-        assert_eq!(race.gate(1, &sig(2), 10, 1_000), TxRaceVerdict::Deliver);
+        let race = TxRaceTracker::new(SourceRoster::numbered(2), 32);
+        assert_eq!(
+            race.gate(src(&race, 0), &sig(1), 10, 1_000),
+            TxRaceVerdict::Deliver
+        );
+        assert_eq!(
+            race.gate(src(&race, 1), &sig(2), 10, 1_000),
+            TxRaceVerdict::Deliver
+        );
 
         let snap = race.snapshot();
         assert_eq!(snap.sources[0].first, 1);
@@ -240,12 +275,21 @@ mod tests {
 
     #[test]
     fn old_slots_are_evicted() {
-        let race = TxRaceTracker::new(1, 2);
+        let race = TxRaceTracker::new(SourceRoster::numbered(1), 2);
         // slot 10 recorded, then slot 13 advances highest past retention, so the
         // slot-10 signature is evicted and its re-arrival counts as a fresh win.
-        assert_eq!(race.gate(0, &sig(1), 10, 1_000), TxRaceVerdict::Deliver);
-        assert_eq!(race.gate(0, &sig(2), 13, 2_000), TxRaceVerdict::Deliver);
-        assert_eq!(race.gate(0, &sig(1), 10, 3_000), TxRaceVerdict::Deliver);
+        assert_eq!(
+            race.gate(src(&race, 0), &sig(1), 10, 1_000),
+            TxRaceVerdict::Deliver
+        );
+        assert_eq!(
+            race.gate(src(&race, 0), &sig(2), 13, 2_000),
+            TxRaceVerdict::Deliver
+        );
+        assert_eq!(
+            race.gate(src(&race, 0), &sig(1), 10, 3_000),
+            TxRaceVerdict::Deliver
+        );
 
         let snap = race.snapshot();
         assert_eq!(snap.sources[0].first, 3);
@@ -253,39 +297,53 @@ mod tests {
     }
 
     #[test]
-    fn source_id_is_clamped() {
-        let race = TxRaceTracker::new(2, 32);
-        // An out-of-range source_id must not panic; it clamps to the last slot.
-        assert_eq!(race.gate(9, &sig(1), 10, 1_000), TxRaceVerdict::Deliver);
-        assert_eq!(race.snapshot().sources[1].first, 1);
+    fn an_out_of_range_source_index_is_refused_not_folded_onto_a_real_one() {
+        let race = TxRaceTracker::new(SourceRoster::numbered(2), 32);
+        // Replaces `source_id_is_clamped`, which pinned the old behaviour: an
+        // out-of-range id was silently clamped to the last slot, so a caller
+        // with a wrong id credited a *real* competitor's counters and the
+        // metrics stayed plausible. The index is now rejected at the only place
+        // that turns one into a `SourceId`, and there is no other route in.
+        assert!(race.source(9).is_none());
+        assert!(race.source(2).is_none(), "roster of 2 ends at index 1");
+        assert!(race.source(1).is_some());
     }
 
     #[test]
     fn malformed_signature_is_rejected_not_forwarded() {
-        let race = TxRaceTracker::new(1, 32);
+        let race = TxRaceTracker::new(SourceRoster::numbered(1), 32);
         let short = [1u8; 32];
-        assert_eq!(race.gate(0, &short, 10, 1_000), TxRaceVerdict::Suppress);
+        assert_eq!(
+            race.gate(src(&race, 0), &short, 10, 1_000),
+            TxRaceVerdict::Suppress
+        );
         assert_eq!(race.snapshot().tracked, 0);
         assert_eq!(race.snapshot().malformed_signatures, 1);
     }
 
     #[test]
     fn a_win_that_never_delivered_lets_the_next_source_deliver() {
-        let race = TxRaceTracker::new(2, 32);
+        let race = TxRaceTracker::new(SourceRoster::numbered(2), 32);
         let s = sig(7);
         // src0 wins and claims delivery, then its send reaches nobody, so it
         // gives the claim back. Only an explicit release reopens the entry now —
         // merely "has not confirmed yet" no longer does, which is what closed the
         // double-delivery window.
-        assert_eq!(race.gate(0, &s, 10, 1_000), TxRaceVerdict::Deliver);
         assert_eq!(
-            race.gate(1, &s, 10, 2_000),
+            race.gate(src(&race, 0), &s, 10, 1_000),
+            TxRaceVerdict::Deliver
+        );
+        assert_eq!(
+            race.gate(src(&race, 1), &s, 10, 2_000),
             TxRaceVerdict::Suppress,
             "before the release the claim is held, so no competitor may take it"
         );
         race.release_claim(&s);
         // src1's copy is still a duplicate for stats, but it may now deliver.
-        assert_eq!(race.gate(1, &s, 10, 2_000), TxRaceVerdict::Deliver);
+        assert_eq!(
+            race.gate(src(&race, 1), &s, 10, 2_000),
+            TxRaceVerdict::Deliver
+        );
         assert_eq!(
             race.snapshot().sources[1].duplicate,
             2,
@@ -296,20 +354,32 @@ mod tests {
 
     #[test]
     fn a_delivered_win_suppresses_every_later_copy() {
-        let race = TxRaceTracker::new(2, 32);
+        let race = TxRaceTracker::new(SourceRoster::numbered(2), 32);
         let s = sig(7);
-        assert_eq!(race.gate(0, &s, 10, 1_000), TxRaceVerdict::Deliver);
-        assert_eq!(race.gate(1, &s, 10, 2_000), TxRaceVerdict::Suppress);
+        assert_eq!(
+            race.gate(src(&race, 0), &s, 10, 1_000),
+            TxRaceVerdict::Deliver
+        );
+        assert_eq!(
+            race.gate(src(&race, 1), &s, 10, 2_000),
+            TxRaceVerdict::Suppress
+        );
     }
 
     #[test]
     fn an_earlier_stamp_that_lost_is_counted_not_hidden() {
-        let race = TxRaceTracker::new(2, 32);
+        let race = TxRaceTracker::new(SourceRoster::numbered(2), 32);
         let s = sig(7);
         // src1 reaches the gate first but was stamped 3ms LATER on the wire.
-        assert_eq!(race.gate(1, &s, 10, 5_000_000), TxRaceVerdict::Deliver);
+        assert_eq!(
+            race.gate(src(&race, 1), &s, 10, 5_000_000),
+            TxRaceVerdict::Deliver
+        );
         // src0 was stamped earlier and still lost.
-        assert_eq!(race.gate(0, &s, 10, 2_000_000), TxRaceVerdict::Suppress);
+        assert_eq!(
+            race.gate(src(&race, 0), &s, 10, 2_000_000),
+            TxRaceVerdict::Suppress
+        );
 
         let snap = race.snapshot();
         assert_eq!(snap.sources[0].earlier_but_lost, 1);
@@ -320,14 +390,14 @@ mod tests {
 
     #[test]
     fn an_implausible_slot_is_rejected_and_does_not_move_the_window() {
-        let race = TxRaceTracker::new(2, 32);
+        let race = TxRaceTracker::new(SourceRoster::numbered(2), 32);
         assert_eq!(
-            race.gate(0, &sig(1), 300_000_000, 1_000),
+            race.gate(src(&race, 0), &sig(1), 300_000_000, 1_000),
             TxRaceVerdict::Deliver
         );
         // A garbage slot must neither be tracked nor poison the watermark.
         assert_eq!(
-            race.gate(1, &sig(2), u64::MAX, 2_000),
+            race.gate(src(&race, 1), &sig(2), u64::MAX, 2_000),
             TxRaceVerdict::Deliver
         );
         assert_eq!(race.snapshot().sources[1].rejected_slots, 1);
@@ -340,13 +410,16 @@ mod tests {
     /// see whether keying on the signature alone costs anything real.
     #[test]
     fn a_repeat_from_a_later_slot_is_counted_separately() {
-        let race = TxRaceTracker::new(2, 64);
+        let race = TxRaceTracker::new(SourceRoster::numbered(2), 64);
         let s = sig(7);
-        assert_eq!(race.gate(0, &s, 300_000_000, 1_000), TxRaceVerdict::Deliver);
+        assert_eq!(
+            race.gate(src(&race, 0), &s, 300_000_000, 1_000),
+            TxRaceVerdict::Deliver
+        );
 
         // Same source, same signature, later slot — a re-inclusion, not a race loss.
         assert_eq!(
-            race.gate(0, &s, 300_000_005, 9_000),
+            race.gate(src(&race, 0), &s, 300_000_005, 9_000),
             TxRaceVerdict::Suppress
         );
 
@@ -361,11 +434,14 @@ mod tests {
     /// The ordinary case must not be miscounted as a cross-slot repeat.
     #[test]
     fn a_same_slot_competitor_copy_is_not_a_cross_slot_repeat() {
-        let race = TxRaceTracker::new(2, 64);
+        let race = TxRaceTracker::new(SourceRoster::numbered(2), 64);
         let s = sig(7);
-        assert_eq!(race.gate(0, &s, 300_000_000, 1_000), TxRaceVerdict::Deliver);
         assert_eq!(
-            race.gate(1, &s, 300_000_000, 2_000),
+            race.gate(src(&race, 0), &s, 300_000_000, 1_000),
+            TxRaceVerdict::Deliver
+        );
+        assert_eq!(
+            race.gate(src(&race, 1), &s, 300_000_000, 2_000),
             TxRaceVerdict::Suppress
         );
         assert_eq!(race.snapshot().cross_slot_repeats, 0);
@@ -376,11 +452,20 @@ mod tests {
     /// offered, and reads as a ~100 % win rate that means nothing.
     #[test]
     fn an_uncontested_win_is_separated_from_a_contested_one() {
-        let race = TxRaceTracker::new(2, 32);
-        assert_eq!(race.gate(0, &sig(1), 10, 1_000), TxRaceVerdict::Deliver);
-        assert_eq!(race.gate(0, &sig(2), 10, 1_000), TxRaceVerdict::Deliver);
+        let race = TxRaceTracker::new(SourceRoster::numbered(2), 32);
+        assert_eq!(
+            race.gate(src(&race, 0), &sig(1), 10, 1_000),
+            TxRaceVerdict::Deliver
+        );
+        assert_eq!(
+            race.gate(src(&race, 0), &sig(2), 10, 1_000),
+            TxRaceVerdict::Deliver
+        );
         // Only sig(1) is ever contested.
-        assert_eq!(race.gate(1, &sig(1), 10, 2_000), TxRaceVerdict::Suppress);
+        assert_eq!(
+            race.gate(src(&race, 1), &sig(1), 10, 2_000),
+            TxRaceVerdict::Suppress
+        );
 
         let snap = race.snapshot();
         assert_eq!(snap.sources[0].first, 2);
@@ -403,23 +488,24 @@ mod tests {
         };
 
         const ROUNDS: usize = 5_000;
-        let race = Arc::new(TxRaceTracker::new(2, 64));
+        let race = Arc::new(TxRaceTracker::new(SourceRoster::numbered(2), 64));
         // Both threads meet at the barrier before each signature, so the two
         // `gate` calls land as close together as the scheduler allows.
         let barrier = Arc::new(Barrier::new(2));
         let delivered = Arc::new(AtomicUsize::new(0));
 
         let handles: Vec<_> = (0..2)
-            .map(|src| {
+            .map(|slot| {
                 let race = Arc::clone(&race);
                 let barrier = Arc::clone(&barrier);
                 let delivered = Arc::clone(&delivered);
+                let src = race.source(slot).expect("roster has this slot");
                 std::thread::spawn(move || {
                     for round in 0..ROUNDS {
                         let mut s = [0u8; 64];
                         s[..8].copy_from_slice(&(round as u64).to_le_bytes());
                         barrier.wait();
-                        if race.gate(src, &s, 300_000_000, 1_000 + src as u64)
+                        if race.gate(src, &s, 300_000_000, 1_000 + slot as u64)
                             == TxRaceVerdict::Deliver
                         {
                             delivered.fetch_add(1, AtomicOrdering::Relaxed);

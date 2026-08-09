@@ -22,7 +22,8 @@ use log::{debug, error, info, trace};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::{
-    listener_metrics::ListenerMetrics, race::ShredRaceTracker, retransmit::ShredRetransmitter,
+    listener_metrics::ListenerMetrics, race::ShredRaceTracker, race_core::SourceId,
+    retransmit::ShredRetransmitter,
 };
 use solana_slipstream_decoder::parallel::{WorkerRequest, WorkerRouting, route_to_workers};
 
@@ -110,11 +111,15 @@ pub struct ListenerConfig {
     /// True when this listener receives only raw shreds. Skips gateway batch
     /// detection in worker routing and decode.
     pub raw_shreds_only: bool,
-    /// Source index for optional multi-source racing metrics.
-    pub source_id: usize,
-    /// Optional shared first-arrival deduper. Share one tracker across listeners
-    /// that race the same shred feed; leave `None` for current pass-through mode.
-    pub race: Option<Arc<ShredRaceTracker>>,
+    /// Optional shared first-arrival deduper, paired with this listener's slot
+    /// in it. Share one tracker across listeners that race the same shred feed;
+    /// leave `None` for pass-through mode.
+    ///
+    /// The id travels with the tracker rather than sitting in its own field
+    /// because it is only meaningful against that tracker's roster. As two
+    /// independent fields a listener could carry an index for a race it was
+    /// never entered in, which is precisely the drift `SourceId` exists to stop.
+    pub race: Option<(Arc<ShredRaceTracker>, SourceId)>,
     /// Optional mirror of the deduplicated stream into a co-located validator's
     /// TVU. Share one across all listeners. Only meaningful together with
     /// `race`: without it each source offers its own copy of every shred.
@@ -134,7 +139,6 @@ impl Default for ListenerConfig {
             multicast_iface: None,
             bind_device: None,
             raw_shreds_only: false,
-            source_id: 0,
             race: None,
             retransmit: None,
         }
@@ -150,9 +154,8 @@ pub struct ShredListener {
 struct ReceiverSettings {
     batch_size: usize,
     batch_timeout: Duration,
-    source_id: usize,
     raw_shreds_only: bool,
-    race: Option<Arc<ShredRaceTracker>>,
+    race: Option<(Arc<ShredRaceTracker>, SourceId)>,
     retransmit: Option<Arc<ShredRetransmitter>>,
 }
 
@@ -192,7 +195,6 @@ impl ShredListener {
             let settings = ReceiverSettings {
                 batch_size: config.batch_size,
                 batch_timeout: config.batch_timeout,
-                source_id: config.source_id,
                 raw_shreds_only: config.raw_shreds_only,
                 race: config.race.clone(),
                 retransmit: config.retransmit.clone(),
@@ -377,7 +379,7 @@ fn receiver_loop_single(
                 if settings
                     .race
                     .as_ref()
-                    .is_some_and(|race| !race.should_forward(settings.source_id, &packet, arrival))
+                    .is_some_and(|(race, id)| !race.should_forward(*id, &packet, arrival))
                 {
                     continue;
                 }
@@ -665,7 +667,7 @@ fn receiver_loop_mmsg(
             if settings
                 .race
                 .as_ref()
-                .is_some_and(|race| !race.should_forward(settings.source_id, &packet, arrival))
+                .is_some_and(|(race, id)| !race.should_forward(*id, &packet, arrival))
             {
                 continue;
             }

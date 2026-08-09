@@ -10,7 +10,7 @@
 //!
 //! This module owns the provider-neutral machinery shared by every tx-ready
 //! source:
-//! - [`SRC_SLIPSTREAM`] — the aggregate shred pipeline's fixed race index 0.
+//! - [`tx_race_roster`] — the competitors, and the only place ids are minted.
 //! - [`TxSourceCtx`] — the shared handles every source needs.
 //! - [`forward`] — the "won the race → deliver" tail every source ends with.
 //! - [`unix_now_ns`] — the one clock all sources stamp arrivals with.
@@ -30,14 +30,46 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, ResolvedAccounts};
 use crate::tx_delivery::{AccountKeys, TxDelivery, TxSink};
+use solana_slipstream_ingest::{SourceId, SourceRoster};
 
 use config::TxReadySourceConfig;
 use shreder::ShrederSource;
 
-/// The aggregate slipstream shred pipeline's fixed index in the
-/// [`TxRaceTracker`](solana_slipstream_ingest::TxRaceTracker), used from `GrpcEmitter::emit`. Configured tx-ready sources
-/// occupy indices `1, 2, …` assigned by the source factory.
-pub const SRC_SLIPSTREAM: usize = 0;
+/// The tx race's competitors: slot 0 is the aggregate slipstream shred pipeline,
+/// then one slot per enabled tx-ready source in config order.
+///
+/// Returns the roster together with the ids it minted, because those ids are the
+/// only way to enter the race. Built from config alone — before any source
+/// exists — since the tracker must be sized before the sources are constructed
+/// (they clone a ctx holding it).
+///
+/// This replaces four separate derivations of the same fact: `1 + enabled.len()`
+/// at the tracker, `idx + 1` in the factory below, a `SRC_SLIPSTREAM` constant
+/// in this module, and a parallel `Vec<String>` of column names in `main`. Each
+/// carried a comment asserting it agreed with the others; nothing checked.
+pub fn tx_race_roster(enabled: &[&TxReadySourceConfig]) -> TxRaceRoster {
+    let mut roster = SourceRoster::new();
+    let shred = roster.add("slipstream");
+    let tx_ready = (0..enabled.len())
+        .map(|idx| roster.add(source_name(enabled, idx)))
+        .collect();
+    TxRaceRoster {
+        roster,
+        shred,
+        tx_ready,
+    }
+}
+
+/// Output of [`tx_race_roster`]: the roster to size the tracker with, plus the
+/// ids to hand the producers.
+pub struct TxRaceRoster {
+    /// Hand this to [`TxRaceTracker::new`](solana_slipstream_ingest::TxRaceTracker::new).
+    pub roster: SourceRoster,
+    /// The shred pipeline's id, for the decoder-side emitter.
+    pub shred: SourceId,
+    /// One id per enabled tx-ready source, in the same order as `enabled`.
+    pub tx_ready: Vec<SourceId>,
+}
 
 /// A pluggable source of already-decoded ("tx-ready") transactions.
 ///
@@ -102,7 +134,7 @@ impl<S: TxSink> TxSourceCtx<S> {
     /// branch on correctly.
     pub fn forward<K: AccountKeys>(
         &self,
-        src_id: usize,
+        src_id: SourceId,
         signature: &Bytes,
         slot: u64,
         observed_ns: u64,
@@ -171,13 +203,15 @@ pub fn build_tx_ready_sources<S: TxSink>(
     enabled: &[&TxReadySourceConfig],
     accounts: &ResolvedAccounts,
     ctx: &TxSourceCtx<S>,
+    ids: &[SourceId],
 ) -> anyhow::Result<Vec<Box<dyn TxReadySource>>> {
+    debug_assert_eq!(ids.len(), enabled.len(), "one race id per enabled source");
     let mut sources: Vec<Box<dyn TxReadySource>> = Vec::with_capacity(enabled.len());
 
     for (idx, entry) in enabled.iter().enumerate() {
-        // Index is 1-based: slot 0 is the shred pipeline. Derived from the same
-        // slice the tracker width came from, so the two cannot drift.
-        let src_id = idx + 1;
+        // The id was minted by `tx_race_roster` from this same slice, so it is a
+        // slot the tracker actually has. Nothing here recomputes an index.
+        let src_id = ids[idx];
         let name = source_name(enabled, idx);
         match entry {
             TxReadySourceConfig::Shreder(cfg) => {
@@ -253,20 +287,20 @@ fn source_name(enabled: &[&TxReadySourceConfig], idx: usize) -> String {
     format!("{kind}-{ordinal}")
 }
 
-/// The TX_RACE column names, in `source_id` order: index 0 is always
-/// `"slipstream"` (the shred pipeline), then each tx-ready source's
-/// [`TxReadySource::name`]. This is the single mapping the metrics printer uses
-/// to label race columns, derived straight from the built sources so it can
-/// never drift from the race indices.
-pub fn race_source_names(sources: &[Box<dyn TxReadySource>]) -> Vec<String> {
-    std::iter::once("slipstream".to_string())
-        .chain(sources.iter().map(|s| s.name().to_string()))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The metrics column names in id order — what the old `race_source_names`
+    /// returned, now read off the same roster that mints the ids, so the two
+    /// cannot disagree.
+    fn names(enabled: &[&TxReadySourceConfig]) -> Vec<String> {
+        let ids = tx_race_roster(enabled);
+        ids.roster
+            .ids()
+            .map(|id| ids.roster.name(id).to_string())
+            .collect()
+    }
     use std::sync::Arc;
 
     use tokio::sync::broadcast;
@@ -314,25 +348,30 @@ mod tests {
     }
 
     /// The tracker width and the assigned race indices now come from one
-    /// traversal. If they ever disagreed, `observe` would silently clamp the id
-    /// and two sources would merge into one stats bucket — wrong numbers, no
-    /// error. Pin them together.
+    /// traversal, and the roster is the single place that turns that traversal
+    /// into ids. Pin that the tracker's width, the ids handed to the factory and
+    /// the metrics columns all come out of it agreeing.
     #[test]
-    fn every_assigned_src_id_fits_the_tracker_width() {
+    fn the_roster_sizes_the_race_and_mints_every_id_the_factory_uses() {
         let config = config_with_sources(&[true, false, true]);
         let enabled = enabled_tx_ready(&config);
-        let width = 1 + enabled.len();
         let accounts = config.resolve_account_include().expect("valid");
-        let sources = build_tx_ready_sources(&enabled, &accounts, &test_ctx()).expect("valid");
+        let ids = tx_race_roster(&enabled);
+        let sources =
+            build_tx_ready_sources(&enabled, &accounts, &test_ctx(), &ids.tx_ready).expect("valid");
 
-        assert_eq!(width, 3, "one shred slot plus the two enabled entries");
-        assert_eq!(sources.len(), width - 1);
-        for i in 0..sources.len() {
-            assert!(
-                i + 1 < width,
-                "src_id {} exceeds tracker width {width}",
-                i + 1
-            );
+        assert_eq!(
+            ids.roster.len(),
+            3,
+            "one shred slot plus the two enabled entries"
+        );
+        assert_eq!(sources.len(), ids.tx_ready.len());
+        assert_eq!(ids.shred.index(), 0, "the shred pipeline holds slot 0");
+        // Every id the factory was given is a slot the roster actually has —
+        // which used to be an assertion about `idx + 1 < width` over two
+        // independently computed numbers.
+        for id in &ids.tx_ready {
+            assert_eq!(ids.roster.id_at(id.index()), Some(*id));
         }
     }
 
@@ -342,8 +381,14 @@ mod tests {
         let config = config_with_sources(&[true, true]);
         let enabled = enabled_tx_ready(&config);
         let accounts = config.resolve_account_include().expect("valid");
-        let sources = build_tx_ready_sources(&enabled, &accounts, &test_ctx()).expect("valid");
-        let names = race_source_names(&sources);
+        let _sources = build_tx_ready_sources(
+            &enabled,
+            &accounts,
+            &test_ctx(),
+            &tx_race_roster(&enabled).tx_ready,
+        )
+        .expect("valid");
+        let names = names(&enabled);
 
         assert_eq!(names[0], "slipstream");
         assert_ne!(names[1], names[2], "columns must be distinguishable");
@@ -356,8 +401,14 @@ mod tests {
         let config = config_with_sources(&[true]);
         let enabled = enabled_tx_ready(&config);
         let accounts = config.resolve_account_include().expect("valid");
-        let sources = build_tx_ready_sources(&enabled, &accounts, &test_ctx()).expect("valid");
-        assert_eq!(race_source_names(&sources)[1], "shreder");
+        let _sources = build_tx_ready_sources(
+            &enabled,
+            &accounts,
+            &test_ctx(),
+            &tx_race_roster(&enabled).tx_ready,
+        )
+        .expect("valid");
+        assert_eq!(names(&enabled)[1], "shreder");
     }
 
     /// A disabled entry must not consume an ordinal, or the columns shift the
@@ -368,8 +419,14 @@ mod tests {
         let enabled = enabled_tx_ready(&config);
         assert_eq!(enabled.len(), 1);
         let accounts = config.resolve_account_include().expect("valid");
-        let sources = build_tx_ready_sources(&enabled, &accounts, &test_ctx()).expect("valid");
-        assert_eq!(race_source_names(&sources), vec!["slipstream", "shreder"]);
+        let _sources = build_tx_ready_sources(
+            &enabled,
+            &accounts,
+            &test_ctx(),
+            &tx_race_roster(&enabled).tx_ready,
+        )
+        .expect("valid");
+        assert_eq!(names(&enabled), vec!["slipstream", "shreder"]);
     }
 
     /// An enabled source that would subscribe to nothing is a configuration
@@ -382,7 +439,15 @@ mod tests {
         let accounts = config
             .resolve_account_include()
             .expect("empty is still valid");
-        assert!(build_tx_ready_sources(&enabled, &accounts, &test_ctx()).is_err());
+        assert!(
+            build_tx_ready_sources(
+                &enabled,
+                &accounts,
+                &test_ctx(),
+                &tx_race_roster(&enabled).tx_ready
+            )
+            .is_err()
+        );
     }
 
     /// Same empty list, opposite verdict: under `subscribe_all` the operator
@@ -397,8 +462,13 @@ mod tests {
 
         let enabled = enabled_tx_ready(&config);
         let accounts = config.resolve_account_include().expect("valid");
-        let sources = build_tx_ready_sources(&enabled, &accounts, &test_ctx())
-            .expect("subscribe_all states the empty filter");
-        assert_eq!(race_source_names(&sources), vec!["slipstream", "shreder"]);
+        let _sources = build_tx_ready_sources(
+            &enabled,
+            &accounts,
+            &test_ctx(),
+            &tx_race_roster(&enabled).tx_ready,
+        )
+        .expect("subscribe_all states the empty filter");
+        assert_eq!(names(&enabled), vec!["slipstream", "shreder"]);
     }
 }

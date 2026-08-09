@@ -25,7 +25,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use tokio::sync::broadcast;
 
-use solana_slipstream_ingest::{TxRaceTracker, TxRaceVerdict};
+use solana_slipstream_ingest::{SourceId, TxRaceTracker, TxRaceVerdict};
 
 use crate::filter_registry::FilterRegistry;
 use crate::proto::Transaction;
@@ -124,7 +124,7 @@ pub trait TxSink: Send + Sync + 'static {
     /// hands the race claim back so a competitor's copy may still deliver it.
     fn publish<K: AccountKeys>(
         &self,
-        src_id: usize,
+        src_id: SourceId,
         signature: &Bytes,
         slot: u64,
         observed_ns: u64,
@@ -157,7 +157,7 @@ impl<S: TxSink> TxDelivery<S> {
     #[inline]
     pub fn deliver<K: AccountKeys>(
         &self,
-        src_id: usize,
+        src_id: SourceId,
         signature: &Bytes,
         slot: u64,
         observed_ns: u64,
@@ -235,7 +235,7 @@ impl TxSink for ServerSink {
     #[inline]
     fn publish<K: AccountKeys>(
         &self,
-        _src_id: usize,
+        _src_id: SourceId,
         signature: &Bytes,
         slot: u64,
         observed_ns: u64,
@@ -270,6 +270,13 @@ pub(crate) type DeliveryCtx = TxDelivery<ServerSink>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solana_slipstream_ingest::SourceRoster;
+
+    /// The race's own id for positional competitor `i`. A `SourceId` is mintable
+    /// only by the roster that sized the race, so tests ask the race for it.
+    fn src(race: &TxRaceTracker, i: usize) -> SourceId {
+        race.source(i).expect("roster has this slot")
+    }
     use crate::filter_registry::RegistrationGuard;
 
     /// The account key inside the configured race scope. A transaction carrying
@@ -320,18 +327,18 @@ mod tests {
     /// contract that used to live in two prose comments.
     #[test]
     fn both_paths_build_an_identical_transaction() {
-        let race = Arc::new(TxRaceTracker::new(2, 32));
+        let race = Arc::new(TxRaceTracker::new(SourceRoster::numbered(2), 32));
         let sig = Bytes::from_static(&[7u8; 64]);
         let data = Bytes::from_static(&[9u8; 96]);
 
         let (a, mut rx_a, _g_a) = ctx(Some(Arc::clone(&race)));
-        assert!(a.deliver(0, &sig, 5, 1_000, keys(&KEY), data.clone()));
+        assert!(a.deliver(src(&race, 0), &sig, 5, 1_000, keys(&KEY), data.clone()));
         let from_shred = rx_a.try_recv().expect("shred path must deliver");
 
         // A second, independent race so the signature is fresh.
-        let race2 = Arc::new(TxRaceTracker::new(2, 32));
-        let (b, mut rx_b, _g_b) = ctx(Some(race2));
-        assert!(b.deliver(1, &sig, 5, 1_000, keys(&KEY), data.clone()));
+        let race2 = Arc::new(TxRaceTracker::new(SourceRoster::numbered(2), 32));
+        let (b, mut rx_b, _g_b) = ctx(Some(Arc::clone(&race2)));
+        assert!(b.deliver(src(&race2, 1), &sig, 5, 1_000, keys(&KEY), data.clone()));
         let from_shreder = rx_b.try_recv().expect("tx-ready path must deliver");
 
         assert_eq!(from_shred.signature, from_shreder.signature);
@@ -345,11 +352,11 @@ mod tests {
 
     #[test]
     fn a_losing_copy_is_not_delivered_twice() {
-        let race = Arc::new(TxRaceTracker::new(2, 32));
+        let race = Arc::new(TxRaceTracker::new(SourceRoster::numbered(2), 32));
         let sig = Bytes::from_static(&[7u8; 64]);
-        let (c, mut rx, _g) = ctx(Some(race));
-        assert!(c.deliver(0, &sig, 5, 1_000, in_scope(), Bytes::new()));
-        assert!(!c.deliver(1, &sig, 5, 2_000, in_scope(), Bytes::new()));
+        let (c, mut rx, _g) = ctx(Some(Arc::clone(&race)));
+        assert!(c.deliver(src(&race, 0), &sig, 5, 1_000, in_scope(), Bytes::new()));
+        assert!(!c.deliver(src(&race, 1), &sig, 5, 2_000, in_scope(), Bytes::new()));
         assert!(rx.try_recv().is_ok());
         assert!(
             rx.try_recv().is_err(),
@@ -363,12 +370,12 @@ mod tests {
     /// report on the whole firehose.
     #[test]
     fn an_out_of_scope_transaction_bypasses_the_race() {
-        let race = Arc::new(TxRaceTracker::new(2, 32));
+        let race = Arc::new(TxRaceTracker::new(SourceRoster::numbered(2), 32));
         let sig = Bytes::from_static(&[7u8; 64]);
         let other = keys(&OUT_OF_SCOPE);
         let (c, _rx, _g) = ctx(Some(Arc::clone(&race)));
 
-        assert!(c.deliver(0, &sig, 5, 1_000, other, Bytes::new()));
+        assert!(c.deliver(src(&race, 0), &sig, 5, 1_000, other, Bytes::new()));
 
         let snap = race.snapshot();
         assert_eq!(snap.tracked, 0, "out-of-scope tx must not be tracked");
@@ -380,14 +387,18 @@ mod tests {
     /// consumer exactly once.
     #[test]
     fn every_signature_is_delivered_exactly_once() {
-        let race = Arc::new(TxRaceTracker::new(2, 64));
+        let race = Arc::new(TxRaceTracker::new(SourceRoster::numbered(2), 64));
         let (ctx, mut rx, _g) = ctx(Some(Arc::clone(&race)));
 
         let sigs: Vec<Bytes> = (0u8..64).map(|i| Bytes::from(vec![i; 64])).collect();
 
         // Interleave the two sources in opposite orders over the same set.
         for (i, s) in sigs.iter().enumerate() {
-            let (a, b) = if i % 2 == 0 { (0, 1) } else { (1, 0) };
+            let (a, b) = if i % 2 == 0 {
+                (src(&race, 0), src(&race, 1))
+            } else {
+                (src(&race, 1), src(&race, 0))
+            };
             ctx.deliver(
                 a,
                 s,
@@ -451,7 +462,7 @@ mod tests {
 
         fn publish<K: AccountKeys>(
             &self,
-            _src_id: usize,
+            _src_id: SourceId,
             signature: &Bytes,
             _slot: u64,
             _observed_ns: u64,
@@ -477,7 +488,7 @@ mod tests {
     #[test]
     fn a_foreign_sink_gets_the_same_race_and_claim_protocol() {
         let sink = CollectingSink::new();
-        let race = Arc::new(TxRaceTracker::new(2, 32));
+        let race = Arc::new(TxRaceTracker::new(SourceRoster::numbered(2), 32));
         let delivery = TxDelivery {
             sink: Arc::clone(&sink),
             tx_race: Some(Arc::clone(&race)),
@@ -485,9 +496,9 @@ mod tests {
 
         // The race still suppresses the second copy of a signature.
         let sig = Bytes::from_static(&[7u8; 64]);
-        assert!(delivery.deliver(0, &sig, 5, 1_000, in_scope(), Bytes::new()));
+        assert!(delivery.deliver(src(&race, 0), &sig, 5, 1_000, in_scope(), Bytes::new()));
         assert!(
-            !delivery.deliver(1, &sig, 5, 2_000, in_scope(), Bytes::new()),
+            !delivery.deliver(src(&race, 1), &sig, 5, 2_000, in_scope(), Bytes::new()),
             "the losing copy must not reach the embedder"
         );
         assert_eq!(sink.taken(), vec![sig.clone()], "delivered exactly once");
@@ -497,11 +508,11 @@ mod tests {
         let orphan = Bytes::from_static(&[8u8; 64]);
         sink.accept
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        assert!(!delivery.deliver(0, &orphan, 5, 3_000, in_scope(), Bytes::new()));
+        assert!(!delivery.deliver(src(&race, 0), &orphan, 5, 3_000, in_scope(), Bytes::new()));
         sink.accept
             .store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(
-            delivery.deliver(1, &orphan, 5, 4_000, in_scope(), Bytes::new()),
+            delivery.deliver(src(&race, 1), &orphan, 5, 4_000, in_scope(), Bytes::new()),
             "the claim was released, so the competitor's copy may still deliver"
         );
         assert_eq!(sink.taken(), vec![sig, orphan]);

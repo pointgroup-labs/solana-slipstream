@@ -15,20 +15,26 @@ use solana_slipstream_decoder::parallel::Emitter;
 
 use crate::listener_metrics::LatencyTracker;
 use crate::tx_delivery::{DecodedKeys, DeliveryCtx};
-use crate::tx_source::SRC_SLIPSTREAM;
+use solana_slipstream_ingest::SourceId;
 
 pub struct GrpcEmitter {
     /// Filter, race and publish — shared verbatim with every tx-ready source, so
     /// the two producers cannot drift in what they put on the wire.
     delivery: DeliveryCtx,
+    /// This producer's slot in the tx race, minted by the same roster that sized
+    /// the tracker. Was a `SRC_SLIPSTREAM` constant imported from `tx_source` —
+    /// the decoder side reaching into the tx-ready module for its own identity,
+    /// and a number no type tied to the race it indexed.
+    source_id: SourceId,
     /// Owned per worker; drained on `MetricsRequest` via [`drain_latency`](Self::drain_latency).
     latency: LatencyTracker,
 }
 
 impl GrpcEmitter {
-    pub(crate) fn new(delivery: DeliveryCtx) -> Self {
+    pub(crate) fn new(delivery: DeliveryCtx, source_id: SourceId) -> Self {
         Self {
             delivery,
+            source_id,
             latency: LatencyTracker::new(),
         }
     }
@@ -43,7 +49,7 @@ impl Emitter for GrpcEmitter {
             // cloned: `Bytes::clone` is a refcount bump, not a copy, and the
             // keys are only materialized once the transaction has passed.
             self.delivery.deliver(
-                SRC_SLIPSTREAM,
+                self.source_id,
                 &tx.signature,
                 result.slot,
                 result.first_seen_ns,
@@ -86,6 +92,14 @@ impl Emitter for BenchEmitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solana_slipstream_ingest::SourceRoster;
+
+    /// A standalone shred-pipeline id for tests that build no race. `deliver`
+    /// ignores the id when `tx_race` is `None`, but the type still demands one —
+    /// which is the point: there is no id that belongs to no roster.
+    fn shred_id() -> SourceId {
+        SourceRoster::numbered(1).id_at(0).expect("slot 0 exists")
+    }
     use std::sync::Arc;
 
     use bytes::Bytes;
@@ -139,7 +153,7 @@ mod tests {
         let _guard = registry.register(Some(filter));
 
         let (ctx, mut rx) = delivery(registry, None);
-        let mut emitter = GrpcEmitter::new(ctx);
+        let mut emitter = GrpcEmitter::new(ctx, shred_id());
 
         emitter.emit(DecodeResult {
             slot: 5,
@@ -169,9 +183,9 @@ mod tests {
         filter.insert([7u8; 32]);
         let _guard = registry.register(Some(filter));
 
-        let race = Arc::new(TxRaceTracker::new(1, 50));
+        let race = Arc::new(TxRaceTracker::new(SourceRoster::numbered(1), 50));
         let (ctx, _rx) = delivery(registry, Some(Arc::clone(&race)));
-        let mut emitter = GrpcEmitter::new(ctx);
+        let mut emitter = GrpcEmitter::new(ctx, shred_id());
 
         // tx(1,7) matches the filter; tx(2,9) does not.
         emitter.emit(DecodeResult {
@@ -187,7 +201,7 @@ mod tests {
         // Only the in-scope signature reached the race: one tracked, one `first`.
         assert_eq!(snap.tracked, 1, "out-of-scope tx must not be tracked");
         assert_eq!(
-            snap.sources[SRC_SLIPSTREAM].first, 1,
+            snap.sources[0].first, 1,
             "race must count only filter-matching transactions"
         );
     }
@@ -198,7 +212,7 @@ mod tests {
         let _guard = registry.register(None);
 
         let (ctx, mut rx) = delivery(registry, None);
-        let mut emitter = GrpcEmitter::new(ctx);
+        let mut emitter = GrpcEmitter::new(ctx, shred_id());
 
         emitter.emit(DecodeResult {
             slot: 5,

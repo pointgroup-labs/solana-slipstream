@@ -38,6 +38,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Request, metadata::MetadataValue, transport::Endpoint};
 
 use crate::tx_delivery::{SpanKeys, TxSink};
+use solana_slipstream_ingest::SourceId;
 
 use solana_slipstream_proto::shreder_binary::{
     SubscribeBinaryTransactionsRequest, SubscribeBinaryTransactionsResponse,
@@ -76,7 +77,7 @@ pub struct ShrederSource<S: TxSink> {
     name: String,
     /// This source's index in the shared race, assigned by the source factory
     /// (the shred pipeline is fixed at [`SRC_SLIPSTREAM`](super::SRC_SLIPSTREAM)).
-    src_id: usize,
+    src_id: SourceId,
     config: ShrederConfig,
     /// The account list actually sent to the server, with inheritance already
     /// resolved by the factory: this source's own `account_include` if it set
@@ -94,7 +95,7 @@ impl<S: TxSink> ShrederSource<S> {
     /// inherited top-level list) — see [`super::build_tx_ready_sources`].
     pub fn new(
         name: String,
-        src_id: usize,
+        src_id: SourceId,
         config: ShrederConfig,
         account_include: Vec<String>,
         ctx: TxSourceCtx<S>,
@@ -430,6 +431,7 @@ mod tests {
         hash::Hash, instruction::Instruction, message::Message, pubkey::Pubkey,
         signature::Signature, transaction::Transaction, transaction::VersionedTransaction,
     };
+    use solana_slipstream_ingest::SourceRoster;
 
     use crate::tx_delivery::AccountKeys;
 
@@ -553,7 +555,13 @@ mod tests {
             max_backoff_ms: 10_000,
             connect_timeout_ms: 5_000,
         };
-        let source = ShrederSource::new("shreder".to_string(), 1, config, Vec::new(), ctx);
+        let source = ShrederSource::new(
+            "shreder".to_string(),
+            SourceRoster::numbered(2).id_at(1).expect("slot 1"),
+            config,
+            Vec::new(),
+            ctx,
+        );
         (source, rx, guard)
     }
 

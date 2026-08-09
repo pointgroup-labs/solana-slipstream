@@ -54,7 +54,7 @@ pub enum Outcome<X> {
     Duplicate {
         winner_extra: X,
         winner_arrival_ns: u64,
-        winner_src: usize,
+        winner_src: SourceId,
     },
 }
 
@@ -62,7 +62,7 @@ pub enum Outcome<X> {
 struct Arrival<X> {
     arrival_ns: u64,
     slot: u64,
-    src: usize,
+    src: SourceId,
     extra: X,
     /// Set by the first duplicate. Lets `uncontested` be derived without a
     /// second pass over the map.
@@ -100,6 +100,94 @@ struct Stats {
     duplicate_delta_max_us: AtomicU64,
     /// Slots rejected as implausible. Non-zero means a source is feeding garbage.
     rejected_slots: AtomicU64,
+}
+
+/// A competitor's slot in a race. Mintable only by the [`SourceRoster`] that
+/// sized that race, so an id always has a slot to land in.
+///
+/// It replaces a bare `usize` that every call site clamped into range. A clamp
+/// turns "this id is wrong" into "these two sources now share a counter bucket",
+/// which is invisible in the metrics — the arm reports plausible numbers for a
+/// competitor that is not the one racing. There is deliberately no
+/// `From<usize>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SourceId(usize);
+
+impl SourceId {
+    /// Position in the roster, for indexing a snapshot's `sources`.
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Renders as the bare index, so log lines keep reading `src0`/`src1`.
+impl std::fmt::Display for SourceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// The competitors in a race, named once.
+///
+/// Race width, every valid [`SourceId`], and the label each competitor reports
+/// under all derive from this one list. They used to be four independently
+/// maintained things — `1 + enabled.len()` at the tracker, `idx + 1` in the
+/// source factory, a `SRC_SLIPSTREAM` constant, and a parallel `Vec<String>` of
+/// names — each with a comment asserting it agreed with the others. Where they
+/// disagreed the metrics printed `unknown` beside a real counter, or merged two
+/// sources into one bucket.
+///
+/// A roster with no entries mints no ids, so a race built from one can never be
+/// observed. That degenerate case needs no special-casing anywhere.
+#[derive(Debug, Clone, Default)]
+pub struct SourceRoster {
+    names: Vec<String>,
+}
+
+impl SourceRoster {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `n` competitors labelled `src0`, `src1`, … For callers with no
+    /// operator-facing names to attach, and for tests.
+    pub fn numbered(n: usize) -> Self {
+        Self {
+            names: (0..n).map(|i| format!("src{i}")).collect(),
+        }
+    }
+
+    /// Register a competitor and return the id it races under. Ids are handed
+    /// out in registration order starting at 0.
+    pub fn add(&mut self, name: impl Into<String>) -> SourceId {
+        self.names.push(name.into());
+        SourceId(self.names.len() - 1)
+    }
+
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    pub fn name(&self, id: SourceId) -> &str {
+        &self.names[id.0]
+    }
+
+    /// The id occupying `index`, or `None` when the roster has no such slot.
+    ///
+    /// The only route from an integer back to a [`SourceId`], and it is fallible
+    /// on purpose — this is where an index from outside the roster gets rejected
+    /// instead of clamped.
+    pub fn id_at(&self, index: usize) -> Option<SourceId> {
+        (index < self.names.len()).then_some(SourceId(index))
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = SourceId> + '_ {
+        (0..self.names.len()).map(SourceId)
+    }
 }
 
 /// The per-source counters every race arm has, whatever it races over.
@@ -233,6 +321,9 @@ pub struct SourceLeadSamples {
 pub struct FirstArrivalRace<K: RaceKey, X: Copy> {
     shards: Vec<Mutex<Shard<K, X>>>,
     stats: Vec<Stats>,
+    /// The competitors, and the only thing that mints a [`SourceId`]. `stats`
+    /// and every shard's lead rings are sized from it.
+    roster: SourceRoster,
     highest_slot: AtomicU64,
     slot_retention: u64,
     /// The same key presented from two *different* slots — not a competitor's
@@ -253,32 +344,40 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
     /// observation. The shred race runs per *packet* — an order of magnitude
     /// hotter than the tx race — and exposes no drain, so it would pay both for
     /// samples nobody can read.
-    pub fn new(num_sources: usize, slot_retention: u64) -> Self {
-        Self::build(num_sources, slot_retention, false)
+    pub fn new(roster: SourceRoster, slot_retention: u64) -> Self {
+        Self::build(roster, slot_retention, false)
     }
 
     /// With per-source win/loss lead sampling, drained by
     /// [`drain_lead_samples`](Self::drain_lead_samples).
-    pub fn new_tracking_leads(num_sources: usize, slot_retention: u64) -> Self {
-        Self::build(num_sources, slot_retention, true)
+    pub fn new_tracking_leads(roster: SourceRoster, slot_retention: u64) -> Self {
+        Self::build(roster, slot_retention, true)
     }
 
-    fn build(num_sources: usize, slot_retention: u64, track_leads: bool) -> Self {
-        // Same `max(1)` clamp as `stats` below: `observe` clamps `source_id`
-        // against `stats.len()`, so the two must be sized identically or a
-        // clamped id would index past the lead rings.
-        let num_sources = num_sources.max(1);
+    fn build(roster: SourceRoster, slot_retention: u64, track_leads: bool) -> Self {
+        // Every per-source vec is sized from the roster, so they cannot disagree
+        // with each other or with the ids in circulation. The `max(1)` that used
+        // to guard this is gone with the clamp it existed to protect: an id past
+        // the end is now unconstructible rather than folded onto the last slot.
+        let num_sources = roster.len();
         let lead_sources = if track_leads { num_sources } else { 0 };
         Self {
             shards: (0..SHARDS)
                 .map(|_| Mutex::new(Shard::new(lead_sources)))
                 .collect(),
             stats: (0..num_sources).map(|_| Stats::default()).collect(),
+            roster,
             highest_slot: AtomicU64::new(0),
             slot_retention: slot_retention.max(1),
             cross_slot_repeats: AtomicU64::new(0),
             capacity_evictions: AtomicU64::new(0),
         }
+    }
+
+    /// The competitors this race was built over. Arms read it to label their
+    /// snapshots, so the label and the counter come from one place.
+    pub fn roster(&self) -> &SourceRoster {
+        &self.roster
     }
 
     /// See [`Self::capacity_evictions`].
@@ -312,14 +411,14 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
     /// let two sources each deliver the same transaction — the one thing this
     /// type exists to prevent. Pinning the entry to `highest` instead keeps both
     /// dedup and eviction correct, and the counter says the peer is lying.
-    fn sanitize_slot(&self, source_id: usize, slot: u64) -> u64 {
+    fn sanitize_slot(&self, source_id: SourceId, slot: u64) -> u64 {
         let highest = self.highest_slot.load(Ordering::Relaxed);
         let plausible = slot <= MAX_PLAUSIBLE_SLOT
             && (highest == 0 || slot <= highest.saturating_add(MAX_SLOT_JUMP));
         if plausible {
             return slot;
         }
-        self.stats[source_id]
+        self.stats[source_id.index()]
             .rejected_slots
             .fetch_add(1, Ordering::Relaxed);
         highest
@@ -328,13 +427,12 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
     #[inline]
     pub fn observe(
         &self,
-        source_id: usize,
+        source_id: SourceId,
         key: K,
         slot: u64,
         arrival_ns: u64,
         extra: X,
     ) -> Outcome<X> {
-        let source_id = source_id.min(self.stats.len().saturating_sub(1));
         // Never bypass the race on a bad slot — see `sanitize_slot`.
         let slot = self.sanitize_slot(source_id, slot);
 
@@ -374,7 +472,9 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
                     // Claimed here, not after the send: see `Arrival::claimed`.
                     claimed: true,
                 });
-                self.stats[source_id].first.fetch_add(1, Ordering::Relaxed);
+                self.stats[source_id.index()]
+                    .first
+                    .fetch_add(1, Ordering::Relaxed);
                 Outcome::First
             }
             Entry::Occupied(mut entry) => {
@@ -393,7 +493,7 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
 
                 if !winner.contested && head_to_head {
                     entry.get_mut().contested = true;
-                    self.stats[winner.src]
+                    self.stats[winner.src.index()]
                         .contested_wins
                         .fetch_add(1, Ordering::Relaxed);
                 }
@@ -406,9 +506,11 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
                 // no rings, no `record_us`, and no indexing panic.
                 if head_to_head && same_event && !shard.leads.is_empty() {
                     if !winner.contested {
-                        shard.leads[winner.src][LEAD_WIN].record_us(encode_lead(winner_lead_us));
+                        shard.leads[winner.src.index()][LEAD_WIN]
+                            .record_us(encode_lead(winner_lead_us));
                     }
-                    shard.leads[source_id][LEAD_LOSS].record_us(encode_lead(-winner_lead_us));
+                    shard.leads[source_id.index()][LEAD_LOSS]
+                        .record_us(encode_lead(-winner_lead_us));
                 }
 
                 if winner.slot != slot {
@@ -418,7 +520,7 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
                     // decision time — this counter says how often that matters.
                     self.cross_slot_repeats.fetch_add(1, Ordering::Relaxed);
                 }
-                let stats = &self.stats[source_id];
+                let stats = &self.stats[source_id.index()];
                 stats.duplicate.fetch_add(1, Ordering::Relaxed);
                 if arrival_ns < winner.arrival_ns {
                     // Inversion: this copy was stamped earlier and still lost.
@@ -523,8 +625,8 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
         }
     }
 
-    pub fn source_stats(&self, source_id: usize) -> SourceStatsSnapshot {
-        let s = &self.stats[source_id.min(self.stats.len().saturating_sub(1))];
+    pub fn source_stats(&self, source_id: SourceId) -> SourceStatsSnapshot {
+        let s = &self.stats[source_id.index()];
         let first = s.first.load(Ordering::Relaxed);
         let contested = s.contested_wins.load(Ordering::Relaxed);
         let duplicate = s.duplicate.load(Ordering::Relaxed);
@@ -579,6 +681,12 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
 mod tests {
     use super::*;
 
+    /// Ids come from the roster the race was built over — there is no literal
+    /// `SourceId`, which is the whole point of the newtype.
+    fn src<K: RaceKey, X: Copy>(race: &FirstArrivalRace<K, X>, i: usize) -> SourceId {
+        race.roster().id_at(i).expect("roster has this slot")
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     struct U64Key(u64);
     impl RaceKey for U64Key {
@@ -589,12 +697,13 @@ mod tests {
 
     #[test]
     fn first_wins_and_duplicate_reports_the_winner() {
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(2, 32);
+        let race: FirstArrivalRace<U64Key, ()> =
+            FirstArrivalRace::new_tracking_leads(SourceRoster::numbered(2), 32);
         assert!(matches!(
-            race.observe(0, U64Key(7), 10, 1_000, ()),
+            race.observe(src(&race, 0), U64Key(7), 10, 1_000, ()),
             Outcome::First
         ));
-        let out = race.observe(1, U64Key(7), 10, 6_000, ());
+        let out = race.observe(src(&race, 1), U64Key(7), 10, 6_000, ());
         let Outcome::Duplicate {
             winner_arrival_ns,
             winner_src,
@@ -604,9 +713,9 @@ mod tests {
             panic!("second copy must be a duplicate");
         };
         assert_eq!(winner_arrival_ns, 1_000);
-        assert_eq!(winner_src, 0);
-        assert_eq!(race.source_stats(0).first, 1);
-        assert_eq!(race.source_stats(1).duplicate, 1);
+        assert_eq!(winner_src, src(&race, 0));
+        assert_eq!(race.source_stats(src(&race, 0)).first, 1);
+        assert_eq!(race.source_stats(src(&race, 1)).duplicate, 1);
         assert_eq!(race.tracked(), 1);
     }
 
@@ -615,10 +724,11 @@ mod tests {
     /// third, later copy must not add a second win sample.
     #[test]
     fn a_win_lead_is_recorded_against_the_first_challenger_only() {
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(3, 32);
-        race.observe(0, U64Key(7), 10, 1_000_000, ());
-        race.observe(1, U64Key(7), 10, 1_200_000, ());
-        race.observe(2, U64Key(7), 10, 1_900_000, ());
+        let race: FirstArrivalRace<U64Key, ()> =
+            FirstArrivalRace::new_tracking_leads(SourceRoster::numbered(3), 32);
+        race.observe(src(&race, 0), U64Key(7), 10, 1_000_000, ());
+        race.observe(src(&race, 1), U64Key(7), 10, 1_200_000, ());
+        race.observe(src(&race, 2), U64Key(7), 10, 1_900_000, ());
 
         let leads = race.drain_lead_samples();
         assert_eq!(
@@ -648,7 +758,7 @@ mod tests {
         );
         assert_eq!(
             leads[0].wins.len() as u64,
-            race.source_stats(0).first - race.source_stats(0).uncontested
+            race.source_stats(src(&race, 0)).first - race.source_stats(src(&race, 0)).uncontested
         );
     }
 
@@ -658,11 +768,12 @@ mod tests {
     /// against a competitor that never offered a copy.
     #[test]
     fn a_self_repeat_is_not_a_contest_and_leaves_no_lead_sample() {
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(2, 32);
-        race.observe(0, U64Key(7), 10, 1_000_000, ());
-        race.observe(0, U64Key(7), 10, 1_500_000, ());
+        let race: FirstArrivalRace<U64Key, ()> =
+            FirstArrivalRace::new_tracking_leads(SourceRoster::numbered(2), 32);
+        race.observe(src(&race, 0), U64Key(7), 10, 1_000_000, ());
+        race.observe(src(&race, 0), U64Key(7), 10, 1_500_000, ());
 
-        let s = race.source_stats(0);
+        let s = race.source_stats(src(&race, 0));
         assert_eq!(s.first, 1);
         assert_eq!(s.duplicate, 1, "it is still a duplicate");
         assert_eq!(s.uncontested, 1, "but nobody contested the win");
@@ -675,12 +786,13 @@ mod tests {
     /// such repeat in the ring would drag a µs-scale p99 into the seconds.
     #[test]
     fn a_cross_slot_repeat_contributes_no_lead_sample() {
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(2, 32);
-        race.observe(0, U64Key(7), 10, 1_000_000, ());
-        race.observe(1, U64Key(7), 12, 900_000_000, ());
+        let race: FirstArrivalRace<U64Key, ()> =
+            FirstArrivalRace::new_tracking_leads(SourceRoster::numbered(2), 32);
+        race.observe(src(&race, 0), U64Key(7), 10, 1_000_000, ());
+        race.observe(src(&race, 1), U64Key(7), 12, 900_000_000, ());
 
         assert_eq!(race.cross_slot_repeats(), 1);
-        assert_eq!(race.source_stats(1).duplicate, 1);
+        assert_eq!(race.source_stats(src(&race, 1)).duplicate, 1);
         let leads = race.drain_lead_samples();
         assert!(
             leads[0].wins.is_empty() && leads[1].losses.is_empty(),
@@ -692,9 +804,10 @@ mod tests {
     /// took the mutex first while carrying the LATER stamp.
     #[test]
     fn an_inversion_is_recorded_as_a_negative_win_lead() {
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(2, 32);
-        race.observe(0, U64Key(7), 10, 5_000_000, ());
-        race.observe(1, U64Key(7), 10, 2_000_000, ());
+        let race: FirstArrivalRace<U64Key, ()> =
+            FirstArrivalRace::new_tracking_leads(SourceRoster::numbered(2), 32);
+        race.observe(src(&race, 0), U64Key(7), 10, 5_000_000, ());
+        race.observe(src(&race, 1), U64Key(7), 10, 2_000_000, ());
 
         let leads = race.drain_lead_samples();
         assert_eq!(
@@ -703,24 +816,29 @@ mod tests {
             "won the gate, lost the wire"
         );
         assert_eq!(decode_lead(leads[1].losses[0]), 3_000);
-        assert_eq!(race.source_stats(1).earlier_but_lost, 1);
+        assert_eq!(race.source_stats(src(&race, 1)).earlier_but_lost, 1);
     }
 
     /// The drain is windowed and must not disturb the cumulative counters, which
     /// callers read more than once per interval.
     #[test]
     fn the_drain_is_windowed_and_snapshot_stays_non_destructive() {
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(2, 32);
-        race.observe(0, U64Key(7), 10, 1_000_000, ());
-        race.observe(1, U64Key(7), 10, 1_100_000, ());
+        let race: FirstArrivalRace<U64Key, ()> =
+            FirstArrivalRace::new_tracking_leads(SourceRoster::numbered(2), 32);
+        race.observe(src(&race, 0), U64Key(7), 10, 1_000_000, ());
+        race.observe(src(&race, 1), U64Key(7), 10, 1_100_000, ());
 
         assert_eq!(race.drain_lead_samples()[0].wins.len(), 1);
         assert!(
             race.drain_lead_samples()[0].wins.is_empty(),
             "a second drain in the same interval must be empty"
         );
-        assert_eq!(race.source_stats(0).first, 1, "counters stay cumulative");
-        assert_eq!(race.source_stats(0).first, 1, "and re-readable");
+        assert_eq!(
+            race.source_stats(src(&race, 0)).first,
+            1,
+            "counters stay cumulative"
+        );
+        assert_eq!(race.source_stats(src(&race, 0)).first, 1, "and re-readable");
     }
 
     /// The bias encoding must be order-preserving across zero, or nearest-rank
@@ -747,10 +865,11 @@ mod tests {
         // Retention 1, one constant slot: `min_slot` never advances past
         // `retained_min_slot`, so `retain` is a no-op for the whole test — exactly
         // the shape a frozen `highest_slot` produces.
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(1, 1);
+        let race: FirstArrivalRace<U64Key, ()> =
+            FirstArrivalRace::new_tracking_leads(SourceRoster::numbered(1), 1);
         // Every key lands in shard 0 (`U64Key::shard` masks the low bits).
         for i in 0..(MAX_ENTRIES_PER_SHARD as u64 + 100) {
-            race.observe(0, U64Key(i * SHARDS as u64), 10, 1_000, ());
+            race.observe(src(&race, 0), U64Key(i * SHARDS as u64), 10, 1_000, ());
         }
         assert_eq!(
             race.capacity_evictions(),
@@ -770,17 +889,18 @@ mod tests {
     /// underflow it to zero.
     #[test]
     fn the_duplicate_mean_survives_a_workload_of_mostly_inversions() {
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(2, 32);
+        let race: FirstArrivalRace<U64Key, ()> =
+            FirstArrivalRace::new_tracking_leads(SourceRoster::numbered(2), 32);
         // Three inversions: src1 wins the gate while carrying the later stamp.
         for k in 0..3u64 {
-            race.observe(1, U64Key(k), 10, 5_000_000, ());
-            race.observe(0, U64Key(k), 10, 1_000_000, ());
+            race.observe(src(&race, 1), U64Key(k), 10, 5_000_000, ());
+            race.observe(src(&race, 0), U64Key(k), 10, 1_000_000, ());
         }
         // One ordinary loss for src0: it arrives 200us after the winner.
-        race.observe(1, U64Key(99), 10, 1_000_000, ());
-        race.observe(0, U64Key(99), 10, 1_200_000, ());
+        race.observe(src(&race, 1), U64Key(99), 10, 1_000_000, ());
+        race.observe(src(&race, 0), U64Key(99), 10, 1_200_000, ());
 
-        let s = race.source_stats(0);
+        let s = race.source_stats(src(&race, 0));
         assert_eq!(s.duplicate, 4);
         assert_eq!(s.earlier_but_lost, 3);
         assert_eq!(
@@ -794,13 +914,14 @@ mod tests {
     /// neither the rings nor the `record_us`.
     #[test]
     fn a_race_built_without_lead_tracking_records_nothing() {
-        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(2, 32);
-        race.observe(0, U64Key(7), 10, 1_000_000, ());
-        race.observe(1, U64Key(7), 10, 1_200_000, ());
+        let race: FirstArrivalRace<U64Key, ()> =
+            FirstArrivalRace::new(SourceRoster::numbered(2), 32);
+        race.observe(src(&race, 0), U64Key(7), 10, 1_000_000, ());
+        race.observe(src(&race, 1), U64Key(7), 10, 1_200_000, ());
 
         // The contest itself is still counted — only the distribution is skipped.
-        assert_eq!(race.source_stats(1).duplicate, 1);
-        assert_eq!(race.source_stats(0).uncontested, 0);
+        assert_eq!(race.source_stats(src(&race, 1)).duplicate, 1);
+        assert_eq!(race.source_stats(src(&race, 0)).uncontested, 0);
 
         let leads = race.drain_lead_samples();
         assert!(

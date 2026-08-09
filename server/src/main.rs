@@ -89,7 +89,7 @@ use solana_slipstream_decoder::{
     latency::percentiles,
     parallel::{DecoderRetentionConfig, ParallelDecoder},
 };
-use solana_slipstream_ingest::{ShredRaceTracker, TxRaceTracker, decode_lead};
+use solana_slipstream_ingest::{ShredRaceTracker, SourceRoster, TxRaceTracker, decode_lead};
 
 use crate::{
     config::Config,
@@ -431,6 +431,10 @@ fn main() -> anyhow::Result<()> {
     // factory will use — one race slot per enabled source plus slot 0 for the
     // shred pipeline.
     let enabled_sources = enabled_tx_ready(&config);
+    // One roster: the tracker's width, the shred pipeline's id, every tx-ready
+    // source's id and every metrics column name all come out of it. Built before
+    // the tracker because the tracker is sized from it.
+    let race_ids = crate::tx_source::tx_race_roster(&enabled_sources);
     let tx_race = (!enabled_sources.is_empty()).then(|| {
         // Never below the decoder's emission window: a transaction recovered
         // from a slot older than the race retention finds its entry evicted,
@@ -438,7 +442,7 @@ fn main() -> anyhow::Result<()> {
         // tx-ready arm's earlier copy. `slot_lookback` is operator-settable to
         // 512 against what used to be a hardcoded 64 — a margin held by luck.
         let retention = config.race_slot_retention();
-        Arc::new(TxRaceTracker::new(1 + enabled_sources.len(), retention))
+        Arc::new(TxRaceTracker::new(race_ids.roster.clone(), retention))
     });
 
     info!("Starting gRPC server...");
@@ -474,8 +478,10 @@ fn main() -> anyhow::Result<()> {
         exit.clone(),
         (0..config.decoder.num_threads)
             .map(|_| {
-                Box::new(crate::emitter::GrpcEmitter::new(delivery.clone()))
-                    as Box<dyn solana_slipstream_decoder::parallel::Emitter>
+                Box::new(crate::emitter::GrpcEmitter::new(
+                    delivery.clone(),
+                    race_ids.shred,
+                )) as Box<dyn solana_slipstream_decoder::parallel::Emitter>
             })
             .collect(),
         retention,
@@ -499,8 +505,14 @@ fn main() -> anyhow::Result<()> {
                 source_id, name, source.bind_addr
             );
         }
+        // Same list that labels the RACE_SOURCE lines above, so a column can
+        // never be labelled `unknown` beside a live counter.
+        let mut roster = SourceRoster::new();
+        for name in &race_source_names {
+            roster.add(name);
+        }
         Some(Arc::new(ShredRaceTracker::new_with_full_fingerprint(
-            shred_sources.len(),
+            roster,
             64,
             full_fingerprint,
         )))
@@ -560,21 +572,19 @@ fn main() -> anyhow::Result<()> {
     // `race_names` (["slipstream", <source.name()>...]) feeds the TX_RACE metrics
     // columns; when there is no race it collapses to just ["slipstream"], unused.
     let tx_ready_shutdown = CancellationToken::new();
-    let (tx_race_source_names, _tx_ready_rt) = if tx_race.is_some() {
+    let _tx_ready_rt = if tx_race.is_some() {
         let ctx = TxSourceCtx {
             delivery: delivery.clone(),
             shutdown: tx_ready_shutdown.clone(),
         };
-        let sources = build_tx_ready_sources(&enabled_sources, &accounts, &ctx)?;
-        // Column names come straight from the built sources, so they can
-        // never drift from the race indices the factory just assigned.
-        let names = crate::tx_source::race_source_names(&sources);
-        for (src_id, name) in names.iter().enumerate() {
+        let sources =
+            build_tx_ready_sources(&enabled_sources, &accounts, &ctx, &race_ids.tx_ready)?;
+        for id in race_ids.roster.ids() {
             info!(
                 "TX_RACE_SOURCE | src{} name={} kind={}",
-                src_id,
-                name,
-                if src_id == 0 {
+                id.index(),
+                race_ids.roster.name(id),
+                if id == race_ids.shred {
                     "shred-pipeline"
                 } else {
                     "tx-ready"
@@ -611,9 +621,9 @@ fn main() -> anyhow::Result<()> {
                 }
             });
         }
-        (names, Some(rt))
+        Some(rt)
     } else {
-        (vec!["slipstream".to_string()], None)
+        None
     };
 
     let mut listeners = Vec::with_capacity(shred_sources.len());
@@ -621,8 +631,16 @@ fn main() -> anyhow::Result<()> {
         info!("Starting UDP listeners...");
         for (source_id, source) in shred_sources.iter().enumerate() {
             let mut listener_config = config.to_listener_config_for_source(source);
-            listener_config.source_id = source_id;
-            listener_config.race = race_tracker.clone();
+            // The race and this listener's slot in it travel as one value, so a
+            // listener cannot carry an index for a race it was never entered in.
+            // `source(source_id)` resolves because the roster was built from
+            // this same `shred_sources` list.
+            listener_config.race = race_tracker.as_ref().map(|race| {
+                let id = race
+                    .source(source_id)
+                    .expect("shred roster was built from this same source list");
+                (race.clone(), id)
+            });
             let name = source.name.as_deref().unwrap_or("unnamed");
 
             let listener = ShredListener::new(
@@ -655,9 +673,7 @@ fn main() -> anyhow::Result<()> {
         server_metrics.clone(),
         RaceViews {
             shred: race_tracker.clone(),
-            shred_names: race_source_names,
             tx: tx_race.clone(),
-            tx_names: tx_race_source_names,
         },
         metrics_interval,
     );
@@ -1164,7 +1180,6 @@ fn run_bench_live(bind_addr: &str, duration_secs: u64, num_workers: usize) -> an
         multicast_iface: None,
         bind_device: None,
         raw_shreds_only: false,
-        source_id: 0,
         race: None,
         // Benchmarks measure this process, not a validator's block completeness.
         retransmit: None,
@@ -1310,9 +1325,7 @@ fn run_loopback_bench_rtc(pcap_path: &str, rate_pps: u64) -> anyhow::Result<()> 
 /// apart.
 struct RaceViews {
     shred: Option<Arc<ShredRaceTracker>>,
-    shred_names: Vec<String>,
     tx: Option<Arc<TxRaceTracker>>,
-    tx_names: Vec<String>,
 }
 
 /// Metrics-ticker loop. With worker-direct emit, the hot path never passes
@@ -1451,10 +1464,10 @@ fn report_metrics(
     decoder: &ParallelDecoder,
     listener: &ListenerMetrics,
     server: &ServerMetrics,
-    // Taken as the struct rather than as four positional params: `RaceViews`
-    // exists precisely so a tracker cannot be paired with the wrong names vec,
-    // and destructuring it at the call site moved that hazard to the one
-    // function that actually consumes the pairing.
+    // Each tracker now carries its own roster, so the names that label its
+    // columns come off the snapshot rather than from a parallel vec this
+    // function had to be handed alongside. `RaceViews` survives only to keep the
+    // two optional trackers together.
     races: &RaceViews,
     // The interval the lead-sample rings cover. Labelled on TX_RACE_LEAD because
     // those percentiles are windowed while every counter beside them is
@@ -1462,9 +1475,7 @@ fn report_metrics(
     window: Duration,
 ) {
     let race = races.shred.as_deref();
-    let race_source_names = races.shred_names.as_slice();
     let tx_race = races.tx.as_deref();
-    let tx_race_source_names = races.tx_names.as_slice();
     let (shred, fec, tracked_slots, tracked_fec_sets, highest_slot, latency_samples, slot_stats) =
         decoder.collect_metrics();
     info!(
@@ -1544,7 +1555,7 @@ fn report_metrics(
     if let Some(race) = race {
         let snap = race.snapshot();
         let mut sources = String::new();
-        for source in snap.sources {
+        for source in &snap.sources {
             if !sources.is_empty() {
                 sources.push(' ');
             }
@@ -1557,11 +1568,8 @@ fn report_metrics(
                 "src{}({}) first={} uncontested={} dup={} mismatch={} \
                  mm_head={} mm_tail={} mm_len={} dup_mean={}us dup_max={}us \
                  earlier_lost={} earlier_lost_mean={}us rejected_slots={}",
-                source.source_id,
-                race_source_names
-                    .get(source.source_id)
-                    .map(String::as_str)
-                    .unwrap_or("unknown"),
+                source.source_id.index(),
+                source.name,
                 source.first,
                 source.uncontested,
                 source.duplicate,
@@ -1583,7 +1591,11 @@ fn report_metrics(
         // visible on TX_RACE and invisible here.
         info!(
             "RACE | tracked={} highest={} cross_slot_repeats={} capacity_evictions={} | {}",
-            snap.tracked, snap.highest_slot, snap.cross_slot_repeats, snap.capacity_evictions, sources
+            snap.tracked,
+            snap.highest_slot,
+            snap.cross_slot_repeats,
+            snap.capacity_evictions,
+            sources
         );
     }
 
@@ -1600,11 +1612,8 @@ fn report_metrics(
                 sources,
                 "src{}({}) first={} uncontested={} dup={} dup_mean={}us dup_max={}us \
                  earlier_lost={} earlier_lost_mean={}us",
-                source.source_id,
-                tx_race_source_names
-                    .get(source.source_id)
-                    .map(String::as_str)
-                    .unwrap_or("unknown"),
+                source.source_id.index(),
+                source.name,
                 source.first,
                 source.uncontested,
                 source.duplicate,
@@ -1649,9 +1658,13 @@ fn report_metrics(
         // as a verdict requires measuring that offset first.
         let mut leads = tx_race.drain_lead_samples();
         for (source_id, s) in leads.iter_mut().enumerate() {
-            let name = tx_race_source_names
-                .get(source_id)
-                .map(String::as_str)
+            // `drain_lead_samples` returns one entry per roster slot, so the
+            // index always resolves; the old `unwrap_or("unknown")` could only
+            // ever have fired on a names vec that had drifted from the race.
+            let name = tx_race
+                .roster()
+                .id_at(source_id)
+                .map(|id| tx_race.roster().name(id))
                 .unwrap_or("unknown");
             info!(
                 "TX_RACE_LEAD | src{}({}) window={:.1}s | won {} | lost {}",

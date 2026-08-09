@@ -280,7 +280,6 @@ impl Config {
             raw_shreds_only: source
                 .raw_shreds_only
                 .unwrap_or(self.listener.raw_shreds_only),
-            source_id: 0,
             race: None,
             retransmit: None,
         }
@@ -298,7 +297,6 @@ impl Config {
             multicast_iface: None,
             bind_device: None,
             raw_shreds_only: self.listener.raw_shreds_only,
-            source_id: 0,
             race: None,
             retransmit: None,
         }

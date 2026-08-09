@@ -33,15 +33,17 @@ use bytes::Bytes;
 use tokio::sync::broadcast;
 
 use solana_slipstream_decoder::{DecodedTransaction, ShredDecoder};
-use solana_slipstream_ingest::TxRaceTracker;
+use solana_slipstream_ingest::{SourceId, SourceRoster, TxRaceTracker};
 
 use crate::filter_registry::{FilterRegistry, RegistrationGuard};
 use crate::proto::Transaction;
 use crate::server_metrics::ServerMetrics;
 use crate::tx_delivery::{AccountKeys, DecodedKeys, DeliveryCtx, ServerSink};
-use crate::tx_source::SRC_SLIPSTREAM;
 use crate::tx_source::shreder::parse_body;
 
+/// Positional slots in the test roster; resolved to a `SourceId` via
+/// `race.source(..)` at each use.
+const SRC_SLIPSTREAM: usize = 0;
 const SRC_TX_READY: usize = 1;
 
 /// A real transaction, with two slots.
@@ -154,7 +156,7 @@ fn harness(
     registry.set_race_scope(scope);
     let guard = registry.register(None);
 
-    let race = Arc::new(TxRaceTracker::new(2, 64));
+    let race = Arc::new(TxRaceTracker::new(SourceRoster::numbered(2), 64));
     (
         DeliveryCtx {
             sink: Arc::new(ServerSink {
@@ -170,10 +172,20 @@ fn harness(
     )
 }
 
+/// The race's id for a positional slot. Ids are minted by the roster, so a test
+/// resolves its constants through the race rather than casting an integer.
+fn src(ctx: &DeliveryCtx, slot: usize) -> SourceId {
+    ctx.tx_race
+        .as_ref()
+        .expect("these fixtures always build a race")
+        .source(slot)
+        .expect("roster has this slot")
+}
+
 /// Present one transaction the way the shred pipeline does.
 fn deliver_as_shred(ctx: &DeliveryCtx, r: &RealTx, at_ns: u64) -> bool {
     ctx.deliver(
-        SRC_SLIPSTREAM,
+        src(ctx, SRC_SLIPSTREAM),
         &r.tx.signature,
         r.slot,
         at_ns,
@@ -187,7 +199,7 @@ fn deliver_as_shred(ctx: &DeliveryCtx, r: &RealTx, at_ns: u64) -> bool {
 fn deliver_as_tx_ready(ctx: &DeliveryCtx, r: &RealTx, at_ns: u64) -> bool {
     let (signature, keys) = parse_body(&r.tx.data).expect("real body must parse");
     ctx.deliver(
-        SRC_TX_READY,
+        src(ctx, SRC_TX_READY),
         &signature,
         r.slot,
         at_ns,

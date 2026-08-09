@@ -21,7 +21,9 @@
 //!   cache miss.
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use solana_slipstream_ingest::{ShredRaceTracker, TxRaceTracker, TxRaceVerdict};
+use solana_slipstream_ingest::{
+    ShredRaceTracker, SourceId, SourceRoster, TxRaceTracker, TxRaceVerdict,
+};
 
 fn sig(i: u64) -> [u8; 64] {
     let mut s = [0u8; 64];
@@ -41,36 +43,59 @@ fn data_packet(slot: u64, index: u32) -> Vec<u8> {
     p
 }
 
+/// The two competitor ids, resolved from the roster that sized the race.
+fn ids_tx(race: &TxRaceTracker) -> (SourceId, SourceId) {
+    (
+        race.source(0).expect("slot 0"),
+        race.source(1).expect("slot 1"),
+    )
+}
+
+fn ids_shred(race: &ShredRaceTracker) -> (SourceId, SourceId) {
+    (
+        race.source(0).expect("slot 0"),
+        race.source(1).expect("slot 1"),
+    )
+}
+
 fn bench_tx_race_gate(c: &mut Criterion) {
     let mut group = c.benchmark_group("tx_race_gate");
 
     group.bench_function("first", |b| {
-        let race = TxRaceTracker::new(2, 64);
+        let race = TxRaceTracker::new(SourceRoster::numbered(2), 64);
+        // Ids resolved outside `b.iter`: the timed region must stay exactly the
+        // gate call it was when BENCHMARKS.md recorded these numbers.
+        let (s0, _s1) = ids_tx(&race);
         let mut i = 0u64;
         b.iter(|| {
             i += 1;
-            std::hint::black_box(race.gate(0, &sig(i), 300_000_000, i))
+            std::hint::black_box(race.gate(s0, &sig(i), 300_000_000, i))
         });
     });
 
     group.bench_function("duplicate", |b| {
-        let race = TxRaceTracker::new(2, 64);
+        let race = TxRaceTracker::new(SourceRoster::numbered(2), 64);
+        let (s0, s1) = ids_tx(&race);
         let s = sig(1);
-        assert_eq!(race.gate(0, &s, 300_000_000, 1_000), TxRaceVerdict::Deliver);
-        b.iter(|| std::hint::black_box(race.gate(1, &s, 300_000_000, 2_000)));
+        assert_eq!(
+            race.gate(s0, &s, 300_000_000, 1_000),
+            TxRaceVerdict::Deliver
+        );
+        b.iter(|| std::hint::black_box(race.gate(s1, &s, 300_000_000, 2_000)));
     });
 
     // Retention 1 with a slot that advances every iteration makes every call
     // cross the eviction watermark, so the per-shard `retain` scan runs on the
     // hot path. This is the pathological case, not the steady state.
     group.bench_function("evict", |b| {
-        let race = TxRaceTracker::new(2, 1);
+        let race = TxRaceTracker::new(SourceRoster::numbered(2), 1);
+        let (s0, _s1) = ids_tx(&race);
         let mut slot = 300_000_000u64;
         let mut i = 0u64;
         b.iter(|| {
             i += 1;
             slot += 1;
-            std::hint::black_box(race.gate(0, &sig(i), slot, i))
+            std::hint::black_box(race.gate(s0, &sig(i), slot, i))
         });
     });
 
@@ -81,21 +106,23 @@ fn bench_shred_race_gate(c: &mut Criterion) {
     let mut group = c.benchmark_group("shred_race_gate");
 
     group.bench_function("first", |b| {
-        let race = ShredRaceTracker::new(2, 64);
+        let race = ShredRaceTracker::new(SourceRoster::numbered(2), 64);
+        let (s0, _s1) = ids_shred(&race);
         let mut i = 0u32;
         b.iter(|| {
             i += 1;
-            std::hint::black_box(race.should_forward(0, &data_packet(300_000_000, i), i as u64))
+            std::hint::black_box(race.should_forward(s0, &data_packet(300_000_000, i), i as u64))
         });
     });
 
     // The hit path also compares fingerprints, which is the shred race's own
     // extra work over the shared core.
     group.bench_function("duplicate", |b| {
-        let race = ShredRaceTracker::new(2, 64);
+        let race = ShredRaceTracker::new(SourceRoster::numbered(2), 64);
+        let (s0, s1) = ids_shred(&race);
         let p = data_packet(300_000_000, 1);
-        assert!(race.should_forward(0, &p, 1_000));
-        b.iter(|| std::hint::black_box(race.should_forward(1, &p, 2_000)));
+        assert!(race.should_forward(s0, &p, 1_000));
+        b.iter(|| std::hint::black_box(race.should_forward(s1, &p, 2_000)));
     });
 
     group.finish();
