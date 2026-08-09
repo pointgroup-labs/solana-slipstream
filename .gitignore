@@ -57,3 +57,9 @@ CLAUDE.md
 /tx-race.toml
 /jito-standalone.toml
 /Cross.toml
+
+# Signing material. The glob is deliberate: a keypair that reaches a commit is
+# burned, so new ones must be ignored by default rather than by remembering to
+# add them here.
+*keypair*.json
+/jito/
