@@ -2264,11 +2264,24 @@ impl ShredDecoder {
         // and its transactions were delivered above; leaving it uncredited made
         // `fec_set_successes / fec_sets_seen` report delivered data as loss, which
         // is the same class of drift the `drain_slot_decode_stats` doc warns about.
-        // Guarded on the `insert` so the cascade (this fn recurses through
-        // chain-of-N joins) cannot credit one set twice.
-        if self.decoded_fec_sets.insert(successor_id) {
-            self.slot_stats_mut(successor_id.slot).fec_set_successes += 1;
-        }
+        //
+        // UNCONDITIONAL, and it must be. Guarding on `decoded_fec_sets.insert()`
+        // looks safer and is wrong: on the RETROACTIVE route the successor was
+        // already inserted when it parsed empty and went into
+        // `unparseable_payloads`, so `insert` reports false and the credit is
+        // silently skipped — which is what left production at ~1.7 % incomplete
+        // against 100 % transaction coverage.
+        //
+        // Once-only is guaranteed by the stash instead: every route into this
+        // function first `remove`s the payload that drives it — the forward one
+        // from `pending_join_payloads`, the retroactive and cascade ones from
+        // `unparseable_payloads` — and a map holds one entry, so a second join of
+        // the same successor has nothing to run on. The two routes are mutually
+        // exclusive by construction: either the predecessor's stash was already
+        // there when the successor was processed, or it was not and the successor
+        // got cached for the predecessor to find.
+        self.slot_stats_mut(successor_id.slot).fec_set_successes += 1;
+        self.decoded_fec_sets.insert(successor_id);
         self.fec_decoded_slots.insert(successor_id.slot);
         self.slot_stats_mut(successor_id.slot).cross_fec_results += 1;
         self.record_decode_result(successor_id.slot, new_txs.len());
@@ -4194,6 +4207,151 @@ mod tests {
             (2, 2),
             "both sets completed — the predecessor directly, the successor by \
              join — so neither may read as incomplete"
+        );
+    }
+
+    /// The same join, but OUT OF ORDER — and it is a different code path.
+    ///
+    /// When the successor arrives first it parses empty, gets cached in
+    /// `unparseable_payloads` and is inserted into `decoded_fec_sets` right
+    /// there, to stop its own retry inflating counters. The predecessor then
+    /// arrives, truncates, and drives the RETROACTIVE join.
+    ///
+    /// That ordering is why crediting the success on `decoded_fec_sets.insert()`
+    /// returning true is wrong: by then the set is already in that map, `insert`
+    /// reports false, and a delivered transaction still reads as an incomplete
+    /// set. Production settled at ~1.7 % incomplete against 100 % transaction
+    /// coverage for exactly this reason.
+    #[test]
+    fn a_retroactive_join_credits_the_set_it_completes() {
+        let slot = 976;
+        let tx_a = minimal_legacy_tx(61);
+        let tx_b = minimal_legacy_tx(62);
+        let tx_a_len = tx_a.len();
+        let payload = entries_payload(&[tx_a, tx_b]);
+
+        // Same split as the in-order test: 20 bytes into tx_b's signature, so the
+        // successor's standalone parse is deterministically empty + truncated.
+        let boundary = 8 + 48 + tx_a_len + 20;
+        let (n_bytes, succ_bytes) = payload.split_at(boundary);
+
+        let qn = n_bytes.len() / 4;
+        let d4 = legacy_data_shred_fec(slot, 4, 4, 0, &n_bytes[..qn]);
+        let d5 = legacy_data_shred_fec(slot, 5, 4, 0, &n_bytes[qn..qn * 2]);
+        let d6 = legacy_data_shred_fec(slot, 6, 4, 0, &n_bytes[qn * 2..qn * 3]);
+        let d7 = legacy_data_shred_fec(slot, 7, 4, 0, &n_bytes[qn * 3..]);
+        let coding_n = legacy_coding_shred(slot, 2000, 4, 4, 1, 0);
+
+        let qs = succ_bytes.len() / 4;
+        let d8 = legacy_data_shred_fec(slot, 8, 8, 0, &succ_bytes[..qs]);
+        let d9 = legacy_data_shred_fec(slot, 9, 8, 0, &succ_bytes[qs..qs * 2]);
+        let d10 = legacy_data_shred_fec(slot, 10, 8, 0, &succ_bytes[qs * 2..qs * 3]);
+        let d11 = legacy_data_shred_fec(slot, 11, 8, 0, &succ_bytes[qs * 3..]);
+        let coding_succ = legacy_coding_shred(slot, 2001, 8, 4, 1, 0);
+
+        let mut decoder = ShredDecoder::new();
+        // Speculative OFF on purpose: with it on, the prefix walk delivers the
+        // straddler itself and no join ever runs (`cross_fec_results == 0`), so
+        // the test would silently exercise a different path than its name claims.
+        decoder.set_speculative(false);
+
+        // SUCCESSOR FIRST — the whole point of this test.
+        let succ_results = decoder.process_packets_arrival(&[d8, d9, d10, d11, coding_succ], 1_000);
+        assert!(
+            succ_results.iter().all(|r| r.transactions.is_empty()),
+            "the successor starts mid-transaction, so nothing may emit from it alone"
+        );
+
+        let n_results = decoder.process_packets_arrival(&[d4, d5, d6, d7, coding_n], 2_000);
+        let mut sigs: Vec<u8> = n_results
+            .iter()
+            .flat_map(|r| r.transactions.iter())
+            .map(|tx| tx.signature[0])
+            .collect();
+        sigs.sort_unstable();
+        assert_eq!(
+            sigs,
+            vec![61, 62],
+            "the predecessor emits its own tx and retroactively splices the straddler"
+        );
+
+        let stats = &decoder.slot_decode_stats[&slot];
+        assert_eq!(
+            stats.cross_fec_results, 1,
+            "the RETROACTIVE join must be what completed set 8 — if this is 0 the \
+             test is exercising some other path and proves nothing"
+        );
+        assert_eq!(
+            (stats.fec_sets_seen, stats.fec_set_successes),
+            (2, 2),
+            "both sets delivered their transactions, so neither may read as incomplete"
+        );
+        assert!(
+            stats.fec_set_successes <= stats.fec_sets_seen,
+            "a success must never be counted twice"
+        );
+    }
+
+    /// The KNOWN REMAINING GAP, pinned so it is not rediscovered as a new bug.
+    ///
+    /// Run the same out-of-order case with speculative delivery ON and no join
+    /// happens at all: the prefix walk delivers the straddling transaction
+    /// itself. Set 8 was already retired into `unparseable_payloads` and
+    /// `decoded_fec_sets` before its bytes were ever parsed, so nothing revisits
+    /// it and it stays uncredited even though every transaction was delivered.
+    ///
+    /// This is why the tile settles at ~1.7 % rather than 0 %. It is NOT loss —
+    /// transaction coverage over the same slots is 100.0 %. Closing it means
+    /// changing when a set is retired, which is a decode-path change on a
+    /// latency-critical hot loop for a cosmetic gain; measured as not worth it.
+    /// `fec_set_successes / fec_sets_seen` is "which parser won", not "did the
+    /// set complete".
+    #[test]
+    fn speculative_delivery_leaves_a_retired_set_uncredited() {
+        let slot = 977;
+        let tx_a = minimal_legacy_tx(71);
+        let tx_b = minimal_legacy_tx(72);
+        let tx_a_len = tx_a.len();
+        let payload = entries_payload(&[tx_a, tx_b]);
+        let boundary = 8 + 48 + tx_a_len + 20;
+        let (n_bytes, succ_bytes) = payload.split_at(boundary);
+
+        let qn = n_bytes.len() / 4;
+        let d4 = legacy_data_shred_fec(slot, 4, 4, 0, &n_bytes[..qn]);
+        let d5 = legacy_data_shred_fec(slot, 5, 4, 0, &n_bytes[qn..qn * 2]);
+        let d6 = legacy_data_shred_fec(slot, 6, 4, 0, &n_bytes[qn * 2..qn * 3]);
+        let d7 = legacy_data_shred_fec(slot, 7, 4, 0, &n_bytes[qn * 3..]);
+        let coding_n = legacy_coding_shred(slot, 2000, 4, 4, 1, 0);
+
+        let qs = succ_bytes.len() / 4;
+        let d8 = legacy_data_shred_fec(slot, 8, 8, 0, &succ_bytes[..qs]);
+        let d9 = legacy_data_shred_fec(slot, 9, 8, 0, &succ_bytes[qs..qs * 2]);
+        let d10 = legacy_data_shred_fec(slot, 10, 8, 0, &succ_bytes[qs * 2..qs * 3]);
+        let d11 = legacy_data_shred_fec(slot, 11, 8, 0, &succ_bytes[qs * 3..]);
+        let coding_succ = legacy_coding_shred(slot, 2001, 8, 4, 1, 0);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(true);
+
+        decoder.process_packets_arrival(&[d8, d9, d10, d11, coding_succ], 1_000);
+        let n_results = decoder.process_packets_arrival(&[d4, d5, d6, d7, coding_n], 2_000);
+
+        let mut sigs: Vec<u8> = n_results
+            .iter()
+            .flat_map(|r| r.transactions.iter())
+            .map(|tx| tx.signature[0])
+            .collect();
+        sigs.sort_unstable();
+        assert_eq!(sigs, vec![71, 72], "EVERY transaction is still delivered");
+
+        let stats = &decoder.slot_decode_stats[&slot];
+        assert_eq!(stats.cross_fec_results, 0, "no join ran on this path");
+        assert_eq!(
+            (stats.fec_sets_seen, stats.fec_set_successes),
+            (2, 1),
+            "the retired set stays uncredited — the residual, and it is bookkeeping, \
+             not loss. If this ever reads (2, 2) the gap was closed; update the tile \
+             description and `atomic-arb-fec-sets-incomplete-is-not-loss`."
         );
     }
 
