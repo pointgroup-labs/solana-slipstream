@@ -2343,7 +2343,22 @@ impl ShredDecoder {
         self.slot_prefix_emitted
             .retain(|slot, _| *slot >= threshold);
         self.emitted_sigs.retain(|slot, _| *slot >= threshold);
+        // A slot's stats reach here only if the consumer never drained them, so
+        // this is silent loss in whatever counts drained slots — and the shape of
+        // the loss makes it read as missing DATA rather than as a missed read.
+        //
+        // The drain window is `slot_lookback - STATS_SETTLE_SLOTS` (18 slots,
+        // ~7.2 s at the defaults). `STATS_SETTLE_SLOTS` was sized against the
+        // consumer's 10 s reporter tick; the window between it and the eviction
+        // was not, and 10 s is ~25 slots. So ~5-7 slots per tick were evicted
+        // unread and the consumer's coverage ratio sat at a flat ~82 %, pinned by
+        // arithmetic rather than by delivery. Counted, never inferred: a stalled
+        // reporter and a dead feed are indistinguishable without this number.
+        let stats_before = self.slot_decode_stats.len();
         self.slot_decode_stats.retain(|slot, _| *slot >= threshold);
+        self.metrics.slot_stats_evicted_unread +=
+            (stats_before - self.slot_decode_stats.len()) as u64;
+
         self.slot_fec_sets_seen.retain(|slot, _| *slot >= threshold);
 
         self.min_slot_tracked = self.slots.keys().copied().min().unwrap_or(Slot::MAX);
@@ -3057,6 +3072,38 @@ mod tests {
         assert!(
             decoder.drain_slot_decode_stats().is_empty(),
             "a drained slot was reported twice"
+        );
+    }
+
+    /// A slot whose stats are retired before anyone drains them must be
+    /// COUNTED, not silently dropped.
+    ///
+    /// The drain window is `slot_lookback - STATS_SETTLE_SLOTS` — 18 slots at
+    /// the defaults, ~7.2 s. A consumer ticking every 10 s (~25 slots) leaves
+    /// the remainder to be evicted here, and with no counter its slot totals
+    /// read as a census while being a sample: downstream that produced a flat
+    /// ~82 % "coverage" that was pure arithmetic, and it was chased as data loss.
+    #[test]
+    fn stats_retired_before_a_drain_are_counted_not_silently_dropped() {
+        let mut decoder = ShredDecoder::new();
+        decoder.slot_stats_mut(100).decoded_txs = 700;
+        decoder.slot_stats_mut(101).decoded_txs = 800;
+        decoder.highest_slot_seen = 100;
+        assert_eq!(decoder.metrics.slot_stats_evicted_unread, 0);
+
+        // The stream runs past both slots by more than the retention, without
+        // anyone draining in between — exactly what a too-slow reporter does.
+        decoder.highest_slot_seen = 101 + DEFAULT_SLOT_LOOKBACK + 1;
+        decoder.min_slot_tracked = 100;
+        decoder.cleanup_old_slots();
+
+        assert_eq!(
+            decoder.metrics.slot_stats_evicted_unread, 2,
+            "an unread eviction must be visible, or the loss reads as missing data"
+        );
+        assert!(
+            decoder.drain_slot_decode_stats().is_empty(),
+            "the evicted slots must not also be drainable"
         );
     }
 

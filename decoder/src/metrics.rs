@@ -55,6 +55,12 @@ pub struct ShredMetrics {
     pub entries_produced: u64,
     pub transactions_extracted: u64,
     pub slots_cleaned: u64,
+    /// Per-slot decode stats retired by cleanup before the consumer drained
+    /// them. Non-zero means the reporter's tick is wider than the drain window
+    /// (`slot_lookback - STATS_SETTLE_SLOTS`) and its slot counts are a SAMPLE,
+    /// not a census — which is exactly how a flat ~82 % "coverage" was read as
+    /// one slot in six being lost.
+    pub slot_stats_evicted_unread: u64,
     pub slot_decode_attempts: u64,
     pub slot_decode_missing_shreds: u64,
     pub fec_set_decode_attempts: u64,
@@ -125,6 +131,7 @@ impl std::ops::AddAssign for ShredMetrics {
         self.entries_produced += rhs.entries_produced;
         self.transactions_extracted += rhs.transactions_extracted;
         self.slots_cleaned += rhs.slots_cleaned;
+        self.slot_stats_evicted_unread += rhs.slot_stats_evicted_unread;
         self.slot_decode_attempts += rhs.slot_decode_attempts;
         self.slot_decode_missing_shreds += rhs.slot_decode_missing_shreds;
         self.fec_set_decode_attempts += rhs.fec_set_decode_attempts;
