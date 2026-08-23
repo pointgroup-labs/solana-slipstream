@@ -1891,6 +1891,20 @@ impl ShredDecoder {
             return;
         }
         if self.decoded_slots.contains(&fec_id.slot) {
+            // The full-slot path already delivered this slot whole, so this set
+            // DID complete — it just completed by another route. Crediting it
+            // keeps `fec_set_successes / fec_sets_seen` a completion ratio rather
+            // than a report of which parser won, which is what made slots decoded
+            // by `try_decode_slot` read as up to 53 % incomplete while yielding
+            // 100 % of their transactions.
+            //
+            // Behaviour-neutral: every later call for this set returned here
+            // anyway, and once `decoded_slots` is pruned its shreds are pruned
+            // with it (same threshold in `cleanup_old_slots`), so the lookup at
+            // `self.slots.get` below would return `None` and bail regardless.
+            if self.decoded_fec_sets.insert(fec_id) {
+                self.slot_stats_mut(fec_id.slot).fec_set_successes += 1;
+            }
             return;
         }
 
@@ -2246,7 +2260,15 @@ impl ShredDecoder {
             self.metrics.txs_from_data_shreds += new_txs.len() as u64;
             self.metrics.txs_delivered_via_data += new_txs.len() as u64;
         }
-        self.decoded_fec_sets.insert(successor_id);
+        // Credit the SUCCESS too, not just `cross_fec_results`. This set completed
+        // and its transactions were delivered above; leaving it uncredited made
+        // `fec_set_successes / fec_sets_seen` report delivered data as loss, which
+        // is the same class of drift the `drain_slot_decode_stats` doc warns about.
+        // Guarded on the `insert` so the cascade (this fn recurses through
+        // chain-of-N joins) cannot credit one set twice.
+        if self.decoded_fec_sets.insert(successor_id) {
+            self.slot_stats_mut(successor_id.slot).fec_set_successes += 1;
+        }
         self.fec_decoded_slots.insert(successor_id.slot);
         self.slot_stats_mut(successor_id.slot).cross_fec_results += 1;
         self.record_decode_result(successor_id.slot, new_txs.len());
@@ -4160,6 +4182,19 @@ mod tests {
         all_sigs.extend(succ_sigs);
         all_sigs.sort_unstable();
         assert_eq!(all_sigs, vec![51, 52], "each tx emitted exactly once");
+
+        // A joined set is a COMPLETED set. It used to be credited only to
+        // `cross_fec_results`, so `fec_set_successes / fec_sets_seen` reported
+        // this delivered transaction as an incomplete set — measured downstream
+        // as an 8-11 % "loss rate" against 100 % real transaction coverage.
+        let stats = &decoder.slot_decode_stats[&slot];
+        assert_eq!(stats.cross_fec_results, 1, "the join happened");
+        assert_eq!(
+            (stats.fec_sets_seen, stats.fec_set_successes),
+            (2, 2),
+            "both sets completed — the predecessor directly, the successor by \
+             join — so neither may read as incomplete"
+        );
     }
 
     #[test]
