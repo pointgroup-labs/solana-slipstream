@@ -583,6 +583,10 @@ fn receiver_loop(loop_state: ReceiverLoop) {
     // circulation permanently. Enough of that and the fill ring starves — the
     // same stall a too-small UMEM causes, just reached slowly.
     let mut pending_fill: Vec<u64> = Vec::with_capacity(2 * RX_BATCH as usize);
+    // Reused across drains rather than rebuilt: `route_to_workers` clones each
+    // entry into its own per-worker buffers, so nothing outlives the iteration
+    // and a fresh Vec per drain would be an allocation for every RX batch.
+    let mut batch: Vec<Bytes> = Vec::with_capacity(RX_BATCH as usize);
     let rx_fd = queue.rx.as_raw_fd();
     // Set once the first poll() failure is logged, so a stuck driver doesn't
     // spam the log every 10ms while degraded to IDLE_SLEEP.
@@ -644,7 +648,7 @@ fn receiver_loop(loop_state: ReceiverLoop) {
             continue;
         }
 
-        let mut batch: Vec<Bytes> = Vec::with_capacity(RX_BATCH as usize);
+        batch.clear();
         recycle.clear();
 
         // arrival_ns stamped once per drained batch, mirroring the UDP path's
@@ -674,6 +678,18 @@ fn receiver_loop(loop_state: ReceiverLoop) {
 
                 let source_id = source_id_for(source_id_base, &divert_ports, dst_port);
 
+                // Raced against the other feeds BEFORE the copy below, on the
+                // UMEM bytes themselves. `should_forward` only reads the packet,
+                // and the borrow ends here — well before `reader.release()`
+                // returns the frame. A loser therefore costs a header walk and a
+                // shard lock instead of an allocation and a ~1.2 KB memcpy.
+                if race
+                    .as_ref()
+                    .is_some_and(|race| !race.should_forward(source_id, payload, arrival_ns))
+                {
+                    continue;
+                }
+
                 // One copy out of the UMEM into an owned `Bytes`. This is
                 // deliberate and it is not the next optimisation — it is what
                 // decouples frame lifetime from decoder retention.
@@ -691,15 +707,8 @@ fn receiver_loop(loop_state: ReceiverLoop) {
                 // measured in tens of microseconds.
                 let packet = Bytes::copy_from_slice(payload);
 
-                // Same order as the UDP listener: the race filter decides
-                // whether this is a first arrival, and only a first arrival is
-                // worth mirroring to the validator.
-                if race
-                    .as_ref()
-                    .is_some_and(|race| !race.should_forward(source_id, &packet, arrival_ns))
-                {
-                    continue;
-                }
+                // Only a first arrival is worth mirroring to the validator, and
+                // past the race filter above this is one.
                 if let Some(rt) = &retransmit {
                     rt.offer(&packet);
                 }
