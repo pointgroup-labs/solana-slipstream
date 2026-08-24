@@ -503,6 +503,20 @@ pub struct ShredDecoder {
     /// (spans FEC sets). Unlike `speculative_emitted` it needs no coding shred, so
     /// it salvages txs from a partially-received slot that never completes.
     slot_prefix_emitted: AHashMap<Slot, PrefixProgress>,
+    /// Slots where Reed-Solomon just synthesized at least one data shred, so the
+    /// slot-wide prefix walk may be able to move again. Drained every batch.
+    ///
+    /// Without this the walk is only ever advanced from the arriving-data-shred
+    /// loop, whose gate is `index == prefix_len` — a condition no future packet
+    /// can satisfy once recovery has filled that index. The walk then stalls for
+    /// the life of the slot and everything behind the hole waits for its FEC set
+    /// to complete instead of being delivered when its own bytes arrived.
+    ///
+    /// It self-healed only by accident, when the real shred turned up late from
+    /// another feed: `process_data_shred_inner` rejects it as a duplicate, but the
+    /// caller computed `spec_fec` *before* that call and ran the walk anyway. A
+    /// shred that only ever existed as a reconstruction had no such rescue.
+    prefix_retry_slots: AHashSet<Slot>,
     /// Signatures emitted speculatively, per slot. Every other decode path (FEC-set,
     /// cross-FEC join, full-slot) skips these, so a speculatively-emitted tx is never
     /// re-emitted no matter which path later decodes the set. Evicted with the slot.
@@ -575,6 +589,7 @@ impl ShredDecoder {
             unparseable_payloads: AHashMap::with_capacity(slot_capacity),
             speculative_emitted: AHashMap::with_capacity(fec_capacity),
             slot_prefix_emitted: AHashMap::with_capacity(slot_capacity),
+            prefix_retry_slots: AHashSet::with_capacity(slot_capacity),
             emitted_sigs: AHashMap::with_capacity(slot_capacity),
             slot_decode_stats: AHashMap::with_capacity(slot_capacity),
             slot_fec_sets_seen: AHashMap::with_capacity(slot_capacity),
@@ -1061,6 +1076,41 @@ impl ShredDecoder {
             }
             fec_set_ids.clear();
             self.updated_fec_sets = fec_set_ids;
+
+            // Reed-Solomon just synthesized data shreds. Re-drive the slot-wide
+            // prefix walk for those slots — it is the only parser continuous
+            // across FEC-set boundaries, so it is the one a filled hole can
+            // unstick, and the per-set parser cannot substitute for it (a set
+            // that does not begin on a chunk boundary fails at byte 0 and stays
+            // failed).
+            //
+            // Deliberately BEFORE the caller's `try_decode_fec_set` sweep: what
+            // the walk delivers early is then filtered out of the completion
+            // path by `emitted_sigs`/`skip_speculative` rather than emitted a
+            // second time, and the set still books its own success.
+            //
+            // Drained unconditionally — `try_fec_recovery` fills it whether or
+            // not speculation is on, and an ungated path would grow it forever.
+            if !self.prefix_retry_slots.is_empty() {
+                let mut retry = std::mem::take(&mut self.prefix_retry_slots);
+                if decode_inline && !self.disable_fec_set_path && !self.disable_speculative {
+                    // The stamp a recovery-completed set gets from the caller:
+                    // the batch that made it decodable, not the slot head.
+                    let arrival = arrivals.iter().copied().max().unwrap_or(0);
+                    inline_results.clear();
+                    for slot in retry.iter().copied() {
+                        let prev = self
+                            .slot_prefix_emitted
+                            .get(&slot)
+                            .map(|progress| progress.shreds)
+                            .unwrap_or(0);
+                        self.try_slot_prefix_emit(slot, prev, arrival, &mut inline_results);
+                    }
+                    self.batch_results.append(&mut inline_results);
+                }
+                retry.clear();
+                self.prefix_retry_slots = retry;
+            }
         }
     }
 
@@ -1309,6 +1359,11 @@ impl ShredDecoder {
                 self.min_slot_tracked = self.min_slot_tracked.min(fec_id.slot);
                 let slot_data = self.slots.entry(fec_id.slot).or_default();
 
+                // Counted, not assumed: `recovered_shreds` is non-empty here but
+                // every position can still be skipped (already present, or a
+                // corrupt `size_field`). Only a real insertion can unstick the
+                // prefix walk, so only that may schedule the retry below.
+                let mut synthesized = 0usize;
                 for (position, recovered_erasure_shard) in recovered_shreds {
                     let shred_index = fec_id.fec_set_index + position as u32;
 
@@ -1457,9 +1512,15 @@ impl ShredDecoder {
 
                     slot_data.shreds.insert(shred_index, shred_info);
                     self.metrics.shreds_added += 1;
+                    synthesized += 1;
                 }
 
                 self.updated_slots.insert(fec_id.slot);
+                if synthesized > 0 {
+                    // A hole the slot-wide prefix walk stopped at may have just
+                    // been filled — see `prefix_retry_slots`.
+                    self.prefix_retry_slots.insert(fec_id.slot);
+                }
             }
             None => {
                 self.fec_metrics.recovery_failures += 1;
@@ -3894,6 +3955,120 @@ mod tests {
             "a real shred confirming a synthesized position is a race win, not plain loss"
         );
         assert!(decoder.metrics().duplicates_skipped >= 1);
+    }
+
+    /// Two FEC sets in one slot, wired so the continuous slot walk is the ONLY
+    /// path that can deliver the tail. Returns `(wire, expected_total_txs)`.
+    ///
+    /// * set 0 (indices 0-3) is missing index 1 and gets it back from Reed-Solomon;
+    /// * set 4 (indices 4-7) has every data shred and **no** coding shred, so it
+    ///   can never complete and never reaches `try_decode_fec_set`;
+    /// * the entry chunk spans the set boundary, so set 4's payload starts
+    ///   mid-transaction — the per-set speculative parser reads garbage at byte 0,
+    ///   sets `failed` and stays failed.
+    fn slot_with_a_recovered_hole_and_an_uncompletable_tail() -> (Vec<Bytes>, usize) {
+        // Legacy erasure slice size (fec.rs's LEGACY_SIZE_OF_ERASURE_ENCODED_SLICE).
+        const SHARD_SIZE: usize = 1139;
+        let slot = 960;
+        let payload = entries_payload(&[
+            minimal_legacy_tx(41),
+            minimal_legacy_tx(42),
+            minimal_legacy_tx(43),
+        ]);
+        let step = payload.len() / 8;
+        let piece = |i: usize| -> &[u8] {
+            if i == 7 {
+                &payload[step * 7..]
+            } else {
+                &payload[step * i..step * (i + 1)]
+            }
+        };
+        let d: Vec<Bytes> = (0..8)
+            .map(|i| {
+                let fec_set_index = if i < 4 { 0 } else { 4 };
+                legacy_data_shred_fec(slot, i as u32, fec_set_index, 0, piece(i))
+            })
+            .collect();
+
+        // Real parity over set 0's padded shards, so withholding index 1 recovers
+        // rather than merely failing.
+        let mut shards: Vec<Vec<u8>> = vec![
+            pad_to_shard(&d[0], SHARD_SIZE),
+            pad_to_shard(&d[1], SHARD_SIZE),
+            pad_to_shard(&d[2], SHARD_SIZE),
+            pad_to_shard(&d[3], SHARD_SIZE),
+            vec![0u8; SHARD_SIZE],
+            vec![0u8; SHARD_SIZE],
+            vec![0u8; SHARD_SIZE],
+            vec![0u8; SHARD_SIZE],
+        ];
+        let rs = slipstream_reed_solomon::ReedSolomon::new(4, 4).unwrap();
+        rs.encode(&mut shards).unwrap();
+        let c0 = legacy_coding_shred_with_parity(slot, 8, 0, 4, 4, 0, &shards[4]);
+
+        let wire = vec![
+            d[0].clone(),
+            d[2].clone(),
+            d[3].clone(),
+            d[4].clone(),
+            d[5].clone(),
+            d[6].clone(),
+            d[7].clone(),
+            c0,
+        ];
+        (wire, 3)
+    }
+
+    /// A hole filled ONLY by Reed-Solomon must restart the slot-wide prefix walk.
+    ///
+    /// Before `prefix_retry_slots` this read **1** transaction, not 3: the walk
+    /// stopped at index 1, and its `index == prefix_len` gate can never be
+    /// satisfied again once recovery has filled that index — the shred that would
+    /// carry it only ever existed as a reconstruction. Everything past the hole
+    /// then waited for a FEC set that, here, never completes at all.
+    #[test]
+    fn recovery_unsticks_the_slot_prefix_walk() {
+        let (wire, expected) = slot_with_a_recovered_hole_and_an_uncompletable_tail();
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(true);
+
+        let results = decoder.process_packets_arrival(&wire, 1_000);
+        let mut sigs: Vec<Bytes> = results
+            .iter()
+            .flat_map(|r| r.transactions.iter().map(|t| t.signature.clone()))
+            .collect();
+        let emitted = sigs.len();
+        sigs.sort();
+        sigs.dedup();
+        assert_eq!(
+            sigs.len(),
+            emitted,
+            "a signature the walk delivered must not also come off the completion path"
+        );
+        assert_eq!(
+            sigs.len(),
+            expected,
+            "the walk must cross the recovered hole and deliver the whole slot"
+        );
+    }
+
+    /// The negative control for the test above: with speculation off, the same
+    /// wire yields only what the completion path can reach on its own — set 0's
+    /// first transaction. That is what pins the difference to the retry rather
+    /// than to anything incidental in the fixture.
+    #[test]
+    fn without_speculation_the_uncompletable_tail_stays_undelivered() {
+        let (wire, expected) = slot_with_a_recovered_hole_and_an_uncompletable_tail();
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(false);
+
+        let results = decoder.process_packets_arrival(&wire, 1_000);
+        let txs: usize = results.iter().map(|r| r.transactions.len()).sum();
+        assert_eq!(
+            txs, 1,
+            "only the transaction that fits entirely inside set 0 can be decoded"
+        );
+        assert!(txs < expected);
     }
 
     /// The Reed-Solomon wait is excluded from `first_seen_ns` by construction —
