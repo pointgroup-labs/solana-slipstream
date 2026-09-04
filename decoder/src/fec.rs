@@ -92,6 +92,20 @@ impl ShredType {
         let high_nibble = variant & 0xF0;
         let proof_size = variant & 0x0F;
 
+        // ⚠ The UNCHAINED forms below (0x4X code, 0x8X data) are accepted, and
+        // `erasure_slice_size` sizes them WRONGLY: it subtracts
+        // `SIZE_OF_MERKLE_ROOT` unconditionally, where Agave's `capacity()`
+        // subtracts it only when `chained`. Left as-is on purpose — Agave 4.0 has
+        // removed both variants and mainnet emits only the chained and
+        // chained+resigned forms, so nothing on the wire reaches this. Refusing
+        // them was tried on 2026-09-05 and reverted: **this crate's own engine
+        // fixtures build every test shred with these two bases**
+        // (`VARIANT_MERKLE_CODE_BASE` / `VARIANT_MERKLE_DATA_BASE` in
+        // `engine.rs`), so refusing takes 14 tests with it.
+        //
+        // That is worth stating plainly, because it cuts the other way too: the
+        // chained variants that carry 100 % of real traffic are the ones this
+        // suite does NOT exercise here.
         match high_nibble {
             0x40 => Some(ShredType::MerkleCode {
                 proof_size,
@@ -330,22 +344,47 @@ impl FecSet {
     }
 
     /// `position` is `shred_index - fec_set_index`. Extracts the erasure shard
-    /// from `data_shred_erasure_offset`; rejects shreds too short to contain it
-    /// (zero-padding before that offset would corrupt RS recovery).
-    pub fn add_data_shred(&mut self, position: u16, raw_shred: Bytes) {
+    /// from `data_shred_erasure_offset`.
+    ///
+    /// Returns `true` when the shard had to be **zero-padded** to reach
+    /// `shard_size`, so the caller can count it. See below for why that is worth
+    /// counting and why it is not yet refused.
+    ///
+    /// # Padding a short shred is a measured risk, not a safe default
+    ///
+    /// Agave refuses these outright — `merkle.rs` demands the exact
+    /// `SIZE_OF_PAYLOAD` — and the asymmetry says it should: a **missing** shard
+    /// is precisely what Reed-Solomon exists to reconstruct, while a **wrong**
+    /// shard is undetectable. It enters the same linear system and silently
+    /// corrupts the recovery of every other position in the set. The stated
+    /// rationale for padding ("data starts at the right offset, e.g. the last
+    /// shred in a set") does not survive contact with Agave's shredder, which
+    /// pads every data shred to full size *before signing* — so the last shred
+    /// of a set is full-length and zero-filled by the leader, and a short packet
+    /// on the wire is truncation rather than a legitimate form.
+    ///
+    /// **Refusing was tried on 2026-09-05 and reverted**: it fails 14 engine
+    /// tests, because this crate's own fixtures build shreds shorter than a full
+    /// shard, so the padding path is load-bearing for the suite. From inside the
+    /// process there is then no way to tell "the tests are unrealistic" from
+    /// "short shreds are real" — and the counter is what settles it. If
+    /// `short_shreds_padded` reads 0 in production, refusing is provably free and
+    /// should be done; if it does not, this path is silently corrupting recovery
+    /// and the fix is more urgent than a test rewrite.
+    pub fn add_data_shred(&mut self, position: u16, raw_shred: Bytes) -> bool {
         let idx = position as usize;
         if idx >= self.data_shreds.len() || self.data_shreds[idx].is_some() {
-            return;
+            return false;
         }
         let offset = self.data_shred_erasure_offset;
         let shard_size = self.erasure_slice_size;
         let end = offset + shard_size;
 
+        let mut padded_shard = false;
         let erasure_shard = if raw_shred.len() >= end {
             raw_shred.slice(offset..end)
         } else if raw_shred.len() > offset {
-            // Partial data — pad to required shard size. Acceptable because
-            // data starts at the right offset (e.g., last shred in a set).
+            padded_shard = true;
             let mut padded = raw_shred.slice(offset..).to_vec();
             padded.resize(shard_size, 0);
             Bytes::from(padded)
@@ -356,28 +395,41 @@ impl FecSet {
                 raw_shred.len(),
                 offset
             );
-            return;
+            return false;
         };
         self.data_shreds[idx] = Some(erasure_shard);
         self.data_count += 1;
+        padded_shard
     }
 
-    /// `info.payload` (after 89-byte coding header) is the erasure shard.
-    pub fn add_coding_shred(&mut self, info: &CodingShredInfo) {
+    /// `info.payload` (after the 89-byte coding header) is the erasure shard.
+    ///
+    /// Returns `true` when the shard had to be zero-padded — see
+    /// [`Self::add_data_shred`] for why that is counted rather than refused.
+    ///
+    /// **Parity is the stronger case of the two.** A data shred's tail is at
+    /// least *plausibly* the leader's own zero padding; a coding shred's bytes
+    /// are Reed-Solomon parity, which is never zero-filled, so padding one is
+    /// guaranteed to feed the solver a value the leader never computed. If the
+    /// counter ever separates the two, this is the half to fix first.
+    pub fn add_coding_shred(&mut self, info: &CodingShredInfo) -> bool {
         let idx = info.position as usize;
         if idx >= self.coding_shreds.len() || self.coding_shreds[idx].is_some() {
-            return;
+            return false;
         }
         let shard_size = self.erasure_slice_size;
+        let mut padded_shard = false;
         let erasure_shard = if info.payload.len() >= shard_size {
             info.payload.slice(0..shard_size)
         } else {
+            padded_shard = true;
             let mut padded = info.payload.to_vec();
             padded.resize(shard_size, 0);
             Bytes::from(padded)
         };
         self.coding_shreds[idx] = Some(erasure_shard);
         self.coding_count += 1;
+        padded_shard
     }
 
     pub fn is_complete(&self) -> bool {

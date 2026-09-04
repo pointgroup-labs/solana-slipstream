@@ -1213,7 +1213,9 @@ impl ShredDecoder {
                     let position = delta as u16;
                     if let Some(fec_set) = self.fec_sets.get_mut(&fec_id) {
                         // FEC operates on full shred data (header + payload), not just payload.
-                        fec_set.add_data_shred(position, raw_data);
+                        if fec_set.add_data_shred(position, raw_data) {
+                            self.metrics.short_shreds_padded += 1;
+                        }
                         self.updated_fec_sets.insert(fec_id);
                         if fec_set.is_complete() {
                             self.completed_fec_sets.push(fec_id);
@@ -1277,7 +1279,9 @@ impl ShredDecoder {
             }
         };
 
-        fec_set.add_coding_shred(&coding_info);
+        if fec_set.add_coding_shred(&coding_info) {
+            self.metrics.short_shreds_padded += 1;
+        }
         self.updated_fec_sets.insert(fec_id);
 
         // Data shreds that arrived before any coding shred defined this set were
@@ -1285,6 +1289,10 @@ impl ShredDecoder {
         // at creation. Every later data shred lands in the set directly via
         // `process_data_shred_inner`, so repeating this per coding shred would
         // re-probe and re-clone all 64 positions for nothing — ~32× per set.
+        // Tallied locally and folded in below: `fec_set` is a mutable borrow out
+        // of `self.fec_sets` and `self.slots` is read here, so touching
+        // `self.stats` inside the loop would not borrow-check.
+        let mut short_refused = 0u64;
         if created {
             let fec_start = coding_info.fec_set_index;
             let fec_end = fec_start + coding_info.num_data_shreds as u32;
@@ -1292,13 +1300,17 @@ impl ShredDecoder {
                 for shred_index in fec_start..fec_end {
                     if let Some(shred_info) = slot_data.shreds.get(&shred_index) {
                         let position = (shred_index - fec_start) as u16;
-                        fec_set.add_data_shred(position, shred_info.raw_data.clone());
+                        if fec_set.add_data_shred(position, shred_info.raw_data.clone()) {
+                            short_refused += 1;
+                        }
                     }
                 }
             }
         }
 
-        if fec_set.is_complete() {
+        let complete = fec_set.is_complete();
+        self.metrics.short_shreds_padded += short_refused;
+        if complete {
             self.completed_fec_sets.push(fec_id);
         }
     }

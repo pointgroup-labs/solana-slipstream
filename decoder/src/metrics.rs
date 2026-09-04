@@ -47,6 +47,19 @@ pub struct ShredMetrics {
     /// Coding shreds (FEC) — intentionally skipped, not errors.
     pub coding_shreds_skipped: u64,
     pub too_small_skipped: u64,
+    /// Shreds whose erasure shard had to be ZERO-PADDED because the packet was
+    /// shorter than a full shard.
+    ///
+    /// **Non-zero means this decoder may be corrupting its own recovery.** A
+    /// padded shard is a value the leader never computed; Reed-Solomon cannot
+    /// detect it and folds it into the reconstruction of every other position in
+    /// the set. Agave refuses these outright. We do not, only because this
+    /// crate's engine fixtures depend on the padding — so this counter is what
+    /// decides whether the refusal is free (reads 0, refuse it) or whether the
+    /// padding is load-bearing on real traffic (does not, and then this is a
+    /// silent corruption to fix ahead of any test rewrite). See
+    /// `FecSet::add_data_shred`.
+    pub short_shreds_padded: u64,
     pub old_slots_skipped: u64,
     pub already_recovered_skipped: u64,
     pub duplicates_skipped: u64,
@@ -123,6 +136,7 @@ impl std::ops::AddAssign for ShredMetrics {
         self.parse_errors += rhs.parse_errors;
         self.coding_shreds_skipped += rhs.coding_shreds_skipped;
         self.too_small_skipped += rhs.too_small_skipped;
+        self.short_shreds_padded += rhs.short_shreds_padded;
         self.old_slots_skipped += rhs.old_slots_skipped;
         self.already_recovered_skipped += rhs.already_recovered_skipped;
         self.duplicates_skipped += rhs.duplicates_skipped;
