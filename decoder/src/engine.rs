@@ -2717,6 +2717,25 @@ struct TxSpans {
 fn parse_transaction_spans(data: &[u8], pos: &mut usize) -> PartialParse<TxSpans> {
     let mut p = *pos;
 
+    // Transaction v1 (SIMD-0385) — see `crate::txv1`. The tri-state walk maps
+    // straight onto `PartialParse`, and keeping `Incomplete` distinct from
+    // `Invalid` is what lets the speculative path wait for more shreds rather
+    // than write the slot off.
+    if data.get(p) == Some(&crate::txv1::V1_PREFIX) {
+        return match crate::txv1::walk(data, p) {
+            crate::txv1::V1Walk::Complete(s) => {
+                *pos = s.end;
+                PartialParse::Complete(TxSpans {
+                    sig_start: s.sig_start,
+                    keys_start: s.keys_start,
+                    num_keys: s.num_keys,
+                })
+            }
+            crate::txv1::V1Walk::Incomplete => PartialParse::Incomplete,
+            crate::txv1::V1Walk::Invalid => PartialParse::Invalid,
+        };
+    }
+
     let num_sigs = match read_short_vec_len_partial(data, &mut p) {
         PartialParse::Complete(n) if n > 0 && n <= 256 => n,
         PartialParse::Complete(_) | PartialParse::Invalid => return PartialParse::Invalid,
@@ -2877,6 +2896,25 @@ pub fn parse_transaction_fast(
     String,
 > {
     let buf: &[u8] = data;
+
+    // Transaction v1 (SIMD-0385) carries its discriminator at offset 0 and its
+    // signatures in the tail — see `crate::txv1`. Branch before the
+    // signature-count read, which would otherwise consume the discriminator.
+    if buf.get(*pos) == Some(&crate::txv1::V1_PREFIX) {
+        let start = *pos;
+        return match crate::txv1::walk(buf, start) {
+            crate::txv1::V1Walk::Complete(s) => {
+                *pos = s.end;
+                Ok((
+                    data.slice(s.sig_start..s.sig_start + 64),
+                    s.keys_start,
+                    s.num_keys,
+                ))
+            }
+            crate::txv1::V1Walk::Incomplete => Err("v1 transaction truncated".to_string()),
+            crate::txv1::V1Walk::Invalid => Err("malformed v1 transaction".to_string()),
+        };
+    }
 
     // Signatures: short_vec of [u8; 64]
     let num_sigs = read_short_vec_len(buf, pos)?;

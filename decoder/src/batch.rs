@@ -238,6 +238,22 @@ fn parse_solana_tx_from_batch(
 ) -> Option<DecodedTransaction> {
     let tx_start = *pos;
 
+    // Transaction v1 (SIMD-0385) is a different envelope, not another value of
+    // the v0 version byte — see `crate::txv1`. It must branch here, before the
+    // signature-count read below consumes its discriminator.
+    if buf.get(tx_start) == Some(&crate::txv1::V1_PREFIX) {
+        let crate::txv1::V1Walk::Complete(spans) = crate::txv1::walk(buf, tx_start) else {
+            return None;
+        };
+        *pos = spans.end;
+        return Some(DecodedTransaction {
+            data: body.slice(tx_start..spans.end),
+            signature: body.slice(spans.sig_start..spans.sig_start + 64),
+            keys_offset: (spans.keys_start - tx_start) as u32,
+            num_keys: spans.num_keys as u16,
+        });
+    }
+
     let num_sigs = read_compact_u16(buf, pos)?;
     if num_sigs == 0 || num_sigs > 256 {
         return None;
@@ -470,6 +486,87 @@ mod tests {
         Bytes::from(buf)
     }
 
+    /// A minimal transaction v1 (SIMD-0385), in the canonical byte layout taken
+    /// from `solana-message` 4.2.4's own `byte_layout_without_config` test —
+    /// which builds its expectation by hand from the proposal and asserts the
+    /// canonical serializer matches it.
+    fn minimal_v1_tx(signature_byte: u8) -> Vec<u8> {
+        let mut tx = vec![crate::txv1::V1_PREFIX];
+        tx.extend_from_slice(&[1, 0, 0]); // header: one required signature
+        tx.extend_from_slice(&0u32.to_le_bytes()); // config mask
+        tx.extend_from_slice(&[0xABu8; 32]); // lifetime specifier
+        tx.push(0); // num_instructions
+        tx.push(1); // num_addresses
+        tx.extend_from_slice(&[2u8; 32]); // fee payer
+        tx.extend_from_slice(&[signature_byte; 64]); // signatures, in the TAIL
+        tx
+    }
+
+    /// Batch packet carrying `txs` as consecutive tx entries.
+    fn batch_packet_with_txs(slot: u64, txs: &[Vec<u8>]) -> Bytes {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&slot.to_le_bytes());
+        buf.extend_from_slice(&(txs.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // field3
+
+        for (i, tx) in txs.iter().enumerate() {
+            if i > 0 {
+                buf.extend_from_slice(&0u64.to_le_bytes()); // separator
+            }
+            buf.extend_from_slice(&[0xBBu8; 32]); // tx_hash (unused)
+            buf.extend_from_slice(&1u64.to_le_bytes()); // entry_type = 1
+            buf.extend_from_slice(tx);
+        }
+        Bytes::from(buf)
+    }
+
+    /// **The bug this module's v1 support exists for.**
+    ///
+    /// `parse_batch` cannot skip a transaction whose length it does not know,
+    /// so a failed tx parse `break`s out of the whole batch. Before `txv1`, a
+    /// v1 transaction failed that parse — and took every transaction behind it
+    /// in the same batch with it, silently, as a `tx_parse_errors` bump nothing
+    /// exported.
+    ///
+    /// Asserting only that the v1 transaction decodes would not catch a
+    /// regression here: what matters is the one AFTER it.
+    #[test]
+    fn a_v1_transaction_does_not_truncate_the_batch_behind_it() {
+        let slot = 412_000_000u64;
+        let packet = batch_packet_with_txs(
+            slot,
+            &[minimal_legacy_tx(11), minimal_v1_tx(22), minimal_legacy_tx(33)],
+        );
+
+        let mut metrics = BatchMetrics::default();
+        let result = parse_batch(&packet, &mut metrics, 0).expect("expected a decode result");
+
+        assert_eq!(
+            result.transactions.len(),
+            3,
+            "the legacy transaction AFTER the v1 one must survive"
+        );
+        assert_eq!(result.transactions[0].signature.as_ref(), &[11u8; 64]);
+        assert_eq!(result.transactions[1].signature.as_ref(), &[22u8; 64]);
+        assert_eq!(result.transactions[2].signature.as_ref(), &[33u8; 64]);
+        assert_eq!(metrics.tx_parse_errors, 0);
+    }
+
+    /// v1 inlines every address, so the key span a consumer scans must cover the
+    /// whole account set — there is nothing else to load it from.
+    #[test]
+    fn a_v1_transaction_exposes_its_inline_keys() {
+        let packet = batch_packet_with_txs(412_000_000, &[minimal_v1_tx(44)]);
+        let mut metrics = BatchMetrics::default();
+        let result = parse_batch(&packet, &mut metrics, 0).expect("expected a decode result");
+
+        let tx = &result.transactions[0];
+        assert_eq!(tx.num_keys, 1);
+        let at = tx.keys_offset as usize;
+        assert_eq!(&tx.data[at..at + 32], &[2u8; 32]);
+    }
+
+    #[test]
     #[test]
     fn batch_tx_entry_extraction() {
         let slot = 412_000_000u64;
