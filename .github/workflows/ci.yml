@@ -2,12 +2,14 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel on main: the per-commit result is the only record of which
+  # commit turned the branch red.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -25,9 +27,21 @@ env:
 #   protobuf-compiler → proto/build.rs (tonic-prost-build)
 #   libpcap-dev       → `pcap`, a server dependency and a decoder dev-dependency
 #   libclang-dev      → bindgen ← librocksdb-sys ← solana-ledger ← slipstream-bench
+#
+# The compiling jobs pass `rustflags: ''` because setup-rust-toolchain otherwise
+# exports RUSTFLAGS=-D warnings, and an env RUSTFLAGS *replaces* `target.*.rustflags`
+# instead of merging — which silently drops `-C target-cpu=x86-64-v3` from
+# .cargo/config.toml and stops CI from building the codegen production runs.
+# Warnings stay denied where they belong: on clippy's own command line.
+#
+# The `if` on every job drops the pull_request run for same-repo branches, which
+# `push` already covers — clippy alone costs ~28 min. Fork PRs get no push event,
+# so they keep it.
 jobs:
   fmt:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -35,22 +49,39 @@ jobs:
 
   clippy:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libpcap-dev libclang-dev
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ''
+      # librocksdb-sys 0.17.3 opens RocksDB's three-way CRC32C kernel on AVX2 but
+      # never passes -mpclmul, so target-cpu=x86-64-v3 cannot build it. NO_PCLMUL is
+      # RocksDB's own opt-out, as taken upstream in zaidoon1/rust-rocksdb#278 (fixed
+      # in 0.19, which rocksdb 0.24's `^0.17.3` cannot reach). Only --all-targets
+      # reaches it, via the bench crate's solana-ledger dev-dependency.
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        env:
+          CXXFLAGS: -DNO_PCLMUL
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libpcap-dev libclang-dev
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ''
       - run: cargo test --workspace --locked
 
   audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v1
