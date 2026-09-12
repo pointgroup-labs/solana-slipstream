@@ -953,7 +953,10 @@ mod tests {
         let allocation = small.as_ptr();
         let packet = packet_from_filled_buffer(&mut small);
         assert_eq!(packet.len(), 1232);
-        assert!(small.is_empty(), "the slot must be reusable for the next recv");
+        assert!(
+            small.is_empty(),
+            "the slot must be reusable for the next recv"
+        );
         assert_eq!(
             small.as_ptr(),
             allocation,

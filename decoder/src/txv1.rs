@@ -129,7 +129,12 @@ pub(crate) fn walk(data: &[u8], start: usize) -> V1Walk {
         return V1Walk::Invalid;
     }
 
-    let mask = u32::from_le_bytes([data[head + 3], data[head + 4], data[head + 5], data[head + 6]]);
+    let mask = u32::from_le_bytes([
+        data[head + 3],
+        data[head + 4],
+        data[head + 5],
+        data[head + 6],
+    ]);
     let Some(config_len) = config_values_len(mask) else {
         return V1Walk::Invalid;
     };
@@ -231,7 +236,11 @@ mod tests {
         let V1Walk::Complete(s) = walk(&w, 0) else {
             panic!("canonical v1 must span");
         };
-        assert_eq!(s.end, w.len(), "the span must consume the whole transaction");
+        assert_eq!(
+            s.end,
+            w.len(),
+            "the span must consume the whole transaction"
+        );
         assert_eq!(s.keys_start, 1 + FIXED_HEADER_SIZE);
         assert_eq!(s.num_keys, 2);
         assert_eq!(&w[s.sig_start..s.end], &[7u8; 64]);

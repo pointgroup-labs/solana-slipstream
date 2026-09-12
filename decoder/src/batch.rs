@@ -535,7 +535,11 @@ mod tests {
         let slot = 412_000_000u64;
         let packet = batch_packet_with_txs(
             slot,
-            &[minimal_legacy_tx(11), minimal_v1_tx(22), minimal_legacy_tx(33)],
+            &[
+                minimal_legacy_tx(11),
+                minimal_v1_tx(22),
+                minimal_legacy_tx(33),
+            ],
         );
 
         let mut metrics = BatchMetrics::default();
@@ -566,7 +570,6 @@ mod tests {
         assert_eq!(&tx.data[at..at + 32], &[2u8; 32]);
     }
 
-    #[test]
     #[test]
     fn batch_tx_entry_extraction() {
         let slot = 412_000_000u64;
