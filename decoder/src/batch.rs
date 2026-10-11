@@ -251,6 +251,7 @@ fn parse_solana_tx_from_batch(
             signature: body.slice(spans.sig_start..spans.sig_start + 64),
             keys_offset: (spans.keys_start - tx_start) as u32,
             num_keys: spans.num_keys as u16,
+            own_arrival_ns: 0,
         });
     }
 
@@ -380,6 +381,7 @@ fn parse_solana_tx_from_batch(
         // `keys_start` indexes `body`; rebase onto the tx slice.
         keys_offset: (keys_start - tx_start) as u32,
         num_keys,
+        own_arrival_ns: 0,
     })
 }
 

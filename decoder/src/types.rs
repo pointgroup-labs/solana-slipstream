@@ -20,9 +20,27 @@ pub struct DecodedTransaction {
     /// Offset of the 32-byte account-key array within `data`.
     pub keys_offset: u32,
     pub num_keys: u16,
+    /// Unix-epoch ns at which the LAST of the data shreds holding this
+    /// transaction's bytes arrived (a Reed-Solomon-rebuilt shred counts at the
+    /// batch that rebuilt it) — the earliest instant it could have been decoded
+    /// had no earlier byte of the slot been required. `0` = not stamped: only
+    /// the slot-prefix, speculative and single-FEC-set paths stamp it.
+    pub own_arrival_ns: u64,
 }
 
 impl DecodedTransaction {
+    /// How long this transaction sat whole on the wire before the decoder could
+    /// emit it: `emitted_at_ns − own_arrival_ns`, with `emitted_at_ns` its
+    /// result's [`DecodeResult::first_seen_ns`]. Non-zero only when delivery
+    /// waited on some other shred — an earlier hole, or on the FEC-set paths
+    /// the rest of the set; `None` when the path does not stamp it. NEGATIVE
+    /// when the stamps are inverted (independent listener threads can process
+    /// a later-stamped shred first) — count those, never clamp them to zero.
+    #[inline]
+    pub fn own_wait_ns(&self, emitted_at_ns: u64) -> Option<i64> {
+        (self.own_arrival_ns != 0).then(|| emitted_at_ns as i64 - self.own_arrival_ns as i64)
+    }
+
     #[inline]
     pub fn signature_string(&self) -> String {
         bs58::encode(&self.signature).into_string()

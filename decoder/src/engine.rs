@@ -130,6 +130,10 @@ struct ShredInfo {
     /// downstream takes a minimum over these, so one fabricated zero would drag
     /// the whole slot's estimate to the floor and inflate every other sample.
     reference_tick: Option<u8>,
+    /// Unix-epoch ns this shred became available: its first copy's wire
+    /// arrival, or for a Reed-Solomon-rebuilt shred the arrival stamp of the
+    /// batch that rebuilt it. Set on insertion into `SlotData`; 0 before that.
+    arrival_ns: u64,
     /// Data portion only (after headers).
     payload: Bytes,
     /// Full packet — needed for FEC recovery which operates on the whole shred.
@@ -169,6 +173,12 @@ struct PrefixParser {
     /// to `parse_available` to avoid a per-call allocation; always drained
     /// before returning.
     pending: Vec<(usize, usize, TxSpans)>,
+    /// Who brought each byte of `buffer`: `(end, arrival_ns)` per non-empty
+    /// shred appended, ascending `end` and covering the buffer from 0 (bytes
+    /// carried over a freeze collapse to one run). Lets the single parse stamp
+    /// each tx with the latest arrival among its OWN bytes. Reused like
+    /// `pending`.
+    arrivals: Vec<(usize, u64)>,
 }
 
 impl PrefixParser {
@@ -179,12 +189,20 @@ impl PrefixParser {
             state: PrefixParserState::ChunkLen,
             failed: false,
             pending: Vec::new(),
+            arrivals: Vec::new(),
         }
     }
 
+    #[cfg(test)]
     fn append(&mut self, payload: &[u8]) {
+        self.append_at(payload, 0);
+    }
+
+    /// Append one shred's payload, which arrived at `arrival_ns`.
+    fn append_at(&mut self, payload: &[u8], arrival_ns: u64) {
         if !payload.is_empty() {
             self.buffer.extend_from_slice(payload);
+            self.arrivals.push((self.buffer.len(), arrival_ns));
         }
     }
 
@@ -272,7 +290,9 @@ impl PrefixParser {
         }
 
         if self.pos > 0 {
-            let chunk: Bytes = self.buffer.split_to(self.pos).freeze();
+            let consumed = self.pos;
+            let chunk: Bytes = self.buffer.split_to(consumed).freeze();
+            let mut run = 0;
             for (tx_start, tx_end, spans) in self.pending.drain(..) {
                 out.push(DecodedTransaction {
                     data: chunk.slice(tx_start..tx_end),
@@ -280,7 +300,19 @@ impl PrefixParser {
                     // Spans are recorded against `chunk`; rebase onto the tx slice.
                     keys_offset: (spans.keys_start - tx_start) as u32,
                     num_keys: spans.num_keys as u16,
+                    own_arrival_ns: latest_arrival(&self.arrivals, &mut run, tx_start, tx_end),
                 });
+            }
+            // Rebase the runs onto what is left: the unconsumed bytes keep the
+            // latest arrival among them, as one run.
+            let carried = self
+                .arrivals
+                .iter()
+                .filter(|&&(end, _)| end > consumed)
+                .fold(0, |own, &(_, arrival)| own.max(arrival));
+            self.arrivals.clear();
+            if !self.buffer.is_empty() {
+                self.arrivals.push((self.buffer.len(), carried));
             }
             self.pos = 0;
         }
@@ -302,6 +334,28 @@ impl Default for PrefixParser {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Latest arrival among the bytes `[start, end)` of a buffer described by
+/// `runs` — `(end, arrival_ns)` per non-empty shred, ascending `end`, covering
+/// the buffer from 0. `cursor` is the first run that can hold `start`; callers
+/// pass ascending spans, so it only moves forward. 0 if the runs fall short.
+#[inline]
+fn latest_arrival(runs: &[(usize, u64)], cursor: &mut usize, start: usize, end: usize) -> u64 {
+    while runs
+        .get(*cursor)
+        .is_some_and(|&(run_end, _)| run_end <= start)
+    {
+        *cursor += 1;
+    }
+    let mut own = 0;
+    for &(run_end, arrival) in runs.get(*cursor..).unwrap_or_default() {
+        own = own.max(arrival);
+        if run_end >= end {
+            return own;
+        }
+    }
+    0
 }
 
 #[derive(Debug, Default)]
@@ -421,6 +475,7 @@ fn parse_shred(data: Bytes, storage: ShredStorage) -> ParseResult {
         fec_set_index,
         is_last_in_slot,
         reference_tick,
+        arrival_ns: 0,
         payload,
         raw_data,
         fec_recovered: false,
@@ -1070,9 +1125,12 @@ impl ShredDecoder {
         }
 
         if self.fec_enabled {
+            // The stamp a recovery-completed set — and every shred it rebuilds —
+            // gets: the batch that made it decodable, not the slot head.
+            let batch_arrival = arrivals.iter().copied().max().unwrap_or(0);
             let mut fec_set_ids = std::mem::take(&mut self.updated_fec_sets);
             for fec_set_id in &fec_set_ids {
-                self.try_fec_recovery(*fec_set_id);
+                self.try_fec_recovery(*fec_set_id, batch_arrival);
             }
             fec_set_ids.clear();
             self.updated_fec_sets = fec_set_ids;
@@ -1094,9 +1152,9 @@ impl ShredDecoder {
             if !self.prefix_retry_slots.is_empty() {
                 let mut retry = std::mem::take(&mut self.prefix_retry_slots);
                 if decode_inline && !self.disable_fec_set_path && !self.disable_speculative {
-                    // The stamp a recovery-completed set gets from the caller:
-                    // the batch that made it decodable, not the slot head.
-                    let arrival = arrivals.iter().copied().max().unwrap_or(0);
+                    // Same stamp as the shreds recovery just rebuilt, so a tx
+                    // straddling the filled hole reads `own_wait_ns` == 0.
+                    let arrival = batch_arrival;
                     inline_results.clear();
                     for slot in retry.iter().copied() {
                         let prev = self
@@ -1114,7 +1172,7 @@ impl ShredDecoder {
         }
     }
 
-    fn process_data_shred_inner(&mut self, shred_info: ShredInfo, now_ns: u64) {
+    fn process_data_shred_inner(&mut self, mut shred_info: ShredInfo, now_ns: u64) {
         if self.highest_slot_seen.saturating_sub(self.slot_lookback) > shred_info.slot {
             self.metrics.old_slots_skipped += 1;
             return;
@@ -1192,6 +1250,7 @@ impl ShredDecoder {
                 }
             }
 
+            shred_info.arrival_ns = now_ns;
             slot_data.shreds.insert(index, shred_info);
             is_new_slot
         };
@@ -1315,7 +1374,8 @@ impl ShredDecoder {
         }
     }
 
-    fn try_fec_recovery(&mut self, fec_id: FecSetId) {
+    /// `now_ns` stamps every shred this rebuilds — see `ShredInfo::arrival_ns`.
+    fn try_fec_recovery(&mut self, fec_id: FecSetId, now_ns: u64) {
         let (can_recover, is_complete) = {
             let Some(fec_set) = self.fec_sets.get(&fec_id) else {
                 return;
@@ -1516,6 +1576,7 @@ impl ShredDecoder {
                         fec_set_index: fec_id.fec_set_index,
                         is_last_in_slot,
                         reference_tick,
+                        arrival_ns: now_ns,
                         payload,
                         raw_data: recovered_data,
                         fec_recovered: true,
@@ -1761,6 +1822,9 @@ impl ShredDecoder {
                                 // Rebased onto `tx_bytes`, which starts at tx_start.
                                 keys_offset: (keys_offset - tx_start) as u32,
                                 num_keys: num_keys as u16,
+                                // Stamped by `try_decode_fec_set`, the one caller
+                                // that knows which shred each byte came from.
+                                own_arrival_ns: 0,
                             });
                             tx_ends.push(pos);
                         }
@@ -1848,7 +1912,7 @@ impl ShredDecoder {
         let progress = speculative_emitted.entry(fec_id).or_default();
         let mut prefix_len = prev_len;
         while let Some(shred) = slot_data.shreds.get(&(fec_id.fec_set_index + prefix_len)) {
-            progress.parser.append(&shred.payload);
+            progress.parser.append_at(&shred.payload, shred.arrival_ns);
             prefix_len += 1;
         }
         // Kept in lockstep with the appends above: `shreds` must always be the
@@ -1911,7 +1975,7 @@ impl ShredDecoder {
         let progress = slot_prefix_emitted.entry(slot).or_default();
         let mut prefix_len = prev_len;
         while let Some(shred) = slot_data.shreds.get(&prefix_len) {
-            progress.parser.append(&shred.payload);
+            progress.parser.append_at(&shred.payload, shred.arrival_ns);
             prefix_len += 1;
         }
         progress.shreds = prefix_len;
@@ -2053,6 +2117,10 @@ impl ShredDecoder {
         // Byte ranges within `payload` contributed by a synthesized (RS-filled)
         // shred, used below to attribute individual txs rather than the whole set.
         let mut synth_ranges: Vec<(usize, usize)> = Vec::new();
+        // `(end, arrival_ns)` per non-empty data shred, for each tx's
+        // `own_arrival_ns` below. `num_data` ≤ 64 (`parse_coding_shred`).
+        let mut runs = [(0usize, 0u64); 64];
+        let mut num_runs = 0;
 
         for i in 0..num_data {
             let shred_idx = fec_id.fec_set_index + i;
@@ -2060,6 +2128,10 @@ impl ShredDecoder {
                 Some(shred) => {
                     let start = payload.len();
                     payload.extend_from_slice(&shred.payload);
+                    if payload.len() > start && num_runs < runs.len() {
+                        runs[num_runs] = (payload.len(), shred.arrival_ns);
+                        num_runs += 1;
+                    }
                     if i < 64 && synthesized & (1u64 << i) != 0 {
                         synth_ranges.push((start, payload.len()));
                     }
@@ -2186,10 +2258,19 @@ impl ShredDecoder {
         let seen = self.emitted_sigs.get(&fec_id.slot);
         let mut emit_txs = Vec::with_capacity(transactions.len());
         let mut emit_recovery_dependent = Vec::with_capacity(transactions.len());
-        for (tx, depends) in transactions.into_iter().zip(recovery_dependent) {
+        // A tx's span starts at `end − len`, not at the previous tx's end, so an
+        // entry header in an earlier shred cannot raise its stamp.
+        let mut run = 0;
+        for ((mut tx, depends), &end) in transactions
+            .into_iter()
+            .zip(recovery_dependent)
+            .zip(&tx_ends)
+        {
             if seen.is_some_and(|s| s.contains(&tx.signature)) {
                 continue;
             }
+            tx.own_arrival_ns =
+                latest_arrival(&runs[..num_runs], &mut run, end - tx.data.len(), end);
             emit_recovery_dependent.push(depends);
             emit_txs.push(tx);
         }
@@ -3676,6 +3757,118 @@ mod tests {
         assert_eq!(txs, 1, "gap fill must advance the contiguous prefix");
     }
 
+    /// `own_wait_ns` is the span the slot-prefix stamp hides: a tx whose own
+    /// bytes were all here before an earlier hole filled waited for that hole;
+    /// the tx straddling the hole waited for nothing but its own last shred.
+    #[test]
+    fn slot_prefix_stamps_the_wait_for_an_earlier_hole() {
+        let slot = 502;
+        let payload = entries_payload(&[minimal_legacy_tx(21), minimal_legacy_tx(22)]);
+        // 56-byte chunk + entry header, then tx 21 at [56, 190), tx 22 at [190, 324).
+        let s0 = legacy_data_shred(slot, 0, false, &payload[..100]);
+        let s1 = legacy_data_shred(slot, 1, false, &payload[100..190]); // the hole
+        let s2 = legacy_data_shred(slot, 2, false, &payload[190..260]);
+        let s3 = legacy_data_shred(slot, 3, false, &payload[260..]);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(true);
+        // Tx 22's own shreds land out of order, both before the hole fills.
+        for (shred, t) in [(&s0, 1_000), (&s2, 2_500), (&s3, 1_500)] {
+            let early = decoder.process_packets_arrival(std::slice::from_ref(shred), t);
+            assert!(early.iter().all(|r| r.transactions.is_empty()));
+        }
+        let results = decoder.process_packets_arrival(std::slice::from_ref(&s1), 3_000);
+        let emitted: Vec<&DecodeResult> = results
+            .iter()
+            .filter(|r| !r.transactions.is_empty())
+            .collect();
+        assert_eq!(emitted.len(), 1);
+        let r = emitted[0];
+        assert_eq!(r.path, DecodePath::SlotPrefix);
+        assert_eq!(
+            r.first_seen_ns, 3_000,
+            "stamped by the shred that filled the hole"
+        );
+        let waits: Vec<(u8, Option<i64>)> = r
+            .transactions
+            .iter()
+            .map(|tx| (tx.signature[0], tx.own_wait_ns(r.first_seen_ns)))
+            .collect();
+        assert_eq!(
+            waits,
+            vec![(21, Some(0)), (22, Some(500))],
+            "22 was whole at 2_500 — the LATEST of its own shreds, not the \
+             last-indexed one (1_500)"
+        );
+    }
+
+    /// A tx split across a freeze keeps the arrival of the bytes parsed before
+    /// it: the carried run, not the shred that completed it, may be the latest.
+    #[test]
+    fn prefix_parser_carries_arrivals_across_a_freeze() {
+        let payload = entries_payload(&[minimal_legacy_tx(23), minimal_legacy_tx(24)]);
+        // Tx 23 at [56, 190), tx 24 at [190, 324).
+        let mut parser = PrefixParser::new();
+        parser.append_at(&payload[..200], 5_000);
+        let first = parser.parse_available();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].own_arrival_ns, 5_000);
+        parser.append_at(&payload[200..], 2_000);
+        let second = parser.parse_available();
+        assert_eq!(second.len(), 1);
+        assert_eq!(
+            second[0].own_arrival_ns, 5_000,
+            "tx 24's first 10 bytes arrived at 5_000, carried over the freeze"
+        );
+    }
+
+    #[test]
+    fn latest_arrival_takes_the_max_over_the_runs_a_span_touches() {
+        let runs: [(usize, u64); 3] = [(100, 1_000), (190, 4_000), (300, 2_000)];
+        let mut cursor = 0;
+        assert_eq!(latest_arrival(&runs, &mut cursor, 0, 90), 1_000);
+        assert_eq!(latest_arrival(&runs, &mut cursor, 90, 150), 4_000);
+        assert_eq!(
+            latest_arrival(&runs, &mut cursor, 190, 300),
+            2_000,
+            "starts on a run end"
+        );
+        assert_eq!(cursor, 2);
+        assert_eq!(
+            latest_arrival(&runs, &mut cursor, 250, 400),
+            0,
+            "runs fall short: unstamped"
+        );
+    }
+
+    /// The FEC-set path stamps from the tx's own start, so an entry header that
+    /// arrived late in an earlier shred cannot hide the wait (Codex counterexample).
+    #[test]
+    fn a_fec_set_stamp_ignores_a_late_header_only_shred() {
+        let slot = 956;
+        let payload = entries_payload(&[minimal_legacy_tx(37)]);
+        // Chunk length + entry header = 56 bytes; tx 37 at [56, 190).
+        let d0 = legacy_data_shred_fec(slot, 0, 0, 0, &payload[..56]);
+        // No LAST_IN_SLOT: a complete slot would emit on the full-slot path first.
+        let d1 = legacy_data_shred_fec(slot, 1, 0, 0, &payload[56..]);
+        let coding = legacy_coding_shred(slot, 2, 0, 2, 1, 0);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(false);
+        for (shred, t) in [(&d1, 1_000), (&d0, 5_000)] {
+            let early = decoder.process_packets_arrival(std::slice::from_ref(shred), t);
+            assert!(early.iter().all(|r| r.transactions.is_empty()));
+        }
+        let results = decoder.process_packets_arrival(std::slice::from_ref(&coding), 6_000);
+        let r = results
+            .iter()
+            .find(|r| !r.transactions.is_empty())
+            .expect("the completed set emits");
+        assert_eq!(r.path, DecodePath::FecSet);
+        assert_eq!(r.transactions[0].own_arrival_ns, 1_000);
+        assert_eq!(r.transactions[0].own_wait_ns(r.first_seen_ns), Some(5_000));
+    }
+
     /// v0 transaction with `num_keys` static account keys and `num_lookups`
     /// address-table lookups (each contributing 0 writable/readonly indexes).
     fn synth_versioned_tx(signature_byte: u8, num_keys: usize, num_lookups: usize) -> Vec<u8> {
@@ -4119,6 +4312,55 @@ mod tests {
             "only the transaction that fits entirely inside set 0 can be decoded"
         );
         assert!(txs < expected);
+    }
+
+    /// On the FEC path the stamp is per transaction, not per set: a tx whose
+    /// bytes all arrived directly waited for the recovery, while the tx that
+    /// needed the rebuilt shred waited for nothing `first_seen_ns` hides.
+    #[test]
+    fn a_recovered_set_stamps_each_tx_with_its_own_wait() {
+        const SHARD_SIZE: usize = 1139;
+        let slot = 954;
+        let payload = entries_payload(&[minimal_legacy_tx(35), minimal_legacy_tx(36)]);
+        // q = 81: tx 35 at [56, 190) lies in d0..d2; tx 36 at [190, 324) reaches d3.
+        let q = payload.len() / 4;
+        let d0 = legacy_data_shred_fec(slot, 0, 0, 0, &payload[..q]);
+        let d1 = legacy_data_shred_fec(slot, 1, 0, 0, &payload[q..q * 2]);
+        let d2 = legacy_data_shred_fec(slot, 2, 0, 0, &payload[q * 2..q * 3]);
+        let d3 = legacy_data_shred_fec(slot, 3, 0, LAST_IN_SLOT_FLAG, &payload[q * 3..]);
+        let mut shards: Vec<Vec<u8>> = vec![
+            pad_to_shard(&d0, SHARD_SIZE),
+            pad_to_shard(&d1, SHARD_SIZE),
+            pad_to_shard(&d2, SHARD_SIZE),
+            pad_to_shard(&d3, SHARD_SIZE),
+            vec![0u8; SHARD_SIZE],
+            vec![0u8; SHARD_SIZE],
+            vec![0u8; SHARD_SIZE],
+            vec![0u8; SHARD_SIZE],
+        ];
+        let rs = slipstream_reed_solomon::ReedSolomon::new(4, 4).unwrap();
+        rs.encode(&mut shards).unwrap();
+        let c0 = legacy_coding_shred_with_parity(slot, 4, 0, 4, 4, 0, &shards[4]);
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(false);
+        // d1 lands last of tx 35's own shreds, so its stamp is the max (2_500),
+        // not the last-indexed shred's (1_500).
+        for (shred, t) in [(&d0, 1_000), (&d2, 1_500), (&d1, 2_500)] {
+            let _ = decoder.process_packets_arrival(std::slice::from_ref(shred), t);
+        }
+        let results = decoder.process_packets_arrival(std::slice::from_ref(&c0), 5_000);
+        let recovered = results
+            .iter()
+            .find(|r| !r.transactions.is_empty())
+            .expect("the recovered set emits");
+        assert_eq!(recovered.path, DecodePath::FecRecovery);
+        let waits: Vec<(u8, Option<i64>)> = recovered
+            .transactions
+            .iter()
+            .map(|tx| (tx.signature[0], tx.own_wait_ns(recovered.first_seen_ns)))
+            .collect();
+        assert_eq!(waits, vec![(35, Some(2_500)), (36, Some(0))]);
     }
 
     /// The Reed-Solomon wait is excluded from `first_seen_ns` by construction —

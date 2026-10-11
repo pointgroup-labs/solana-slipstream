@@ -128,6 +128,7 @@ mod tests {
             signature: Bytes::copy_from_slice(&[sig; 64]),
             keys_offset: 0,
             num_keys: 1,
+            own_arrival_ns: 0,
         }
     }
 
