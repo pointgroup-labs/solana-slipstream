@@ -131,6 +131,10 @@ pub struct ShredMetrics {
     /// deliver the shred, recovery was just faster. `shreds_recovered` minus the
     /// eventual total here approximates true wire loss.
     pub late_data_after_recovery: u64,
+    /// Coding shreds naming a FEC set whose data positions pass `MAX_SHRED_INDEX` (or `u32`),
+    /// refused before a set exists: the bound a received data shred gets, which Reed-Solomon
+    /// could otherwise rebuild around. Also any rebuilt shred past it, should one get through.
+    pub fec_index_refused: u64,
     /// FEC sets decoded after Reed-Solomon filled ≥1 position (set-level view;
     /// per-tx dependence lives in txs_*_recovery).
     pub fec_sets_decoded_with_recovery: u64,
@@ -233,6 +237,7 @@ impl std::ops::AddAssign for ShredMetrics {
         self.cross_fec_joined_txs += rhs.cross_fec_joined_txs;
         self.worker_full_drops += rhs.worker_full_drops;
         self.late_data_after_recovery += rhs.late_data_after_recovery;
+        self.fec_index_refused += rhs.fec_index_refused;
         self.fec_sets_decoded_with_recovery += rhs.fec_sets_decoded_with_recovery;
         self.resync_events_dropped += rhs.resync_events_dropped;
         self.resync_spawn_failed += rhs.resync_spawn_failed;

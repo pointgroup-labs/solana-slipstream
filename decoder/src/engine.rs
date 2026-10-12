@@ -1522,6 +1522,17 @@ impl ShredDecoder {
 
         self.fec_metrics.coding_shreds_received += 1;
 
+        // A set whose data positions would pass `MAX_SHRED_INDEX` (or `u32`) could only rebuild
+        // shreds the live path refuses, and its index arithmetic below would overflow.
+        if coding_info
+            .fec_set_index
+            .checked_add(u32::from(coding_info.num_data_shreds))
+            .is_none_or(|end| end > MAX_SHRED_INDEX + 1)
+        {
+            self.metrics.fec_index_refused += 1;
+            return;
+        }
+
         if self.highest_slot_seen.saturating_sub(self.slot_lookback) > coding_info.slot {
             return;
         }
@@ -1654,7 +1665,17 @@ impl ShredDecoder {
                 // prefix walk, so only that may schedule the retry below.
                 let mut synthesized = 0usize;
                 for (position, recovered_erasure_shard) in recovered_shreds {
-                    let shred_index = fec_id.fec_set_index + position as u32;
+                    // A rebuilt index gets the bound a received one does, before it is stored or
+                    // can set `complete_index` (which sizes the full-slot assembly scan). Sets past
+                    // it are refused at admission; this holds should one get through.
+                    let Some(shred_index) = fec_id
+                        .fec_set_index
+                        .checked_add(u32::from(position))
+                        .filter(|&index| index <= MAX_SHRED_INDEX)
+                    else {
+                        self.metrics.fec_index_refused += 1;
+                        continue;
+                    };
 
                     if slot_data.shreds.contains_key(&shred_index) {
                         continue;
@@ -5964,12 +5985,14 @@ mod tests {
         );
     }
 
-    /// Codex's case: a coding-only set may name any `fec_set_index`, so Reed-Solomon can rebuild a
-    /// data shred at 0xffff_0000. Resync must refuse it before it sizes anything.
+    /// Codex's case: a coding-only set may name a `fec_set_index` past Agave's 32,768 data shreds a
+    /// slot yet inside the decoder's own bound, so Reed-Solomon rebuilds a data shred there.
+    /// Resync must refuse it before it sizes anything.
     #[test]
     fn resync_refuses_a_rebuilt_shred_past_a_slots_real_maximum() {
         const SHARD_SIZE: usize = 1139;
-        let (slot, at) = (992, 0xffff_0000);
+        // Inside the main path's bound (it stores this), past a slot's real maximum.
+        let (slot, at) = (992, 40_000);
         let data = legacy_data_shred_fec(slot, at, at, 0, &[7; 20]);
         let mut shards = vec![pad_to_shard(&data, SHARD_SIZE), vec![0u8; SHARD_SIZE]];
         slipstream_reed_solomon::ReedSolomon::new(1, 1)
@@ -5992,5 +6015,69 @@ mod tests {
             "refused on the worker, before it is queued"
         );
         assert_eq!((m.resync_retained_bytes, m.resync_events_dropped), (0, 0));
+    }
+
+    /// The same set without resync, on the main path: a coding shred naming a FEC set past
+    /// `MAX_SHRED_INDEX` is refused before a set exists, so nothing is rebuilt there, stored, or
+    /// able to set `complete_index` (here flagged LAST_IN_SLOT) and size the full-slot assembly
+    /// scan by its index. At `u32::MAX` the set's index arithmetic used to overflow.
+    #[test]
+    fn a_coding_shred_naming_a_set_past_the_index_bound_rebuilds_nothing() {
+        const SHARD_SIZE: usize = 1139;
+        let rebuild = |slot: u64, fec_set_index: u32, num_data: u16| {
+            let n = usize::from(num_data);
+            let mut shards: Vec<Vec<u8>> = (0..num_data)
+                .map(|i| {
+                    let index = fec_set_index.wrapping_add(u32::from(i));
+                    let shred = legacy_data_shred_fec(
+                        slot,
+                        index,
+                        fec_set_index,
+                        LAST_IN_SLOT_FLAG,
+                        &[7; 20],
+                    );
+                    pad_to_shard(&shred, SHARD_SIZE)
+                })
+                .collect();
+            shards.extend((0..n).map(|_| vec![0u8; SHARD_SIZE]));
+            slipstream_reed_solomon::ReedSolomon::new(n, n)
+                .unwrap()
+                .encode(&mut shards)
+                .unwrap();
+            let coding: Vec<Bytes> = (0..num_data)
+                .map(|p| {
+                    let parity = &shards[n + usize::from(p)];
+                    legacy_coding_shred_with_parity(
+                        slot,
+                        fec_set_index,
+                        fec_set_index,
+                        num_data,
+                        num_data,
+                        p,
+                        parity,
+                    )
+                })
+                .collect();
+            let mut decoder = ShredDecoder::new();
+            decoder.process_packets_arrival(&coding, 1_000);
+            decoder
+        };
+
+        let decoder = rebuild(993, 0xffff_0000, 1);
+        assert_eq!(decoder.metrics().fec_index_refused, 1);
+        assert_eq!(decoder.fec_metrics().recovery_successes, 0);
+        assert_eq!(decoder.tracked_fec_sets(), 0);
+        let stored = decoder.slots.get(&993);
+        assert!(stored.is_none_or(|s| s.shreds.is_empty() && s.complete_index.is_none()));
+
+        let decoder = rebuild(994, u32::MAX, 2);
+        assert_eq!(decoder.metrics().fec_index_refused, 2, "both coding shreds");
+        assert_eq!(decoder.tracked_fec_sets(), 0);
+
+        // Within the bound, the same construction rebuilds and stores as before.
+        let decoder = rebuild(995, 40_000, 1);
+        assert_eq!(decoder.metrics().fec_index_refused, 0);
+        assert!(decoder.fec_metrics().recovery_successes >= 1);
+        assert!(decoder.slots[&995].shreds.contains_key(&40_000));
     }
 }
