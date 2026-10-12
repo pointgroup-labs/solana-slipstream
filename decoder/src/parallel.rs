@@ -948,6 +948,40 @@ mod tests {
     }
 
     #[test]
+    fn every_resync_counter_aggregates_across_workers() {
+        let one = ShredMetrics {
+            resync_runs: 1,
+            resync_anchor_scans: 2,
+            resync_anchors: 3,
+            resync_anchor_chain_fail: 4,
+            resync_anchor_verify_fail: 5,
+            resync_would_emit: 6,
+            resync_confirmed: 7,
+            resync_mismatch: 8,
+            resync_unconfirmed: 9,
+            resync_ambiguous_stops: 10,
+            resync_invalid_stops: 11,
+            ..Default::default()
+        };
+        let mut sum = one.clone();
+        sum += one;
+        let read = [
+            sum.resync_runs,
+            sum.resync_anchor_scans,
+            sum.resync_anchors,
+            sum.resync_anchor_chain_fail,
+            sum.resync_anchor_verify_fail,
+            sum.resync_would_emit,
+            sum.resync_confirmed,
+            sum.resync_mismatch,
+            sum.resync_unconfirmed,
+            sum.resync_ambiguous_stops,
+            sum.resync_invalid_stops,
+        ];
+        assert_eq!(read, [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22]);
+    }
+
+    #[test]
     fn test_fec_metrics_add_assign() {
         let mut a = FecMetrics {
             recovery_attempts: 3,
