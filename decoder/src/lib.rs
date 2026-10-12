@@ -12,6 +12,7 @@ pub mod fec;
 pub mod latency;
 pub mod metrics;
 pub mod parallel;
+mod resync;
 mod txv1;
 mod types;
 

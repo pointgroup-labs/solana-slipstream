@@ -134,6 +134,31 @@ pub struct ShredMetrics {
     /// FEC sets decoded after Reed-Solomon filled ≥1 position (set-level view;
     /// per-tx dependence lives in txs_*_recovery).
     pub fec_sets_decoded_with_recovery: u64,
+    // Shadow hole resync (`ShredDecoder::set_resync_shadow`). Emits nothing, so none of these
+    // feeds `txs_delivered_*`: `txs_delivered_speculative` keeps meaning the ordered walks.
+    /// Runs started: contiguous data shreds from one whose predecessor was missing.
+    pub resync_runs: u64,
+    /// Anchor scans: one per run per drain while it has no anchor.
+    pub resync_anchor_scans: u64,
+    /// Anchors found. Signatures verified = this + `resync_anchor_verify_fail`.
+    pub resync_anchors: u64,
+    /// Candidates that passed the strict reading but whose chain hit an invalid item.
+    pub resync_anchor_chain_fail: u64,
+    /// Candidates that passed every structural check and chained, then failed ed25519.
+    pub resync_anchor_verify_fail: u64,
+    /// Txs resync would have emitted before any ordered path, recorded for audit.
+    pub resync_would_emit: u64,
+    /// Of those, an ordered path later emitted the same signature with the same bytes.
+    pub resync_confirmed: u64,
+    /// Same signature, different bytes. **Must stay 0**: the first one disables resync for the
+    /// process.
+    pub resync_mismatch: u64,
+    /// Recorded and never emitted by an ordered path before the slot was evicted.
+    pub resync_unconfirmed: u64,
+    /// Runs stopped where the next item read both as a tx and as an entry header.
+    pub resync_ambiguous_stops: u64,
+    /// Runs stopped on an item that failed the strict reading.
+    pub resync_invalid_stops: u64,
 }
 
 impl std::ops::AddAssign for ShredMetrics {
@@ -174,6 +199,17 @@ impl std::ops::AddAssign for ShredMetrics {
         self.worker_full_drops += rhs.worker_full_drops;
         self.late_data_after_recovery += rhs.late_data_after_recovery;
         self.fec_sets_decoded_with_recovery += rhs.fec_sets_decoded_with_recovery;
+        self.resync_runs += rhs.resync_runs;
+        self.resync_anchor_scans += rhs.resync_anchor_scans;
+        self.resync_anchors += rhs.resync_anchors;
+        self.resync_anchor_chain_fail += rhs.resync_anchor_chain_fail;
+        self.resync_anchor_verify_fail += rhs.resync_anchor_verify_fail;
+        self.resync_would_emit += rhs.resync_would_emit;
+        self.resync_confirmed += rhs.resync_confirmed;
+        self.resync_mismatch += rhs.resync_mismatch;
+        self.resync_unconfirmed += rhs.resync_unconfirmed;
+        self.resync_ambiguous_stops += rhs.resync_ambiguous_stops;
+        self.resync_invalid_stops += rhs.resync_invalid_stops;
     }
 }
 

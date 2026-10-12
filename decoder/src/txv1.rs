@@ -183,6 +183,47 @@ pub(crate) fn walk(data: &[u8], start: usize) -> V1Walk {
     })
 }
 
+/// The `solana_message::v1::Message::validate` rules [`walk`] leaves out: signer and readonly
+/// counts against the address array, the fee payer as a program, account indices in range.
+/// Duplicate addresses and the heap-size multiple are not checked. `s` must come from a
+/// [`V1Walk::Complete`] walk at `start`.
+pub(crate) fn validate(data: &[u8], start: usize, s: &V1Spans) -> bool {
+    let head = start + 1;
+    let num_required_signatures = data[head] as usize;
+    let num_readonly_unsigned = data[head + 2] as usize;
+    if num_required_signatures + num_readonly_unsigned > s.num_keys {
+        return false;
+    }
+    let mask = u32::from_le_bytes([
+        data[head + 3],
+        data[head + 4],
+        data[head + 5],
+        data[head + 6],
+    ]);
+    let Some(config_len) = config_values_len(mask) else {
+        return false;
+    };
+    let num_instructions = data[head + FIXED_HEADER_SIZE - 2] as usize;
+    let headers_start = s.keys_start + s.num_keys * 32 + config_len;
+    let mut p = headers_start + num_instructions * 4;
+    for i in 0..num_instructions {
+        let h = headers_start + i * 4;
+        if data[h] == 0 {
+            return false;
+        }
+        let num_accounts = data[h + 1] as usize;
+        let data_len = u16::from_le_bytes([data[h + 2], data[h + 3]]) as usize;
+        if data[p..p + num_accounts]
+            .iter()
+            .any(|&a| a as usize >= s.num_keys)
+        {
+            return false;
+        }
+        p += num_accounts + data_len;
+    }
+    p == s.sig_start
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

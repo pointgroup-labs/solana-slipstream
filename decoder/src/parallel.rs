@@ -127,6 +127,8 @@ struct WorkerMetricsSnapshot {
     pub latency_us: Vec<u64>,
     /// Per-slot decode output drained since the previous metrics request.
     pub slot_decode_stats: Vec<SlotDecodeStats>,
+    /// Shadow hole-resync lead samples (μs), drained from the worker's decoder.
+    pub resync_lead_us: Vec<u64>,
 }
 
 pub enum WorkerRequest {
@@ -164,6 +166,8 @@ pub struct WorkerRouting<'a> {
 pub struct DecoderRetentionConfig {
     pub slot_lookback: Slot,
     pub cleanup_batch_interval: u64,
+    /// Each worker's `ShredDecoder::set_resync_shadow`. Off by default.
+    pub resync_shadow: bool,
 }
 
 impl Default for DecoderRetentionConfig {
@@ -171,8 +175,25 @@ impl Default for DecoderRetentionConfig {
         Self {
             slot_lookback: DEFAULT_SLOT_LOOKBACK,
             cleanup_batch_interval: DEFAULT_CLEANUP_BATCH_INTERVAL,
+            resync_shadow: false,
         }
     }
+}
+
+/// Everything [`ParallelDecoder::collect`] gathers in one round-trip to the workers.
+#[derive(Debug, Default)]
+pub struct CollectedMetrics {
+    pub shred: ShredMetrics,
+    pub fec: FecMetrics,
+    pub tracked_slots: usize,
+    pub tracked_fec_sets: usize,
+    pub highest_slot: u64,
+    /// Pipeline-latency samples (μs), every worker's drained ring concatenated.
+    pub latency_us: Vec<u64>,
+    /// Per-slot decode stats drained since the previous collect, sorted by slot.
+    pub slot_decode_stats: Vec<SlotDecodeStats>,
+    /// Shadow hole-resync lead samples (μs) — see `ShredDecoder::drain_resync_lead_us`.
+    pub resync_lead_us: Vec<u64>,
 }
 
 /// Distributes shred packets across N workers by `slot % num_workers`, so each
@@ -339,7 +360,8 @@ impl ParallelDecoder {
     /// per_slot_decode_stats_since_last_collect)`.
     ///
     /// The latency vector concatenates each worker's drained ring; the caller
-    /// computes p50/p99 once.
+    /// computes p50/p99 once. [`collect`](Self::collect) also returns the resync lead samples,
+    /// which this drops.
     pub fn collect_metrics(
         &self,
     ) -> (
@@ -351,6 +373,20 @@ impl ParallelDecoder {
         Vec<u64>,
         Vec<SlotDecodeStats>,
     ) {
+        let m = self.collect();
+        (
+            m.shred,
+            m.fec,
+            m.tracked_slots,
+            m.tracked_fec_sets,
+            m.highest_slot,
+            m.latency_us,
+            m.slot_decode_stats,
+        )
+    }
+
+    /// One metrics round-trip to every worker, waiting up to 100 ms for their snapshots.
+    pub fn collect(&self) -> CollectedMetrics {
         for sender in &self.worker_senders {
             let _ = sender.try_send(WorkerRequest::MetricsRequest);
         }
@@ -361,6 +397,7 @@ impl ParallelDecoder {
         let mut total_tracked_fec_sets = 0usize;
         let mut max_highest_slot = 0u64;
         let mut merged_latency: Vec<u64> = Vec::new();
+        let mut resync_lead_us: Vec<u64> = Vec::new();
         let mut slot_decode_stats: AHashMap<Slot, SlotDecodeStats> = AHashMap::new();
 
         let deadline = std::time::Instant::now() + Duration::from_millis(100);
@@ -380,6 +417,7 @@ impl ParallelDecoder {
                     total_tracked_fec_sets += snapshot.tracked_fec_sets;
                     max_highest_slot = max_highest_slot.max(snapshot.highest_slot);
                     merged_latency.extend_from_slice(&snapshot.latency_us);
+                    resync_lead_us.extend_from_slice(&snapshot.resync_lead_us);
                     for slot_stat in snapshot.slot_decode_stats {
                         let entry =
                             slot_decode_stats
@@ -404,15 +442,16 @@ impl ParallelDecoder {
         let mut slot_decode_stats: Vec<_> = slot_decode_stats.into_values().collect();
         slot_decode_stats.sort_unstable_by_key(|s| s.slot);
 
-        (
-            agg_shred,
-            agg_fec,
-            total_tracked_slots,
-            total_tracked_fec_sets,
-            max_highest_slot,
-            merged_latency,
+        CollectedMetrics {
+            shred: agg_shred,
+            fec: agg_fec,
+            tracked_slots: total_tracked_slots,
+            tracked_fec_sets: total_tracked_fec_sets,
+            highest_slot: max_highest_slot,
+            latency_us: merged_latency,
             slot_decode_stats,
-        )
+            resync_lead_us,
+        }
     }
 
     /// Drop count, observable independently of `collect_metrics` so a
@@ -591,6 +630,7 @@ fn worker_loop(
 ) {
     let mut decoder =
         ShredDecoder::with_retention(retention.slot_lookback, retention.cleanup_batch_interval);
+    decoder.set_resync_shadow(retention.resync_shadow);
 
     // Opt-in latency-split diagnostic (SLIPSTREAM_PROFILE_SPLIT=1): per-batch
     // recv-path (arrival→worker-dequeue) vs decode (process_packets_arrival), so
@@ -701,6 +741,8 @@ fn worker_loop(
                 if profile_split && had_results && split_emit.len() < 200_000 {
                     split_emit.push(wall_ns().saturating_sub(te0) / 1_000);
                 }
+                // After the emit: resync's signature checks never delay a result.
+                decoder.drain_resync();
             }
             WorkerRequest::MetricsRequest => {
                 let snapshot = WorkerMetricsSnapshot {
@@ -711,6 +753,7 @@ fn worker_loop(
                     highest_slot: decoder.highest_slot(),
                     latency_us: emitter.drain_latency(),
                     slot_decode_stats: decoder.drain_slot_decode_stats(),
+                    resync_lead_us: decoder.drain_resync_lead_us(),
                 };
                 let _ = metrics_tx.try_send(WorkerMessage::Metrics(Box::new(snapshot)));
             }

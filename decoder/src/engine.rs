@@ -16,6 +16,7 @@ use crate::{
     batch::{self, BatchMetrics},
     fec::{FecMetrics, FecSet, FecSetId, ReedSolomonCache, parse_coding_shred},
     metrics::{ShredMetrics, SlotDecodeStats},
+    resync::{Resync, Run},
 };
 
 // Shred header constants (from Solana protocol)
@@ -645,6 +646,8 @@ pub struct ShredDecoder {
     /// vs the completion paths, recovering extra real txs from partial (never-completing)
     /// tail slots. `SLIPSTREAM_NO_SPECULATIVE=1` is the kill switch.
     disable_speculative: bool,
+    /// Shadow hole resync — see `crate::resync`. Off unless `set_resync_shadow(true)`.
+    resync: Resync,
 }
 
 impl ShredDecoder {
@@ -706,6 +709,7 @@ impl ShredDecoder {
             slot_decode_stats: AHashMap::with_capacity(slot_capacity),
             slot_fec_sets_seen: AHashMap::with_capacity(slot_capacity),
             disable_speculative: std::env::var("SLIPSTREAM_NO_SPECULATIVE").is_ok(),
+            resync: Resync::new(),
         }
     }
 
@@ -721,6 +725,20 @@ impl ShredDecoder {
     /// exercise the path deterministically.
     pub fn set_speculative(&mut self, enabled: bool) {
         self.disable_speculative = !enabled;
+    }
+
+    /// Shadow hole resync (default off): past a hole, find a signature-verified tx boundary and
+    /// record what could be emitted before the ordered paths, auditing it when they emit. Emits
+    /// nothing. Runs only beside the speculative paths, whose slot walk is its frontier; the
+    /// caller drives it with [`drain_resync`](Self::drain_resync) after each batch's emit.
+    pub fn set_resync_shadow(&mut self, enabled: bool) {
+        self.resync.set_enabled(enabled);
+    }
+
+    /// Resync lead samples (µs) since the last call: per audited-equal tx, the ordered path's
+    /// `first_seen_ns` minus the stamp of the drain that could have emitted it.
+    pub fn drain_resync_lead_us(&mut self) -> Vec<u64> {
+        self.resync.drain_lead_us()
     }
 
     pub fn metrics(&self) -> &ShredMetrics {
@@ -1111,7 +1129,7 @@ impl ShredDecoder {
                         } else {
                             None
                         };
-                    self.process_data_shred_inner(shred_info, arrival);
+                    let stored = self.process_data_shred_inner(shred_info, arrival);
                     if let Some(fec_id) = spec_fec {
                         inline_results.clear();
                         let prev_slot_prefix_len = self
@@ -1149,6 +1167,10 @@ impl ShredDecoder {
                             }
                         }
                         self.batch_results.append(&mut inline_results);
+                        // Only queued: the scan and its signature check run in `drain_resync`.
+                        if self.resync.enabled && stored && index > slot_prefix_len {
+                            self.resync.enqueue(slot, index, arrival);
+                        }
                     }
                 }
                 ParseResult::CodingShred(raw_data) => {
@@ -1229,10 +1251,11 @@ impl ShredDecoder {
         }
     }
 
-    fn process_data_shred_inner(&mut self, mut shred_info: ShredInfo, now_ns: u64) {
+    /// `true` when the shred was stored, i.e. not old, decoded, duplicate or a slot jump.
+    fn process_data_shred_inner(&mut self, mut shred_info: ShredInfo, now_ns: u64) -> bool {
         if self.highest_slot_seen.saturating_sub(self.slot_lookback) > shred_info.slot {
             self.metrics.old_slots_skipped += 1;
-            return;
+            return false;
         }
 
         if shred_info.size_field_fallback {
@@ -1241,7 +1264,7 @@ impl ShredDecoder {
 
         if self.decoded_slots.contains(&shred_info.slot) {
             self.metrics.already_recovered_skipped += 1;
-            return;
+            return false;
         }
 
         let slot = shred_info.slot;
@@ -1261,7 +1284,7 @@ impl ShredDecoder {
                     self.highest_slot_seen, slot, MAX_SLOT_JUMP
                 );
                 self.metrics.parse_errors += 1;
-                return;
+                return false;
             }
         }
 
@@ -1285,7 +1308,7 @@ impl ShredDecoder {
                     self.metrics.late_data_after_recovery += 1;
                 }
                 self.metrics.duplicates_skipped += 1;
-                return;
+                return false;
             }
 
             let is_new_slot = slot_data.shreds.is_empty();
@@ -1349,6 +1372,7 @@ impl ShredDecoder {
         if is_new_slot {
             trace!("First shred for slot {} at {}", slot, now_ns);
         }
+        true
     }
 
     fn process_coding_shred_inner(&mut self, raw_data: Bytes, arrival_ns: u64) {
@@ -1646,6 +1670,13 @@ impl ShredDecoder {
                     slot_data.shreds.insert(shred_index, shred_info);
                     self.metrics.shreds_added += 1;
                     synthesized += 1;
+                    // A rebuilt shred can fill the hole a resync run waits on.
+                    if self.resync.enabled
+                        && !self.disable_speculative
+                        && !self.disable_fec_set_path
+                    {
+                        self.resync.enqueue(fec_id.slot, shred_index, now_ns);
+                    }
                 }
 
                 self.updated_slots.insert(fec_id.slot);
@@ -1710,7 +1741,7 @@ impl ShredDecoder {
             return None;
         }
         self.record_decode_result(slot, transactions.len());
-        self.record_emitted(slot, &transactions);
+        self.record_emitted(slot, &transactions, first_seen_ns);
         self.metrics.txs_delivered_via_data += transactions.len() as u64;
         Some(DecodeResult {
             slot,
@@ -1902,10 +1933,15 @@ impl ShredDecoder {
     /// paths record here, so the slot-wide prefix can never re-emit a tx a completion
     /// path already delivered — the cause of the duplicate storm if completion only
     /// filtered without recording.
-    fn record_emitted(&mut self, slot: Slot, txs: &[DecodedTransaction]) {
+    ///
+    /// Also where resync's shadow record is audited: `emit_ns` is the result's `first_seen_ns`.
+    fn record_emitted(&mut self, slot: Slot, txs: &[DecodedTransaction], emit_ns: u64) {
         let seen = self.emitted_sigs.entry(slot).or_default();
         for tx in txs {
             seen.insert(tx.signature.clone());
+        }
+        if self.resync.has_shadow() {
+            self.resync.confirm(slot, txs, emit_ns, &mut self.metrics);
         }
     }
 
@@ -1987,10 +2023,7 @@ impl ShredDecoder {
         if new_txs.is_empty() {
             return;
         }
-        let seen = self.emitted_sigs.entry(fec_id.slot).or_default();
-        for tx in &new_txs {
-            seen.insert(tx.signature.clone());
-        }
+        self.record_emitted(fec_id.slot, &new_txs, arrival_ns);
         self.slot_stats_mut(fec_id.slot).speculative_results += 1;
         self.metrics.txs_delivered_speculative += new_txs.len() as u64;
         self.record_decode_result(fec_id.slot, new_txs.len());
@@ -2055,10 +2088,7 @@ impl ShredDecoder {
         if new_txs.is_empty() {
             return prefix_len;
         }
-        let seen = self.emitted_sigs.entry(slot).or_default();
-        for tx in &new_txs {
-            seen.insert(tx.signature.clone());
-        }
+        self.record_emitted(slot, &new_txs, arrival_ns);
         self.slot_stats_mut(slot).slot_prefix_results += 1;
         self.metrics.txs_delivered_speculative += new_txs.len() as u64;
         self.record_decode_result(slot, new_txs.len());
@@ -2073,6 +2103,86 @@ impl ShredDecoder {
             reference_tick: None,
         });
         prefix_len
+    }
+
+    /// Shadow hole resync over the data shreds queued since the last call: extend or start each
+    /// run, find its anchor, walk on, and record what it would emit. Emits nothing. Call after a
+    /// batch's results are emitted, so its signature checks never delay them. A no-op while
+    /// resync is off.
+    pub fn drain_resync(&mut self) {
+        if self.resync.queue.is_empty() {
+            return;
+        }
+        let mut queue = std::mem::take(&mut self.resync.queue);
+        if self.resync.active() {
+            // Ascending, so a run appends a shred before that shred is weighed on its own.
+            queue.sort_unstable();
+            queue.dedup();
+            let would_emit_ns = self.resync.queued_arrival_ns;
+            for group in queue.chunk_by(|a, b| a.0 == b.0) {
+                self.resync_slot(group[0].0, group, would_emit_ns);
+            }
+        }
+        queue.clear();
+        self.resync.queue = queue;
+        self.resync.queued_arrival_ns = 0;
+    }
+
+    fn resync_slot(&mut self, slot: Slot, queued: &[(Slot, u32)], would_emit_ns: u64) {
+        let mut runs = self.resync.runs.remove(&slot).unwrap_or_default();
+        if self.decoded_slots.contains(&slot) {
+            return;
+        }
+        let Some(slot_data) = self.slots.get(&slot) else {
+            return;
+        };
+        // The slot walk takes over once it reaches a run.
+        let frontier = self
+            .slot_prefix_emitted
+            .get(&slot)
+            .map_or(0, |progress| progress.shreds);
+        runs.retain(|run| run.start >= frontier);
+        for &(_, index) in queued {
+            if index < frontier || runs.iter().any(|r| r.start <= index && index < r.next) {
+                continue;
+            }
+            let at = match runs.iter().position(|r| r.next == index) {
+                Some(at) => at,
+                None if !index
+                    .checked_sub(1)
+                    .is_some_and(|prev| slot_data.shreds.contains_key(&prev)) =>
+                {
+                    self.metrics.resync_runs += 1;
+                    runs.push(Run::new(index));
+                    runs.len() - 1
+                }
+                None => continue,
+            };
+            let run = &mut runs[at];
+            let grown_from = run.next;
+            while run.accepts()
+                && let Some(shred) = slot_data.shreds.get(&run.next)
+            {
+                run.append(&shred.payload, shred.batch_end);
+            }
+            let (start, grown_to) = (run.start, run.next);
+            let alive = self.resync.step(
+                slot,
+                run,
+                self.emitted_sigs.get(&slot),
+                would_emit_ns,
+                &mut self.metrics,
+            );
+            if alive {
+                // Grown over another run's start, this run walks that one's bytes too.
+                runs.retain(|r| r.start == start || r.start < grown_from || r.start >= grown_to);
+            } else {
+                runs.retain(|r| r.start != start);
+            }
+        }
+        if !runs.is_empty() {
+            self.resync.runs.insert(slot, runs);
+        }
     }
 
     /// Try to decode a single FEC set as soon as all its data shreds are present.
@@ -2351,7 +2461,7 @@ impl ShredDecoder {
             self.metrics.txs_delivered_via_recovery += via_recovery;
             self.metrics.txs_delivered_via_data += emit_txs.len() as u64 - via_recovery;
             self.record_decode_result(fec_id.slot, emit_txs.len());
-            self.record_emitted(fec_id.slot, &emit_txs);
+            self.record_emitted(fec_id.slot, &emit_txs, first_seen_ns);
             out.push(DecodeResult {
                 slot: fec_id.slot,
                 transactions: emit_txs,
@@ -2523,7 +2633,7 @@ impl ShredDecoder {
         self.fec_decoded_slots.insert(successor_id.slot);
         self.slot_stats_mut(successor_id.slot).cross_fec_results += 1;
         self.record_decode_result(successor_id.slot, new_txs.len());
-        self.record_emitted(successor_id.slot, &new_txs);
+        self.record_emitted(successor_id.slot, &new_txs, first_seen_ns);
 
         debug!(
             "Cross-FEC join slot {} fec_set {}: +{} txs from {}-byte splice",
@@ -2649,6 +2759,7 @@ impl ShredDecoder {
         self.slot_prefix_emitted
             .retain(|slot, _| *slot >= threshold);
         self.emitted_sigs.retain(|slot, _| *slot >= threshold);
+        self.resync.evict(threshold, &mut self.metrics);
         // A slot's stats reach here only if the consumer never drained them, so
         // this is silent loss in whatever counts drained slots — and the shape of
         // the loss makes it read as missing DATA rather than as a missed read.
@@ -5226,5 +5337,237 @@ mod tests {
             spec_sigs, full_sigs,
             "slot-prefix early-out and full re-parse must agree on the final signature set"
         );
+    }
+
+    /// A minimal legacy tx whose signature really verifies: payer from `seed`, one instruction.
+    /// 172 bytes.
+    fn signed_legacy_tx(seed: u8, tag: u8) -> Vec<u8> {
+        use solana_sdk::signature::{Keypair, Signer};
+        let payer = Keypair::new_from_array([seed; 32]);
+        let mut msg = vec![1, 0, 1, 2]; // 1 signer, 1 readonly unsigned, 2 keys
+        msg.extend_from_slice(payer.pubkey().as_ref());
+        msg.extend_from_slice(&[7; 32]); // program
+        msg.extend_from_slice(&[tag; 32]); // recent blockhash
+        msg.extend_from_slice(&[1, 1, 1, 0, 2, tag, 0xaa]); // program 1, accounts [0], 2 data bytes
+        let mut tx = vec![1];
+        tx.extend_from_slice(payer.sign_message(&msg).as_ref());
+        tx.extend_from_slice(&msg);
+        tx
+    }
+
+    /// Speculative on, resync shadow on, and a kill switch of its own: the process-wide one
+    /// would let one test's mismatch silence every other test running beside it.
+    fn resync_decoder(enabled: bool) -> ShredDecoder {
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(true);
+        decoder.set_resync_shadow(enabled);
+        decoder.resync.kill = Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+        decoder
+    }
+
+    type Emitted = Vec<(Slot, DecodePath, u64, Vec<(Bytes, Bytes)>)>;
+
+    /// One batch per shred, each followed by the resync drain, as the worker loop runs them.
+    fn replay(decoder: &mut ShredDecoder, shreds: &[(&Bytes, u64)]) -> Emitted {
+        let mut out = Vec::new();
+        for &(shred, t) in shreds {
+            for r in decoder.process_packets_arrival(std::slice::from_ref(shred), t) {
+                let txs = r
+                    .transactions
+                    .iter()
+                    .map(|tx| (tx.signature.clone(), tx.data.clone()))
+                    .collect();
+                out.push((r.slot, r.path, r.first_seen_ns, txs));
+            }
+            decoder.drain_resync();
+        }
+        out
+    }
+
+    fn resync_counters(m: &ShredMetrics) -> [u64; 11] {
+        [
+            m.resync_runs,
+            m.resync_anchor_scans,
+            m.resync_anchors,
+            m.resync_anchor_chain_fail,
+            m.resync_anchor_verify_fail,
+            m.resync_would_emit,
+            m.resync_confirmed,
+            m.resync_mismatch,
+            m.resync_unconfirmed,
+            m.resync_ambiguous_stops,
+            m.resync_invalid_stops,
+        ]
+    }
+
+    /// Hole at shred 2; tx 32 lies wholly in shreds 3..5, tx 33 ends in shred 6.
+    fn hole_at_two(slot: Slot, t2: Vec<u8>) -> Vec<Bytes> {
+        let txs = [
+            signed_legacy_tx(30, 1),
+            signed_legacy_tx(31, 2),
+            t2,
+            signed_legacy_tx(33, 4),
+        ];
+        // Txs at [56, 228), [228, 400), [400, 572), [572, 744).
+        let payload = entries_payload(&txs);
+        [0, 100, 180, 250, 330, 420, 600, 744]
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| legacy_data_shred(slot, i as u32, false, &payload[w[0]..w[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn resync_shadow_records_a_tx_past_a_hole_and_the_ordered_path_confirms_it() {
+        let slot = 970;
+        let s = hole_at_two(slot, signed_legacy_tx(32, 3));
+        let before = [
+            (&s[0], 1_000_000),
+            (&s[1], 1_100_000),
+            (&s[3], 1_200_000),
+            (&s[4], 1_300_000),
+            (&s[5], 1_400_000),
+        ];
+        let after = [(&s[2], 5_000_000), (&s[6], 5_100_000)];
+
+        let mut on = resync_decoder(true);
+        let mut emitted = replay(&mut on, &before);
+        assert_eq!(on.resync.recorded(slot), 1, "tx 32 is whole in shreds 3..5");
+        let m = on.metrics();
+        assert_eq!(
+            (m.resync_runs, m.resync_anchors, m.resync_would_emit),
+            (1, 1, 1)
+        );
+        assert_eq!(m.resync_anchor_verify_fail, 0);
+        emitted.extend(replay(&mut on, &after));
+
+        let m = on.metrics();
+        assert_eq!((m.resync_confirmed, m.resync_mismatch), (1, 0));
+        assert_eq!(
+            on.drain_resync_lead_us(),
+            vec![3_600],
+            "the hole filled 3.6 ms after tx 32's own bytes were in"
+        );
+
+        let mut off = resync_decoder(false);
+        let mut expected = replay(&mut off, &before);
+        expected.extend(replay(&mut off, &after));
+        assert_eq!(
+            emitted, expected,
+            "shadow resync must not change one emitted byte"
+        );
+        assert_eq!(
+            expected.iter().map(|r| r.3.len()).sum::<usize>(),
+            4,
+            "every tx was delivered by the ordered paths"
+        );
+        assert_eq!(resync_counters(off.metrics()), [0; 11], "off does no work");
+        assert!(off.resync.queue.is_empty() && off.resync.runs.is_empty());
+        assert!(off.drain_resync_lead_us().is_empty());
+    }
+
+    #[test]
+    fn resync_refuses_an_anchor_whose_signature_fails_and_takes_the_next() {
+        let slot = 971;
+        let mut forged = signed_legacy_tx(32, 3);
+        forged[10] ^= 1;
+        let s = hole_at_two(slot, forged);
+        let mut decoder = resync_decoder(true);
+        replay(
+            &mut decoder,
+            &[
+                (&s[0], 1_000),
+                (&s[1], 1_100),
+                (&s[3], 1_200),
+                (&s[4], 1_300),
+                (&s[5], 1_400),
+            ],
+        );
+        let m = decoder.metrics();
+        assert_eq!(
+            m.resync_anchor_verify_fail, 1,
+            "tx 32 is well formed but forged"
+        );
+        assert_eq!((m.resync_anchors, m.resync_would_emit), (0, 0));
+        assert_eq!(decoder.resync.recorded(slot), 0);
+
+        // Tx 33 completes: the rescan anchors on it without verifying tx 32 a second time.
+        replay(&mut decoder, &[(&s[6], 1_500)]);
+        let m = decoder.metrics();
+        assert_eq!(m.resync_anchor_verify_fail, 1);
+        assert_eq!((m.resync_anchors, m.resync_would_emit), (1, 1));
+    }
+
+    #[test]
+    fn resync_stops_where_the_next_item_reads_as_both_a_tx_and_an_entry_header() {
+        let slot = 972;
+        // Tx 41 reads as an entry header too: its bytes 3..8 are zero (num_hashes < 2^24) and
+        // bytes 40..48 read as num_txs = 1. It is not an anchor, so its signature need not hold.
+        let mut both = signed_legacy_tx(41, 2);
+        both[3..8].fill(0);
+        both[40..48].copy_from_slice(&1u64.to_le_bytes());
+        let txs = [
+            signed_legacy_tx(39, 0),
+            signed_legacy_tx(40, 1),
+            both,
+            signed_legacy_tx(42, 3),
+        ];
+        let payload = entries_payload(&txs);
+        let s0 = legacy_data_shred(slot, 0, false, &payload[..100]);
+        let s1 = legacy_data_shred(slot, 1, false, &payload[100..180]);
+        let s2 = legacy_data_shred(slot, 2, false, &payload[180..]);
+
+        let mut decoder = resync_decoder(true);
+        replay(&mut decoder, &[(&s0, 1_000), (&s2, 2_000)]);
+        let m = decoder.metrics();
+        assert_eq!(m.resync_ambiguous_stops, 1);
+        assert_eq!(
+            m.resync_would_emit, 1,
+            "the anchor, tx 40, and nothing past the stop"
+        );
+        assert!(decoder.resync.runs.is_empty(), "a stopped run is dropped");
+
+        let emitted = replay(&mut decoder, &[(&s1, 3_000)]);
+        assert_eq!(emitted.iter().map(|r| r.3.len()).sum::<usize>(), 4);
+        let m = decoder.metrics();
+        assert_eq!((m.resync_confirmed, m.resync_mismatch), (1, 0));
+    }
+
+    #[test]
+    fn resync_ends_a_run_at_a_zero_padded_batch_end() {
+        let run = |slot: Slot, tail: &[u8]| {
+            let mut payload = entries_payload(&[
+                signed_legacy_tx(50, 0),
+                signed_legacy_tx(51, 1),
+                signed_legacy_tx(52, 2),
+            ]);
+            payload.extend_from_slice(tail);
+            let s0 = legacy_data_shred(slot, 0, false, &payload[..100]);
+            let s2 = legacy_data_shred(slot, 2, true, &payload[180..]);
+            // The next batch: its predecessor is present, so it starts no run, and the batch
+            // end keeps the finished run from reading on into it.
+            let s3 =
+                legacy_data_shred(slot, 3, false, &entries_payload(&[signed_legacy_tx(53, 3)]));
+            let mut decoder = resync_decoder(true);
+            replay(&mut decoder, &[(&s0, 1_000), (&s2, 2_000), (&s3, 3_000)]);
+            assert!(decoder.resync.runs.is_empty());
+            let m = decoder.metrics();
+            (
+                m.resync_runs,
+                m.resync_would_emit,
+                m.resync_anchor_chain_fail,
+            )
+        };
+        for (slot, pad) in [(973, 0), (974, 5), (975, 13)] {
+            assert_eq!(
+                run(slot, &vec![0; pad]),
+                (1, 2, 0),
+                "{pad} bytes of padding"
+            );
+        }
+        // Not padding: every candidate's chain ends on it, so the run never anchors.
+        let (runs, would_emit, chain_fail) = run(976, &[0, 0, 1, 0, 0]);
+        assert_eq!((runs, would_emit), (1, 0));
+        assert!(chain_fail >= 2, "txs 51 and 52 both chain into the tail");
     }
 }

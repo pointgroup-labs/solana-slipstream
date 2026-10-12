@@ -456,6 +456,7 @@ fn main() -> anyhow::Result<()> {
     let retention = DecoderRetentionConfig {
         slot_lookback: config.decoder.slot_lookback,
         cleanup_batch_interval: config.decoder.cleanup_batch_interval,
+        ..DecoderRetentionConfig::default()
     };
     // One delivery seam, cloned into every producer. The decoder workers and
     // every tx-ready source publish through the same code, so the consumer sees
