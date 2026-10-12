@@ -173,17 +173,54 @@ pub(crate) struct ResyncShadow {
     thread: Option<thread::JoinHandle<()>>,
 }
 
+/// Confine the calling thread to `SLIPSTREAM_RESYNC_CORES` (comma-separated; unset = inherit).
+/// Without it the thread lands on the embedding process's mask — in the bot, the async-runtime
+/// cores the dispatch path runs on — and its 100 µs polling wakes them for shadow work.
+#[cfg(target_os = "linux")]
+fn pin_resync_thread() {
+    let Ok(spec) = std::env::var("SLIPSTREAM_RESYNC_CORES") else {
+        return;
+    };
+    let cores: Vec<usize> = spec
+        .split(',')
+        .filter_map(|t| t.trim().parse().ok())
+        .filter(|&c| c < libc::CPU_SETSIZE as usize)
+        .collect();
+    if cores.is_empty() {
+        return;
+    }
+    let mut cpuset: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::CPU_ZERO(&mut cpuset);
+        for &c in &cores {
+            libc::CPU_SET(c, &mut cpuset);
+        }
+    }
+    // pid 0 = the calling thread.
+    let rc = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &cpuset) };
+    if rc != 0 {
+        log::warn!(
+            "resync: sched_setaffinity({cores:?}) failed ({}), running on the inherited mask",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_resync_thread() {}
+
 impl ResyncShadow {
-    /// Spawns the thread. It inherits the caller's CPU affinity, so spawn it from outside a
-    /// pinned worker. A failed spawn leaves resync off rather than aborting the process.
+    /// Spawns the thread. It inherits the caller's CPU affinity unless `SLIPSTREAM_RESYNC_CORES`
+    /// names cores for it, so spawn it from outside a pinned worker. A failed spawn leaves resync
+    /// off rather than aborting the process.
     pub(crate) fn spawn(name: String, slot_lookback: Slot, kill: &'static AtomicBool) -> Self {
         let (tx, rx) = bounded(CHANNEL_CAPACITY);
         let shared = Arc::new(Shared::default());
         let core = Core::new(shared.clone(), slot_lookback, kill);
-        match thread::Builder::new()
-            .name(name)
-            .spawn(move || core.run(rx))
-        {
+        match thread::Builder::new().name(name).spawn(move || {
+            pin_resync_thread();
+            core.run(rx)
+        }) {
             Ok(thread) => Self {
                 tx: Some(tx),
                 shared,
