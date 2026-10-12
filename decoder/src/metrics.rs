@@ -153,7 +153,8 @@ pub struct ShredMetrics {
     /// Runs dropped on reaching a shred whose payload was not kept: refused at the byte cap, or
     /// released while no live run could reach it.
     pub resync_runs_starved: u64,
-    /// Payloads a live run could have needed, refused at the thread's byte cap.
+    /// Payloads a live run could have needed, or the presence-map growth a shred needed, refused
+    /// at the thread's byte cap.
     pub resync_payloads_refused: u64,
     /// Runs dropped for spending their scan budget (offsets, chain checks or failed signatures).
     pub resync_scan_exhausted: u64,

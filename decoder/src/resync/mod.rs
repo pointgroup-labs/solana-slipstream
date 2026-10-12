@@ -530,6 +530,12 @@ impl Core {
         if index < st.frontier || st.is_present(index) {
             return;
         }
+        // The presence map grows inside the budget too: refused here, nothing is allocated.
+        let words = (index as usize / 64 + 1).saturating_sub(st.present.capacity());
+        if self.retained + words * 8 > MAX_RETAINED_BYTES {
+            bump(&c.resync_payloads_refused);
+            return;
+        }
         let map_before = st.present.capacity();
         st.mark_present(index);
         self.retained += (st.present.capacity() - map_before) * 8;
@@ -1184,6 +1190,15 @@ mod tests {
         for i in 3..9_003 {
             offer(&mut core, 7, i, datagram(0));
         }
+        // At the cap, a fresh slot's last possible index would need a 4 KiB presence map.
+        let refused = counter(&core, |m| m.resync_payloads_refused);
+        offer(&mut core, 9, MAX_DATA_SHREDS_PER_SLOT - 1, datagram(1));
+        assert_eq!(counter(&core, |m| m.resync_payloads_refused), refused + 1);
+        assert!(
+            core.slots
+                .get(&9)
+                .is_none_or(|st| st.present.capacity() == 0)
+        );
         assert!(counter(&core, |m| m.resync_runs_discarded) > 0);
         assert!(counter(&core, |m| m.resync_scan_exhausted) > 0);
         assert!(counter(&core, |m| m.resync_payloads_refused) > 0);
