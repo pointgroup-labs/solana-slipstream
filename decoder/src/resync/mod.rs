@@ -35,16 +35,21 @@ use crate::{metrics::ShredMetrics, types::ShredPos};
 
 pub(crate) static KILLED: AtomicBool = AtomicBool::new(false);
 
-/// ~2.6 s of one worker's events at the 2026-10-12 capture's rate.
-const CHANNEL_CAPACITY: usize = 32_768;
+/// ~2 s of one worker's events at the 2026-10-12 capture's rate. A queued shred event holds its
+/// datagram (~1.2 KB), so this also bounds what is in flight: ~5 MB a worker, outside the cap.
+const CHANNEL_CAPACITY: usize = 4_096;
+/// Agave's `DEFAULT_MAX_DATA_SHREDS_PER_SLOT` (`cost-model/src/shred_limit.rs`). A data shred at
+/// or past it cannot be real; a Reed-Solomon set can still claim one, so it is refused, counted.
+pub(crate) const MAX_DATA_SHREDS_PER_SLOT: u32 = 32_768;
 const MAX_RUNS_PER_SLOT: usize = 256;
 const MAX_RUNS: usize = 1_024;
 /// A run retains at most a tx's worth of unparsed bytes in practice; this is the backstop.
 const MAX_RUN_BYTES: usize = 64 * 1024;
 /// Everything one resync thread holds: payloads kept for runs to grow over, and run buffers.
 pub(crate) const MAX_RETAINED_BYTES: usize = 8 * 1024 * 1024;
-/// Charged per kept payload beyond its length: the shred header its allocation also holds.
-const STORED_OVERHEAD: usize = 88;
+/// Charged per kept payload beyond its own bytes, which are an exact-size copy: an estimate of its
+/// map entry's share of a `BTreeMap` node.
+const STORED_OVERHEAD: usize = 64;
 /// Offsets a run may examine for an anchor over its life, rescans included.
 const MAX_SCAN_OFFSETS_PER_RUN: u32 = 32 * 1024;
 const MAX_CHAIN_CHECKS_PER_RUN: u32 = 64;
@@ -108,6 +113,7 @@ macro_rules! counters {
 
 counters!(
     resync_spawn_failed,
+    resync_index_refused,
     resync_runs,
     resync_runs_discarded,
     resync_runs_overflowed,
@@ -249,8 +255,9 @@ impl ResyncReader {
     }
 }
 
+/// A kept payload, copied out of its datagram so the datagram is not held with it.
 struct Stored {
-    payload: Bytes,
+    payload: Box<[u8]>,
     batch_end: bool,
 }
 
@@ -296,18 +303,30 @@ impl SlotState {
                 .is_some_and(|word| word & (1 << (index % 64)) != 0)
     }
 
+    /// Callers refuse indices at or past `MAX_DATA_SHREDS_PER_SLOT`; this refuses them again
+    /// rather than size the map from one.
     fn mark_present(&mut self, index: u32) {
+        if index >= MAX_DATA_SHREDS_PER_SLOT {
+            return;
+        }
         let word = index as usize / 64;
         if self.present.len() <= word {
+            self.present.reserve_exact(word + 1 - self.present.len());
             self.present.resize(word + 1, 0);
         }
         self.present[word] |= 1 << (index % 64);
     }
 
-    /// Bytes held: kept payloads and run buffers.
+    /// What this slot holds, counted from the allocations themselves: kept payloads (exact
+    /// copies), run buffers by capacity, the presence map by capacity.
     fn retained(&self) -> usize {
         self.shreds.values().map(charge).sum::<usize>()
-            + self.runs.values().map(|run| run.buf.len()).sum::<usize>()
+            + self
+                .runs
+                .values()
+                .map(|run| run.buf.capacity())
+                .sum::<usize>()
+            + self.present.capacity() * 8
     }
 }
 
@@ -404,6 +423,9 @@ impl Core {
                 let _ = ack.send(());
             }
             _ if self.kill.load(Ordering::Relaxed) => {}
+            Event::Shred { index, .. } if index >= MAX_DATA_SHREDS_PER_SLOT => {
+                bump(&self.shared.counters.resync_index_refused);
+            }
             Event::Shred {
                 slot,
                 index,
@@ -413,14 +435,14 @@ impl Core {
                 frontier,
             } => {
                 if self.admit(slot) {
-                    self.advance_frontier(slot, frontier);
+                    self.advance_frontier(slot, frontier.min(MAX_DATA_SHREDS_PER_SLOT));
                     self.on_shred(slot, index, payload, arrival_ns, batch_end);
                     self.release(slot);
                 }
             }
             Event::Frontier { slot, frontier } => {
                 if self.admit(slot) {
-                    self.advance_frontier(slot, frontier);
+                    self.advance_frontier(slot, frontier.min(MAX_DATA_SHREDS_PER_SLOT));
                     self.release(slot);
                 }
             }
@@ -476,7 +498,7 @@ impl Core {
         for (_, run) in std::mem::replace(&mut st.runs, kept) {
             st.by_next.remove(&run.next);
             self.runs = self.runs.saturating_sub(1);
-            self.retained = self.retained.saturating_sub(run.buf.len());
+            self.retained = self.retained.saturating_sub(run.buf.capacity());
         }
     }
 
@@ -508,7 +530,9 @@ impl Core {
         if index < st.frontier || st.is_present(index) {
             return;
         }
+        let map_before = st.present.capacity();
         st.mark_present(index);
+        self.retained += (st.present.capacity() - map_before) * 8;
         let start = if let Some(&start) = st.by_next.get(&index) {
             Some(start)
         } else if index.checked_sub(1).is_some_and(|prev| st.is_present(prev)) {
@@ -530,7 +554,10 @@ impl Core {
                 .first_key_value()
                 .is_some_and(|(&next, _)| next <= index)
         {
-            let stored = Stored { payload, batch_end };
+            let stored = Stored {
+                payload: payload.as_ref().into(),
+                batch_end,
+            };
             if self.retained + charge(&stored) > MAX_RETAINED_BYTES {
                 bump(&c.resync_payloads_refused);
             } else {
@@ -581,7 +608,7 @@ impl Core {
                         st.by_next.remove(&other.next);
                     }
                     *active = active.saturating_sub(1);
-                    *retained = retained.saturating_sub(other.buf.len());
+                    *retained = retained.saturating_sub(other.buf.capacity());
                 }
             }
             let Some(shred) = st.shreds.get(&at) else {
@@ -598,13 +625,15 @@ impl Core {
             } else {
                 run.appended
             };
-            if held + shred.payload.len() > MAX_RUN_BYTES
-                || *retained + shred.payload.len() > MAX_RETAINED_BYTES
+            // Grown exactly, so the capacity charged is the capacity allocated.
+            let growth = (run.buf.len() + shred.payload.len()).saturating_sub(run.buf.capacity());
+            if held + shred.payload.len() > MAX_RUN_BYTES || *retained + growth > MAX_RETAINED_BYTES
             {
                 ended = Some(&c.resync_runs_overflowed);
                 break;
             }
-            *retained += shred.payload.len();
+            run.buf.reserve_exact(shred.payload.len());
+            *retained += growth;
             run.append(&shred.payload, shred.batch_end);
         }
         let alive = if let Some(why) = ended {
@@ -651,12 +680,12 @@ impl Core {
         if let Some(head_end) = run.head_end.or(hand_off_after) {
             st.heads.insert(start, head_end);
         }
-        let before = run.buf.len();
+        let before = run.buf.capacity();
         run.compact();
-        *retained = retained.saturating_sub(before.saturating_sub(run.buf.len()));
+        *retained = retained.saturating_sub(before.saturating_sub(run.buf.capacity()));
         if !alive {
             *active = active.saturating_sub(1);
-            *retained = retained.saturating_sub(run.buf.len());
+            *retained = retained.saturating_sub(run.buf.capacity());
             return;
         }
         // Anchored, only its head can still be read by another run; the rest it holds.
@@ -673,6 +702,12 @@ impl Core {
         }
         st.by_next.insert(run.next, start);
         st.runs.insert(start, run);
+    }
+
+    /// What every slot holds, counted from the allocations, against which `retained` is kept.
+    #[cfg(test)]
+    fn measure(&self) -> usize {
+        self.slots.values().map(SlotState::retained).sum()
     }
 
     fn on_emitted(&mut self, slot: Slot, emit_ns: u64, emit_at: Instant, txs: &[Ordered]) {
@@ -920,6 +955,10 @@ impl Run {
             return;
         }
         self.buf.drain(..consumed);
+        // `drain` keeps the capacity; give it back once the buffer is mostly empty.
+        if self.buf.capacity() >= 4_096 && self.buf.len() * 4 <= self.buf.capacity() {
+            self.buf.shrink_to_fit();
+        }
         self.base += consumed;
         self.phase = phase;
         while self
@@ -1092,6 +1131,66 @@ mod tests {
             Arc::strong_count(&reader.0),
             1,
             "the thread's handle is gone: it exited"
+        );
+    }
+
+    fn shred(slot: Slot, index: u32, payload: Bytes) -> Event {
+        Event::Shred {
+            slot,
+            index,
+            payload,
+            arrival_ns: 0,
+            batch_end: false,
+            frontier: 0,
+        }
+    }
+
+    #[test]
+    fn an_index_past_a_slots_real_maximum_sizes_nothing() {
+        let mut core = core();
+        core.handle(shred(7, 0xffff_0000, Bytes::from_static(&[1])));
+        core.handle(shred(7, MAX_DATA_SHREDS_PER_SLOT, Bytes::from_static(&[1])));
+        assert_eq!(counter(&core, |m| m.resync_index_refused), 2);
+        assert!(core.slots.is_empty());
+        let mut st = SlotState::default();
+        st.mark_present(0xffff_0000);
+        assert_eq!(st.present.capacity(), 0, "the map refuses it again");
+    }
+
+    /// Codex's case, measured from the allocations rather than the counter: a run that never
+    /// anchors waits on a hole that never fills, so every later payload stays wanted. Payloads
+    /// arrive as slices of whole datagrams; the thread must keep neither the datagrams nor more
+    /// than its cap.
+    #[test]
+    fn what_the_thread_holds_is_its_allocations_and_stays_under_the_cap() {
+        let mut core = core();
+        let datagram = |fill: u8| Bytes::from(vec![fill; 1_232]).slice(88..1_088);
+        let mut sent = Vec::new();
+        let mut offer = |core: &mut Core, slot: Slot, index: u32, payload: Bytes| {
+            sent.push(payload.clone());
+            core.handle(shred(slot, index, payload));
+            assert_eq!(core.retained, core.measure(), "after {slot}/{index}");
+            assert!(core.retained <= MAX_RETAINED_BYTES);
+        };
+        // Slot 8: a run scanning zeros spends its scan budget (32 KiB, under its 64 KiB cap).
+        for i in 5..100 {
+            offer(&mut core, 8, i, datagram(0));
+        }
+        // Slot 7: one run waits on hole 2; runs past the per-slot cap are refused; then 9 MB.
+        offer(&mut core, 7, 1, datagram(1));
+        for i in 0..300 {
+            offer(&mut core, 7, 20_001 + 2 * i, datagram(1));
+        }
+        for i in 3..9_003 {
+            offer(&mut core, 7, i, datagram(0));
+        }
+        assert!(counter(&core, |m| m.resync_runs_discarded) > 0);
+        assert!(counter(&core, |m| m.resync_scan_exhausted) > 0);
+        assert!(counter(&core, |m| m.resync_payloads_refused) > 0);
+        assert!(core.peak <= MAX_RETAINED_BYTES);
+        assert!(
+            sent.iter_mut().all(|payload| payload.is_unique()),
+            "a kept payload is a copy: no datagram outlives its event"
         );
     }
 

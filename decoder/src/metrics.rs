@@ -141,6 +141,9 @@ pub struct ShredMetrics {
     pub resync_events_dropped: u64,
     /// The resync thread could not be spawned, so resync stayed off.
     pub resync_spawn_failed: u64,
+    /// Shreds at or past Agave's 32,768 data shreds per slot, refused before resync saw them: a
+    /// Reed-Solomon set can name any index, and one must not size the presence map.
+    pub resync_index_refused: u64,
     /// Runs started: contiguous data shreds from one whose predecessor was missing.
     pub resync_runs: u64,
     /// Runs not started: the per-slot or total cap on live runs was reached.
@@ -232,6 +235,7 @@ impl std::ops::AddAssign for ShredMetrics {
         self.fec_sets_decoded_with_recovery += rhs.fec_sets_decoded_with_recovery;
         self.resync_events_dropped += rhs.resync_events_dropped;
         self.resync_spawn_failed += rhs.resync_spawn_failed;
+        self.resync_index_refused += rhs.resync_index_refused;
         self.resync_runs += rhs.resync_runs;
         self.resync_runs_discarded += rhs.resync_runs_discarded;
         self.resync_runs_overflowed += rhs.resync_runs_overflowed;

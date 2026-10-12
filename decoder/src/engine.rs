@@ -837,6 +837,16 @@ impl ShredDecoder {
         }
     }
 
+    /// Indices past a slot's real maximum are refused before they reach resync, counted.
+    #[inline]
+    fn resync_index_fits(&mut self, index: u32) -> bool {
+        let fits = index < resync::MAX_DATA_SHREDS_PER_SLOT;
+        if !fits {
+            self.metrics.resync_index_refused += 1;
+        }
+        fits
+    }
+
     /// One non-blocking offer to the resync thread; a full queue drops the event, counted.
     #[inline]
     fn offer_resync(&mut self, event: Event) {
@@ -1280,7 +1290,10 @@ impl ShredDecoder {
                             }
                         }
                         self.batch_results.append(&mut inline_results);
-                        if stored && let Some((payload, batch_end)) = resync_shred {
+                        if stored
+                            && let Some((payload, batch_end)) = resync_shred
+                            && self.resync_index_fits(index)
+                        {
                             self.offer_resync(Event::Shred {
                                 slot,
                                 index,
@@ -1782,7 +1795,14 @@ impl ShredDecoder {
                                 && !self.disable_speculative
                                 && !self.disable_fec_set_path =>
                         {
-                            Some(payload.clone())
+                            // A coding set may name any `fec_set_index`; a rebuilt index past
+                            // a slot's real maximum must not size anything downstream.
+                            if shred_index < resync::MAX_DATA_SHREDS_PER_SLOT {
+                                Some(payload.clone())
+                            } else {
+                                self.metrics.resync_index_refused += 1;
+                                None
+                            }
                         }
                         _ => None,
                     };
@@ -2139,7 +2159,7 @@ impl ShredDecoder {
         // can never double-emit. Sets whose coding never arrives are covered by the
         // full-slot / slot-prefix fallbacks, both of which dedup the same way.
         //
-        let track_starts = self.resync.is_some();
+        let track_starts = self.resync.as_ref().is_some_and(|r| r.live());
         // Disjoint-field borrows: the payload walk reads `slots` while appending
         // into `speculative_emitted`, so no intermediate `Vec<Bytes>` (and its
         // per-shred clone/drop refcount traffic) is needed to separate them.
@@ -2214,7 +2234,7 @@ impl ShredDecoder {
             return 0;
         }
 
-        let track_starts = self.resync.is_some();
+        let track_starts = self.resync.as_ref().is_some_and(|r| r.live());
         // Disjoint-field borrows — see `try_speculative_emit`.
         let Self {
             slots,
@@ -2520,7 +2540,7 @@ impl ShredDecoder {
         // recovery-dependence flag through the filter so the delivered split stays
         // per-tx accurate.
         let seen = self.emitted_sigs.get(&fec_id.slot);
-        let track_starts = self.resync.is_some();
+        let track_starts = self.resync.as_ref().is_some_and(|r| r.live());
         let mut emit_txs = Vec::with_capacity(transactions.len());
         let mut emit_recovery_dependent = Vec::with_capacity(transactions.len());
         // A tx's span starts at `end − len`, not at the previous tx's end, so an
@@ -2630,7 +2650,7 @@ impl ShredDecoder {
             Vec::new()
         };
         let (mut run, mut first) = (0, 0);
-        let track_starts = self.resync.is_some();
+        let track_starts = self.resync.as_ref().is_some_and(|r| r.live());
         let mut new_txs = Vec::new();
         for (mut tx, &end) in all_txs.into_iter().zip(tx_ends.iter()) {
             if end > boundary {
@@ -5513,10 +5533,11 @@ mod tests {
         out
     }
 
-    fn resync_counters(m: &ShredMetrics) -> [u64; 24] {
+    fn resync_counters(m: &ShredMetrics) -> [u64; 25] {
         [
             m.resync_events_dropped,
             m.resync_spawn_failed,
+            m.resync_index_refused,
             m.resync_runs,
             m.resync_runs_discarded,
             m.resync_runs_overflowed,
@@ -5617,7 +5638,7 @@ mod tests {
         );
         assert_eq!(
             resync_counters(&resync_metrics(&off)),
-            [0; 24],
+            [0; 25],
             "off does no work"
         );
         assert_eq!(off.drain_resync_leads(), (vec![], vec![]));
@@ -5746,9 +5767,17 @@ mod tests {
         let m = resync_metrics(&decoder);
         assert!(m.resync_runs <= 256 && m.resync_active_runs <= 256);
         assert_eq!(
-            m.resync_runs + m.resync_runs_discarded + m.resync_events_dropped,
+            m.resync_runs
+                + m.resync_runs_discarded
+                + m.resync_events_dropped
+                + m.resync_index_refused,
             50_000,
-            "every shred is a run, a counted discard or a counted drop"
+            "every shred is a run, or a counted discard, drop or refusal"
+        );
+        assert_eq!(
+            m.resync_index_refused,
+            50_000 - 16_384,
+            "odd indices past 32,768"
         );
         assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
     }
@@ -5933,5 +5962,35 @@ mod tests {
             "held {} bytes",
             m.resync_retained_peak
         );
+    }
+
+    /// Codex's case: a coding-only set may name any `fec_set_index`, so Reed-Solomon can rebuild a
+    /// data shred at 0xffff_0000. Resync must refuse it before it sizes anything.
+    #[test]
+    fn resync_refuses_a_rebuilt_shred_past_a_slots_real_maximum() {
+        const SHARD_SIZE: usize = 1139;
+        let (slot, at) = (992, 0xffff_0000);
+        let data = legacy_data_shred_fec(slot, at, at, 0, &[7; 20]);
+        let mut shards = vec![pad_to_shard(&data, SHARD_SIZE), vec![0u8; SHARD_SIZE]];
+        slipstream_reed_solomon::ReedSolomon::new(1, 1)
+            .unwrap()
+            .encode(&mut shards)
+            .unwrap();
+        let coding = legacy_coding_shred_with_parity(slot, at, at, 1, 1, 0, &shards[1]);
+
+        let mut decoder = resync_decoder(true);
+        replay(&mut decoder, &[(&coding, 1_000)]);
+        let m = resync_metrics(&decoder);
+        assert!(
+            decoder.fec_metrics().recovery_successes >= 1,
+            "the set rebuilt its data shred"
+        );
+        assert_eq!(m.resync_index_refused, 1);
+        assert_eq!(
+            decoder.metrics().resync_index_refused,
+            1,
+            "refused on the worker, before it is queued"
+        );
+        assert_eq!((m.resync_retained_bytes, m.resync_events_dropped), (0, 0));
     }
 }
