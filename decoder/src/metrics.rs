@@ -207,6 +207,8 @@ pub struct ShredMetrics {
     /// `resync_emit`: handed back but not delivered, because an ordered path had already emitted
     /// the signature (or its slot was evicted) by the time the worker drained it.
     pub resync_ready_late: u64,
+    /// `resync_emit`: drained but withheld at delivery, the kill switch having tripped between.
+    pub resync_ready_killed: u64,
 }
 
 impl std::ops::AddAssign for ShredMetrics {
@@ -276,6 +278,7 @@ impl std::ops::AddAssign for ShredMetrics {
         self.resync_retained_peak += rhs.resync_retained_peak;
         self.resync_ready_dropped += rhs.resync_ready_dropped;
         self.resync_ready_late += rhs.resync_ready_late;
+        self.resync_ready_killed += rhs.resync_ready_killed;
     }
 }
 

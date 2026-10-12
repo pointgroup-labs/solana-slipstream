@@ -852,14 +852,13 @@ impl ShredDecoder {
         }
     }
 
-    /// Deliver what hole resync verified since the last call, as [`DecodePath::Resync`] results
-    /// appended to `out`. Never blocks; a no-op unless `resync_emit` is on and the kill switch
-    /// has not tripped. Call it AFTER the batch's ordered results are emitted: a signature an
-    /// ordered path already emitted is skipped (exact, this worker owns `emitted_sigs`), so a
-    /// resync delivery never follows its ordered copy. It records nothing in `emitted_sigs` and
-    /// offers resync no `Emitted` event, so the ordered paths still deliver every one of these
-    /// and the audit still judges them. Counts `txs_delivered_resync`, never
-    /// `txs_delivered_speculative`.
+    /// Collect what hole resync verified since the last call, as [`DecodePath::Resync`] results
+    /// appended to `out`, for [`Self::deliver_resync`]. Never blocks; a no-op unless
+    /// `resync_emit` is on and the kill switch has not tripped. Call it AFTER the batch's
+    /// ordered results are emitted: a signature an ordered path already emitted is skipped
+    /// (exact, this worker owns `emitted_sigs`), so a resync delivery never follows its ordered
+    /// copy. It records nothing in `emitted_sigs` and offers resync no `Emitted` event, so the
+    /// ordered paths still deliver every one of these and the audit still judges them.
     pub fn drain_resync(&mut self, out: &mut Vec<DecodeResult>) {
         let Self {
             resync,
@@ -893,7 +892,6 @@ impl ShredDecoder {
             {
                 continue;
             }
-            metrics.txs_delivered_resync += 1;
             // One result per (slot, arrival): txs one shred released share their stamp.
             if let Some(last) = out[first..].last_mut()
                 && last.slot == slot
@@ -910,6 +908,26 @@ impl ShredDecoder {
                 fec_first_seen_ns: None,
                 reference_tick: None,
             });
+        }
+    }
+
+    /// Hand `drained` ([`Self::drain_resync`]'s results) to `emit`, re-checking the kill switch
+    /// before each: the audit can trip it while a drained batch waits, and what it condemns
+    /// must not go out. Counts `txs_delivered_resync` (never `txs_delivered_speculative`), and
+    /// what the switch withheld as `resync_ready_killed`.
+    pub fn deliver_resync(
+        &mut self,
+        drained: &mut Vec<DecodeResult>,
+        mut emit: impl FnMut(DecodeResult),
+    ) {
+        for result in drained.drain(..) {
+            let n = result.transactions.len() as u64;
+            if self.resync.as_ref().is_some_and(|r| r.emits()) {
+                self.metrics.txs_delivered_resync += n;
+                emit(result);
+            } else {
+                self.metrics.resync_ready_killed += n;
+            }
         }
     }
 
@@ -5622,7 +5640,9 @@ mod tests {
         for &(shred, t) in shreds {
             let mut results = decoder.process_packets_arrival(std::slice::from_ref(shred), t);
             decoder.resync_flush();
-            decoder.drain_resync(&mut results);
+            let mut drained = Vec::new();
+            decoder.drain_resync(&mut drained);
+            decoder.deliver_resync(&mut drained, |r| results.push(r));
             for r in results {
                 let txs = r
                     .transactions
@@ -5934,8 +5954,10 @@ mod tests {
         ] {
             ready.send(Ready { slot, tx: t }).unwrap();
         }
+        let mut drained = Vec::new();
+        decoder.drain_resync(&mut drained);
         let mut out = Vec::new();
-        decoder.drain_resync(&mut out);
+        decoder.deliver_resync(&mut drained, |r| out.push(r));
         let got: Vec<(Slot, u64, usize)> = out
             .iter()
             .map(|r| (r.slot, r.first_seen_ns, r.transactions.len()))
@@ -5956,6 +5978,80 @@ mod tests {
         assert!(
             !decoder.emitted_sigs[&990].contains(&tx(2, 20).signature),
             "a resync delivery leaves the ordered paths free to deliver it"
+        );
+    }
+
+    /// The audit can trip the kill switch after a batch is drained and before it goes out:
+    /// delivery checks again, and withholds what the switch condemned.
+    #[test]
+    fn resync_withholds_a_drained_batch_when_the_kill_switch_trips_before_delivery() {
+        let slot = 964;
+        let s = hole_at_two(slot, signed_legacy_tx(32, 3));
+        let (mut decoder, kill) = resync_decoder_with(true, true);
+        replay(
+            &mut decoder,
+            &[
+                (&s[0], 1_000),
+                (&s[1], 1_100),
+                (&s[3], 1_200),
+                (&s[4], 1_300),
+                (&s[5], 1_400),
+            ],
+        );
+        let mut drained = Vec::new();
+        decoder.drain_resync(&mut drained);
+        assert_eq!(drained.len(), 1, "tx 32 was drained");
+        kill.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut delivered = Vec::new();
+        decoder.deliver_resync(&mut drained, |r| delivered.push(r));
+        assert!(delivered.is_empty());
+        let m = resync_metrics(&decoder);
+        assert_eq!((m.txs_delivered_resync, m.resync_ready_killed), (0, 1));
+    }
+
+    /// Listener threads stamp independently, so a shred can be processed after a later-stamped
+    /// one. Tx 32 spans shreds 4 and 5; shred 5 (1.4 ms) is processed before shred 4 (1.3 ms).
+    /// Its resync delivery carries the latest stamp over its own bytes, as the ordered path's
+    /// does — not the stamp of the shred whose arrival let resync record it.
+    #[test]
+    fn a_resync_delivery_is_stamped_with_the_latest_arrival_of_its_own_bytes() {
+        let slot = 965;
+        let tx32 = signed_legacy_tx(32, 3);
+        let sig32 = Bytes::copy_from_slice(&tx32[1..65]);
+        let s = hole_at_two(slot, tx32);
+        let (mut decoder, _) = resync_decoder_with(true, true);
+        let stamps = |decoder: &mut ShredDecoder, shreds: &[(&Bytes, u64)]| {
+            let mut found = Vec::new();
+            for &(shred, t) in shreds {
+                let mut results = decoder.process_packets_arrival(std::slice::from_ref(shred), t);
+                decoder.resync_flush();
+                let mut drained = Vec::new();
+                decoder.drain_resync(&mut drained);
+                decoder.deliver_resync(&mut drained, |r| results.push(r));
+                for r in results {
+                    for tx in r.transactions.iter().filter(|tx| tx.signature == sig32) {
+                        found.push((r.path, tx.own_arrival_ns));
+                    }
+                }
+            }
+            found
+        };
+        let early = stamps(
+            &mut decoder,
+            &[
+                (&s[0], 1_000_000),
+                (&s[1], 1_100_000),
+                (&s[3], 1_200_000),
+                (&s[5], 1_400_000),
+                (&s[4], 1_300_000),
+            ],
+        );
+        assert_eq!(early, vec![(DecodePath::Resync, 1_400_000)]);
+        let ordered = stamps(&mut decoder, &[(&s[2], 5_000_000), (&s[6], 5_100_000)]);
+        assert_eq!(ordered.len(), 1);
+        assert_eq!(
+            ordered[0].1, 1_400_000,
+            "the ordered copy's own-arrival stamp"
         );
     }
 

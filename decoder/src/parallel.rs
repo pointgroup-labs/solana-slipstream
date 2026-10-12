@@ -793,8 +793,8 @@ fn worker_loop(
                 // After the ordered results, so a signature this batch emitted in order is
                 // skipped rather than delivered behind its ordered copy.
                 decoder.drain_resync(&mut resync_out);
-                for result in resync_out.drain(..) {
-                    emitter.emit(result);
+                if !resync_out.is_empty() {
+                    decoder.deliver_resync(&mut resync_out, |result| emitter.emit(result));
                 }
             }
             WorkerRequest::MetricsRequest => {
@@ -1030,6 +1030,7 @@ mod tests {
             resync_ready_dropped: 26,
             resync_ready_late: 27,
             txs_delivered_resync: 28,
+            resync_ready_killed: 29,
             ..Default::default()
         };
         let mut sum = one.clone();
@@ -1063,6 +1064,7 @@ mod tests {
             sum.resync_ready_dropped,
             sum.resync_ready_late,
             sum.txs_delivered_resync,
+            sum.resync_ready_killed,
         ];
         let doubled: Vec<u64> = (1..=read.len() as u64).map(|v| v * 2).collect();
         assert_eq!(read.to_vec(), doubled);

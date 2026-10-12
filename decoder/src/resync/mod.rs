@@ -71,7 +71,8 @@ const MAX_LEAD_SAMPLES: usize = 65_536;
 const READY_CAPACITY: usize = 1_024;
 
 /// Resync thread → worker (`resync_emit`): one verified tx, recorded before any ordered path
-/// emitted it. `tx.own_arrival_ns` is the arrival of the shred that let resync record it.
+/// emitted it. `tx.own_arrival_ns` is the latest arrival among the shreds holding its bytes,
+/// exactly as the ordered paths stamp it, so a listener inversion cannot make it read early.
 pub(crate) struct Ready {
     pub(crate) slot: Slot,
     pub(crate) tx: DecodedTransaction,
@@ -353,6 +354,7 @@ impl ResyncReader {
 struct Stored {
     payload: Box<[u8]>,
     batch_end: bool,
+    arrival_ns: u64,
 }
 
 #[inline]
@@ -665,6 +667,7 @@ impl Core {
             let stored = Stored {
                 payload: payload.as_ref().into(),
                 batch_end,
+                arrival_ns: avail_ns,
             };
             if self.retained + charge(&stored) > MAX_RETAINED_BYTES {
                 bump(&c.resync_payloads_refused);
@@ -743,7 +746,7 @@ impl Core {
             }
             run.buf.reserve_exact(shred.payload.len());
             *retained += growth;
-            run.append(&shred.payload, shred.batch_end);
+            run.append(&shred.payload, shred.batch_end, shred.arrival_ns);
         }
         let alive = if let Some(why) = ended {
             bump(why);
@@ -784,7 +787,12 @@ impl Core {
                             && ready
                                 .try_send(Ready {
                                     slot,
-                                    tx: decoded(bytes, tx, first, avail_ns),
+                                    tx: decoded(
+                                        bytes,
+                                        tx,
+                                        first,
+                                        run.latest_arrival(tx.start, tx.end).unwrap_or(avail_ns),
+                                    ),
                                 })
                                 .is_err()
                         {
@@ -922,9 +930,10 @@ struct Run {
     buf: Vec<u8>,
     /// Bytes compaction has dropped from the front of `buf`.
     base: usize,
-    /// `(shred index, end, len)` per non-empty shred still in `buf`, `end` counted from the
-    /// run's first byte: where each tx's first byte sits on the wire.
-    segs: VecDeque<(u32, usize, usize)>,
+    /// `(shred index, end, len, arrival_ns)` per non-empty shred still in `buf`, `end` counted
+    /// from the run's first byte: where each tx's first byte sits on the wire, and when each of
+    /// its bytes arrived.
+    segs: VecDeque<(u32, usize, usize, u64)>,
     /// The batch's DATA_COMPLETE shred is in: nothing after `buf` belongs to the run.
     complete: bool,
     phase: Phase,
@@ -960,12 +969,16 @@ impl Run {
         !self.complete
     }
 
-    fn append(&mut self, payload: &[u8], batch_end: bool) {
+    fn append(&mut self, payload: &[u8], batch_end: bool, arrival_ns: u64) {
         if !payload.is_empty() {
             self.appended += payload.len();
             self.buf.extend_from_slice(payload);
-            self.segs
-                .push_back((self.next, self.base + self.buf.len(), payload.len()));
+            self.segs.push_back((
+                self.next,
+                self.base + self.buf.len(),
+                payload.len(),
+                arrival_ns,
+            ));
         }
         self.complete = batch_end;
         self.next += 1;
@@ -973,11 +986,21 @@ impl Run {
 
     fn pos_of(&self, at: usize) -> Option<ShredPos> {
         let at = self.base + at;
-        let &(index, end, len) = self.segs.iter().find(|&&(_, end, _)| end > at)?;
+        let &(index, end, len, _) = self.segs.iter().find(|&&(_, end, ..)| end > at)?;
         Some(ShredPos {
             index,
             offset: len.checked_sub(end - at)? as u32,
         })
+    }
+
+    /// The latest arrival among the shreds holding `buf[start..end]`; `None` if none does.
+    fn latest_arrival(&self, start: usize, end: usize) -> Option<u64> {
+        let (lo, hi) = (self.base + start, self.base + end);
+        self.segs
+            .iter()
+            .filter(|&&(_, seg_end, len, _)| seg_end > lo && seg_end - len < hi)
+            .map(|&(.., arrival)| arrival)
+            .max()
     }
 
     /// Advance over the bytes present, pushing each tx it would emit to `out` as spans of `buf`.
@@ -1098,7 +1121,7 @@ impl Run {
         while self
             .segs
             .front()
-            .is_some_and(|&(_, end, _)| end <= self.base)
+            .is_some_and(|&(_, end, ..)| end <= self.base)
         {
             self.segs.pop_front();
         }
@@ -1343,9 +1366,15 @@ mod tests {
     #[test]
     fn a_run_maps_each_byte_to_its_shred_across_compaction() {
         let mut run = Run::new(7);
-        run.append(&[1; 100], false);
-        run.append(&[], false);
-        run.append(&[2; 50], false);
+        run.append(&[1; 100], false, 30);
+        run.append(&[], false, 99);
+        run.append(&[2; 50], false, 10);
+        assert_eq!(
+            run.latest_arrival(90, 110),
+            Some(30),
+            "a span over an inversion"
+        );
+        assert_eq!(run.latest_arrival(100, 120), Some(10));
         assert_eq!(
             run.pos_of(120),
             Some(ShredPos {
