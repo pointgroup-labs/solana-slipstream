@@ -129,6 +129,7 @@ mod tests {
             keys_offset: 0,
             num_keys: 1,
             own_arrival_ns: 0,
+            start: None,
         }
     }
 

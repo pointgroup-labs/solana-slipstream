@@ -1,27 +1,9 @@
-//! Hole resync, phase 0: shadow only, emits nothing.
-//!
-//! Reed-Solomon fires at the 32nd of a set's 64 arrivals with ~17 of 32 data shreds present, so
-//! nearly every set has a hole ahead of most of its txs and the slot walk waits on it. A run of
-//! contiguous data shreds past a hole is scanned for an anchor: a tx that passes Agave's sanitize
-//! rules, chain-parses to the end of the bytes present, and whose first signature verifies over
-//! its message. That is a proven tx boundary mid-batch; from it the walk is structural.
-//!
-//! Each tx a run would emit is recorded (signature -> bytes hash, time) and audited when an
-//! ordered path emits the same signature. One mismatch disables resync for the process. Design
-//! and the capture replay behind it: atomic-arb `.claude/tasks/todo-2026-10-12-shred-hole-resync.md`.
+//! The strict, pure half of hole resync: the transaction and entry readings, the walk over a
+//! run's bytes, and the signature check. Nothing here allocates beyond the caller's span list.
 
-use std::{
-    collections::hash_map::Entry,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use solana_sdk::signature::Signature;
 
-use ahash::{AHashMap, AHashSet, RandomState};
-use bytes::Bytes;
-use solana_sdk::{clock::Slot, signature::Signature};
-
-use crate::{metrics::ShredMetrics, txv1, types::DecodedTransaction};
-
-static KILLED: AtomicBool = AtomicBool::new(false);
+use crate::txv1;
 
 /// `PACKET_DATA_SIZE`; v1 has its own 4,096 (`txv1::MAX_TRANSACTION_SIZE`).
 const MAX_LEGACY_TX_SIZE: usize = 1232;
@@ -30,16 +12,9 @@ const MAX_STATIC_KEYS: usize = 64;
 /// `num_hashes: u64`, `hash: [u8; 32]`, `num_txs: u64`.
 const ENTRY_HEADER_LEN: usize = 48;
 const MAX_ENTRY_TXS: u64 = 4096;
-/// Bounds what a leader's garbage can cost: a block's own txs always verify.
-const MAX_VERIFY_FAILS_PER_RUN: usize = 4;
-const MAX_CHAIN_CHECKS_PER_RUN: u32 = 64;
-const MAX_SHADOW_PER_SLOT: usize = 16_384;
-const MAX_LEAD_SAMPLES: usize = 65_536;
-/// A caller that never drains must not grow the queue without bound.
-const MAX_QUEUE: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Read<T> {
+pub(super) enum Read<T> {
     Done(T),
     /// Needs bytes past the end of the buffer.
     More,
@@ -59,9 +34,9 @@ macro_rules! tri {
 /// A transaction's spans, in the coordinates of the buffer it was read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TxAt {
-    start: usize,
-    end: usize,
-    sig_start: usize,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) sig_start: usize,
     keys_start: usize,
     /// What signature 0 signs: the message after the signatures (legacy, v0), or everything
     /// before them, version byte included (v1).
@@ -114,7 +89,7 @@ fn byte(data: &[u8], start: usize, p: &mut usize, max: usize) -> Read<u8> {
 /// A legacy, v0 or v1 transaction at `start`, held to Agave's sanitize rules (signature count,
 /// readonly counts, program and account indices, lookup tables each used) plus the 64-key lock
 /// cap and the wire size. Stricter than the ordered walks, which only need the length.
-fn read_tx(data: &[u8], start: usize) -> Read<TxAt> {
+pub(super) fn read_tx(data: &[u8], start: usize) -> Read<TxAt> {
     if data.get(start) == Some(&txv1::V1_PREFIX) {
         return read_v1(data, start);
     }
@@ -213,7 +188,7 @@ fn read_v1(data: &[u8], start: usize) -> Read<TxAt> {
 }
 
 /// An entry header. A real `num_hashes` never nears 2^24, so its bytes 3..8 are zero.
-fn read_entry_header(data: &[u8], p: usize) -> Read<u64> {
+pub(super) fn read_entry_header(data: &[u8], p: usize) -> Read<u64> {
     let head = &data[p..];
     if head.iter().take(8).skip(3).any(|&b| b != 0) {
         return Read::Bad;
@@ -233,7 +208,7 @@ fn read_entry_header(data: &[u8], p: usize) -> Read<u64> {
     }
 }
 
-fn verify(buf: &[u8], tx: &TxAt) -> bool {
+pub(super) fn verify(buf: &[u8], tx: &TxAt) -> bool {
     let sig: [u8; 64] = buf[tx.sig_start..tx.sig_start + 64].try_into().unwrap();
     Signature::from(sig).verify(
         &buf[tx.keys_start..tx.keys_start + 32],
@@ -242,15 +217,17 @@ fn verify(buf: &[u8], tx: &TxAt) -> bool {
 }
 
 /// After an anchor the tx count left in the current entry is `Unknown` until the first entry
-/// header is identified; from then on every item boundary is known.
+/// header is identified; from then on every item boundary is known. `Padding` is a zero run longer
+/// than any item starts with: only the batch's DATA_COMPLETE end may follow it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Walk {
+pub(super) enum Walk {
     Unknown,
     Exact { txs_left: u64 },
+    Padding,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stop {
+pub(super) enum Stop {
     More,
     /// The batch ended cleanly: its DATA_COMPLETE shred's end, after zero padding if any.
     End,
@@ -259,8 +236,13 @@ enum Stop {
     Invalid,
 }
 
-/// Walk items from `pos`, pushing each complete tx to `out`.
-fn walk_items(
+/// No tx starts with a zero byte, and an entry header has at most this many leading zeros (a
+/// zero `num_hashes` and hash). A longer zero run can only be Firedancer's batch padding.
+const MAX_ITEM_LEADING_ZEROS: usize = ENTRY_HEADER_LEN;
+
+/// Walk items from `pos`, pushing each complete tx to `out`. A zero tail is consumed once it is
+/// known to be padding, so a run never holds more than an item's worth of it.
+pub(super) fn walk_items(
     buf: &[u8],
     complete: bool,
     mut pos: usize,
@@ -270,9 +252,7 @@ fn walk_items(
     let stop = loop {
         let in_entry = matches!(walk, Walk::Exact { txs_left } if txs_left > 0);
         let rest = &buf[pos..];
-        // No tx starts with a zero byte, so zeros to the end are the batch's padding (Firedancer
-        // pads; it need not be a multiple of 8) or the head of an item not here yet.
-        if rest.is_empty() || (!in_entry && rest.iter().all(|&b| b == 0)) {
+        if rest.is_empty() {
             break if !complete {
                 Stop::More
             } else if in_entry {
@@ -281,7 +261,24 @@ fn walk_items(
                 Stop::End
             };
         }
+        if !in_entry && rest[0] == 0 {
+            let zeros = rest.iter().take_while(|&&b| b == 0).count();
+            if zeros == rest.len() {
+                if complete {
+                    break Stop::End;
+                }
+                if walk == Walk::Padding || zeros > MAX_ITEM_LEADING_ZEROS {
+                    pos = buf.len();
+                    walk = Walk::Padding;
+                }
+                break Stop::More;
+            }
+            if walk == Walk::Padding || zeros > MAX_ITEM_LEADING_ZEROS {
+                break Stop::Invalid;
+            }
+        }
         match walk {
+            Walk::Padding => break Stop::Invalid,
             Walk::Exact { txs_left: 0 } => match read_entry_header(buf, pos) {
                 Read::Done(num_txs) => {
                     pos += ENTRY_HEADER_LEN;
@@ -325,312 +322,6 @@ fn walk_items(
         stop
     };
     (pos, walk, stop)
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Phase {
-    /// No anchor yet; candidates before `from` are settled.
-    Scan {
-        from: usize,
-    },
-    Walk {
-        pos: usize,
-        walk: Walk,
-    },
-}
-
-enum Scan {
-    Anchored(usize, Walk, Stop),
-    Waiting(usize),
-    GiveUp,
-}
-
-/// Contiguous data-shred payloads from a shred whose predecessor was missing.
-#[derive(Debug)]
-pub(crate) struct Run {
-    /// First shred index; the run is dropped once the slot walk reaches it.
-    pub(crate) start: u32,
-    /// Next shred index to append.
-    pub(crate) next: u32,
-    buf: Vec<u8>,
-    /// The batch's DATA_COMPLETE shred is in: nothing after `buf` belongs to the run.
-    complete: bool,
-    phase: Phase,
-    /// Candidates whose signature failed, so a rescan does not verify them again.
-    verify_failed: Vec<usize>,
-    chain_checks: u32,
-}
-
-impl Run {
-    pub(crate) fn new(start: u32) -> Self {
-        Self {
-            start,
-            next: start,
-            buf: Vec::new(),
-            complete: false,
-            phase: Phase::Scan { from: 0 },
-            verify_failed: Vec::new(),
-            chain_checks: 0,
-        }
-    }
-
-    pub(crate) fn accepts(&self) -> bool {
-        !self.complete
-    }
-
-    pub(crate) fn append(&mut self, payload: &[u8], batch_end: bool) {
-        self.buf.extend_from_slice(payload);
-        self.complete = batch_end;
-        self.next += 1;
-    }
-
-    /// Advance over the bytes present, pushing each tx it would emit to `out` as spans of `buf`.
-    /// `false` once the run is finished.
-    fn advance(&mut self, out: &mut Vec<TxAt>, m: &mut ShredMetrics) -> bool {
-        let (pos, walk, stop) = match self.phase {
-            Phase::Walk { pos, walk } => walk_items(&self.buf, self.complete, pos, walk, out),
-            Phase::Scan { from } => {
-                m.resync_anchor_scans += 1;
-                match self.scan(from, out, m) {
-                    Scan::Anchored(pos, walk, stop) => {
-                        m.resync_anchors += 1;
-                        (pos, walk, stop)
-                    }
-                    Scan::Waiting(from) => {
-                        self.phase = Phase::Scan { from };
-                        return !self.complete;
-                    }
-                    Scan::GiveUp => return false,
-                }
-            }
-        };
-        self.phase = Phase::Walk { pos, walk };
-        match stop {
-            Stop::More => true,
-            Stop::End => false,
-            Stop::Ambiguous => {
-                m.resync_ambiguous_stops += 1;
-                false
-            }
-            Stop::Invalid => {
-                m.resync_invalid_stops += 1;
-                false
-            }
-        }
-    }
-
-    fn scan(&mut self, from: usize, out: &mut Vec<TxAt>, m: &mut ShredMetrics) -> Scan {
-        let mut first_more = None;
-        for at in from..self.buf.len() {
-            let tx = match read_tx(&self.buf, at) {
-                Read::Done(tx) => tx,
-                Read::More => {
-                    first_more.get_or_insert(at);
-                    continue;
-                }
-                Read::Bad => continue,
-            };
-            if self.verify_failed.contains(&at) {
-                continue;
-            }
-            self.chain_checks += 1;
-            if self.chain_checks > MAX_CHAIN_CHECKS_PER_RUN {
-                return Scan::GiveUp;
-            }
-            let mark = out.len();
-            out.push(tx);
-            let (pos, walk, stop) =
-                walk_items(&self.buf, self.complete, tx.end, Walk::Unknown, out);
-            if stop == Stop::Invalid {
-                out.truncate(mark);
-                m.resync_anchor_chain_fail += 1;
-                continue;
-            }
-            if verify(&self.buf, &tx) {
-                return Scan::Anchored(pos, walk, stop);
-            }
-            out.truncate(mark);
-            m.resync_anchor_verify_fail += 1;
-            self.verify_failed.push(at);
-            if self.verify_failed.len() >= MAX_VERIFY_FAILS_PER_RUN {
-                return Scan::GiveUp;
-            }
-        }
-        Scan::Waiting(first_more.unwrap_or(self.buf.len()))
-    }
-
-    /// Drop the bytes already walked or settled as candidates; spans from the last `advance`
-    /// index the bytes before this.
-    fn compact(&mut self) {
-        match self.phase {
-            Phase::Walk { pos, walk } if pos > 0 => {
-                self.buf.drain(..pos);
-                self.phase = Phase::Walk { pos: 0, walk };
-            }
-            Phase::Scan { from } if from > 0 => {
-                self.buf.drain(..from);
-                self.verify_failed.retain(|&at| at >= from);
-                for at in &mut self.verify_failed {
-                    *at -= from;
-                }
-                self.phase = Phase::Scan { from: 0 };
-            }
-            _ => {}
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Shadow {
-    hash: u64,
-    len: u32,
-    would_emit_ns: u64,
-}
-
-/// Per-decoder resync state. Off by default; `ShredDecoder::set_resync_shadow` turns it on.
-pub(crate) struct Resync {
-    pub(crate) enabled: bool,
-    /// Data shreds that landed past the slot walk's frontier since the last drain.
-    pub(crate) queue: Vec<(Slot, u32)>,
-    /// Latest arrival among them: the stamp a tx resynced at the drain would carry, as the
-    /// ordered paths stamp a result with the arrival that made it decodable.
-    pub(crate) queued_arrival_ns: u64,
-    pub(crate) runs: AHashMap<Slot, Vec<Run>>,
-    shadow: AHashMap<Slot, AHashMap<[u8; 64], Shadow>>,
-    lead_us: Vec<u64>,
-    spans: Vec<TxAt>,
-    hasher: RandomState,
-    /// Process-wide unless a test points it elsewhere.
-    pub(crate) kill: &'static AtomicBool,
-}
-
-impl Resync {
-    pub(crate) fn new() -> Self {
-        Self {
-            enabled: false,
-            queue: Vec::new(),
-            queued_arrival_ns: 0,
-            runs: AHashMap::new(),
-            shadow: AHashMap::new(),
-            lead_us: Vec::new(),
-            spans: Vec::new(),
-            hasher: RandomState::with_seeds(0x5eed, 0x7e5c, 0xa11c, 0xe0f5),
-            kill: &KILLED,
-        }
-    }
-
-    pub(crate) fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-        if !enabled {
-            self.queue.clear();
-            self.runs.clear();
-        }
-    }
-
-    pub(crate) fn active(&self) -> bool {
-        self.enabled && !self.kill.load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    pub(crate) fn enqueue(&mut self, slot: Slot, index: u32, arrival_ns: u64) {
-        if self.queue.len() < MAX_QUEUE {
-            self.queue.push((slot, index));
-            self.queued_arrival_ns = self.queued_arrival_ns.max(arrival_ns);
-        }
-    }
-
-    /// Advance `run` and record each tx it would emit that no ordered path has. `false` once
-    /// the run is finished.
-    pub(crate) fn step(
-        &mut self,
-        slot: Slot,
-        run: &mut Run,
-        emitted: Option<&AHashSet<Bytes>>,
-        would_emit_ns: u64,
-        m: &mut ShredMetrics,
-    ) -> bool {
-        self.spans.clear();
-        let alive = run.advance(&mut self.spans, m);
-        for tx in &self.spans {
-            let sig = &run.buf[tx.sig_start..tx.sig_start + 64];
-            if emitted.is_some_and(|seen| seen.contains(sig)) {
-                continue;
-            }
-            let recorded = self.shadow.entry(slot).or_default();
-            if recorded.len() >= MAX_SHADOW_PER_SLOT {
-                break;
-            }
-            if let Entry::Vacant(vacant) = recorded.entry(sig.try_into().unwrap()) {
-                let bytes = &run.buf[tx.start..tx.end];
-                vacant.insert(Shadow {
-                    hash: self.hasher.hash_one(bytes),
-                    len: bytes.len() as u32,
-                    would_emit_ns,
-                });
-                m.resync_would_emit += 1;
-            }
-        }
-        run.compact();
-        alive
-    }
-
-    #[inline]
-    pub(crate) fn has_shadow(&self) -> bool {
-        !self.shadow.is_empty()
-    }
-
-    /// Audit an ordered emission of `txs` at `emit_ns` against what resync recorded.
-    pub(crate) fn confirm(
-        &mut self,
-        slot: Slot,
-        txs: &[DecodedTransaction],
-        emit_ns: u64,
-        m: &mut ShredMetrics,
-    ) {
-        let Some(recorded) = self.shadow.get_mut(&slot) else {
-            return;
-        };
-        for tx in txs {
-            let Ok(sig) = <[u8; 64]>::try_from(&tx.signature[..]) else {
-                continue;
-            };
-            let Some(shadow) = recorded.remove(&sig) else {
-                continue;
-            };
-            let bytes: &[u8] = &tx.data;
-            if shadow.len as usize == bytes.len() && shadow.hash == self.hasher.hash_one(bytes) {
-                m.resync_confirmed += 1;
-                // Inverted stamps (independent listener threads) read as no lead.
-                if self.lead_us.len() < MAX_LEAD_SAMPLES {
-                    self.lead_us
-                        .push(emit_ns.saturating_sub(shadow.would_emit_ns) / 1_000);
-                }
-            } else {
-                m.resync_mismatch += 1;
-                self.kill.store(true, Ordering::Relaxed);
-            }
-        }
-    }
-
-    pub(crate) fn evict(&mut self, threshold: Slot, m: &mut ShredMetrics) {
-        self.runs.retain(|slot, _| *slot >= threshold);
-        self.shadow.retain(|slot, recorded| {
-            let keep = *slot >= threshold;
-            if !keep {
-                m.resync_unconfirmed += recorded.len() as u64;
-            }
-            keep
-        });
-    }
-
-    pub(crate) fn drain_lead_us(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.lead_us)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn recorded(&self, slot: Slot) -> usize {
-        self.shadow.get(&slot).map_or(0, |r| r.len())
-    }
 }
 
 #[cfg(test)]
@@ -749,43 +440,29 @@ mod tests {
     }
 
     #[test]
-    fn an_audited_mismatch_kills_resync_and_a_match_records_its_lead() {
-        let mut resync = Resync::new();
-        resync.kill = Box::leak(Box::new(AtomicBool::new(false)));
-        resync.set_enabled(true);
-        let tx = legacy(1, &[0]);
-        let sig: [u8; 64] = tx[1..65].try_into().unwrap();
-        let record = |resync: &mut Resync, bytes: &[u8]| {
-            let hash = resync.hasher.hash_one(bytes);
-            resync.shadow.entry(5).or_default().insert(
-                sig,
-                Shadow {
-                    hash,
-                    len: bytes.len() as u32,
-                    would_emit_ns: 1_000_000,
-                },
-            );
-        };
-        let emitted = DecodedTransaction {
-            data: Bytes::from(tx.clone()),
-            signature: Bytes::copy_from_slice(&sig),
-            keys_offset: 69,
-            num_keys: 2,
-            own_arrival_ns: 0,
-        };
-        let mut m = ShredMetrics::default();
-
-        record(&mut resync, &tx);
-        resync.confirm(5, std::slice::from_ref(&emitted), 3_500_000, &mut m);
-        assert_eq!((m.resync_confirmed, m.resync_mismatch), (1, 0));
-        assert_eq!(resync.drain_lead_us(), vec![2_500]);
-        assert!(resync.active());
-
-        let mut other = tx.clone();
-        other[100] ^= 1;
-        record(&mut resync, &other);
-        resync.confirm(5, std::slice::from_ref(&emitted), 3_500_000, &mut m);
-        assert_eq!((m.resync_confirmed, m.resync_mismatch), (1, 1));
-        assert!(!resync.active(), "one mismatch disables resync");
+    fn a_zero_tail_past_any_items_leading_zeros_is_consumed_as_padding() {
+        let mut out = Vec::new();
+        let short = [0u8; 40];
+        assert_eq!(
+            walk_items(&short, false, 0, Walk::Unknown, &mut out),
+            (0, Walk::Unknown, Stop::More),
+            "40 zeros may still be an entry header"
+        );
+        let long = [0u8; 4_000];
+        assert_eq!(
+            walk_items(&long, false, 0, Walk::Unknown, &mut out),
+            (4_000, Walk::Padding, Stop::More),
+            "consumed, not retained"
+        );
+        assert_eq!(
+            walk_items(&long, true, 4_000, Walk::Padding, &mut out).2,
+            Stop::End
+        );
+        assert_eq!(
+            walk_items(&[0, 0, 7], false, 0, Walk::Padding, &mut out).2,
+            Stop::Invalid,
+            "only the batch end follows padding"
+        );
+        assert!(out.is_empty());
     }
 }

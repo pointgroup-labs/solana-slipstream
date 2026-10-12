@@ -252,6 +252,7 @@ fn parse_solana_tx_from_batch(
             keys_offset: (spans.keys_start - tx_start) as u32,
             num_keys: spans.num_keys as u16,
             own_arrival_ns: 0,
+            start: None,
         });
     }
 
@@ -382,6 +383,7 @@ fn parse_solana_tx_from_batch(
         keys_offset: (keys_start - tx_start) as u32,
         num_keys,
         own_arrival_ns: 0,
+        start: None,
     })
 }
 

@@ -26,6 +26,16 @@ pub struct DecodedTransaction {
     /// had no earlier byte of the slot been required. `0` = not stamped: the
     /// full-slot path does not, nor a join whose shreds were already evicted.
     pub own_arrival_ns: u64,
+    /// Where this transaction's first byte sat on the wire. `None` where the path does not track
+    /// it: the full-slot decode, gateway batches, a join whose shreds were already evicted.
+    pub start: Option<ShredPos>,
+}
+
+/// A byte's place on the wire: data shred `index` of its slot, `offset` bytes into its payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShredPos {
+    pub index: u32,
+    pub offset: u32,
 }
 
 impl DecodedTransaction {

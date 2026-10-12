@@ -32,6 +32,7 @@ use crate::{
     extract_slot,
     fec::FecMetrics,
     metrics::{ShredMetrics, SlotDecodeStats},
+    resync::{self, ResyncReader, ResyncShadow},
 };
 
 pub type WorkerBatch = Vec<Bytes>;
@@ -127,8 +128,6 @@ struct WorkerMetricsSnapshot {
     pub latency_us: Vec<u64>,
     /// Per-slot decode output drained since the previous metrics request.
     pub slot_decode_stats: Vec<SlotDecodeStats>,
-    /// Shadow hole-resync lead samples (μs), drained from the worker's decoder.
-    pub resync_lead_us: Vec<u64>,
 }
 
 pub enum WorkerRequest {
@@ -166,7 +165,8 @@ pub struct WorkerRouting<'a> {
 pub struct DecoderRetentionConfig {
     pub slot_lookback: Slot,
     pub cleanup_batch_interval: u64,
-    /// Each worker's `ShredDecoder::set_resync_shadow`. Off by default.
+    /// A shadow hole-resync thread per worker, named `resync-N` — see
+    /// `ShredDecoder::set_resync_shadow`. Off by default.
     pub resync_shadow: bool,
 }
 
@@ -192,8 +192,11 @@ pub struct CollectedMetrics {
     pub latency_us: Vec<u64>,
     /// Per-slot decode stats drained since the previous collect, sorted by slot.
     pub slot_decode_stats: Vec<SlotDecodeStats>,
-    /// Shadow hole-resync lead samples (μs) — see `ShredDecoder::drain_resync_lead_us`.
-    pub resync_lead_us: Vec<u64>,
+    /// Shadow hole-resync lead samples (μs) per confirmed tx — see
+    /// `ShredDecoder::drain_resync_leads`. Availability: kernel arrival stamps.
+    pub resync_avail_lead_us: Vec<i64>,
+    /// Readiness: the ordered emission's `Instant` minus resync's, `CLOCK_MONOTONIC`.
+    pub resync_ready_lead_us: Vec<i64>,
 }
 
 /// Distributes shred packets across N workers by `slot % num_workers`, so each
@@ -213,6 +216,8 @@ pub struct ParallelDecoder {
     /// Batches dropped because a worker channel was full. Folded into
     /// the aggregated `ShredMetrics` on `collect_metrics`.
     worker_full_drops: u64,
+    /// One per worker with `resync_shadow`: what its resync thread publishes.
+    resync: Vec<ResyncReader>,
 }
 
 impl ParallelDecoder {
@@ -255,6 +260,7 @@ impl ParallelDecoder {
 
         let mut worker_senders = Vec::with_capacity(num_workers);
         let mut worker_handles = Vec::with_capacity(num_workers);
+        let mut resync_readers = Vec::new();
 
         for worker_id in 0..num_workers {
             let (work_sender, work_receiver) = bounded::<WorkerRequest>(input_buffer_size);
@@ -266,11 +272,31 @@ impl ParallelDecoder {
                 .next()
                 .expect("emitters vec sized to num_workers");
 
+            // Spawned here, not by the worker: a thread inherits its parent's affinity, and the
+            // worker pins itself to a decoder core first thing.
+            let shadow = retention.resync_shadow.then(|| {
+                ResyncShadow::spawn(
+                    format!("resync-{worker_id}"),
+                    retention.slot_lookback,
+                    &resync::KILLED,
+                )
+            });
+            if let Some(shadow) = &shadow {
+                resync_readers.push(shadow.reader());
+            }
+
             let handle = thread::Builder::new()
                 .name(format!("decoder-{}", worker_id))
                 .spawn(move || {
                     pin_worker_to_core(worker_id);
-                    worker_loop(worker_id, work_receiver, metrics_tx, emitter, retention);
+                    worker_loop(
+                        worker_id,
+                        work_receiver,
+                        metrics_tx,
+                        emitter,
+                        retention,
+                        shadow,
+                    );
                 })
                 .expect("failed to spawn decoder worker thread");
 
@@ -293,6 +319,7 @@ impl ParallelDecoder {
             dispatch_arrival_buffers,
             dispatch_arrivals: Vec::new(),
             worker_full_drops: 0,
+            resync: resync_readers,
         }
     }
 
@@ -361,7 +388,7 @@ impl ParallelDecoder {
     ///
     /// The latency vector concatenates each worker's drained ring; the caller
     /// computes p50/p99 once. [`collect`](Self::collect) also returns the resync lead samples,
-    /// which this drops.
+    /// which this drains and drops.
     pub fn collect_metrics(
         &self,
     ) -> (
@@ -397,7 +424,6 @@ impl ParallelDecoder {
         let mut total_tracked_fec_sets = 0usize;
         let mut max_highest_slot = 0u64;
         let mut merged_latency: Vec<u64> = Vec::new();
-        let mut resync_lead_us: Vec<u64> = Vec::new();
         let mut slot_decode_stats: AHashMap<Slot, SlotDecodeStats> = AHashMap::new();
 
         let deadline = std::time::Instant::now() + Duration::from_millis(100);
@@ -417,7 +443,6 @@ impl ParallelDecoder {
                     total_tracked_fec_sets += snapshot.tracked_fec_sets;
                     max_highest_slot = max_highest_slot.max(snapshot.highest_slot);
                     merged_latency.extend_from_slice(&snapshot.latency_us);
-                    resync_lead_us.extend_from_slice(&snapshot.resync_lead_us);
                     for slot_stat in snapshot.slot_decode_stats {
                         let entry =
                             slot_decode_stats
@@ -439,6 +464,13 @@ impl ParallelDecoder {
         }
 
         agg_shred.worker_full_drops += self.worker_full_drops;
+        let (mut resync_avail_lead_us, mut resync_ready_lead_us) = (Vec::new(), Vec::new());
+        for reader in &self.resync {
+            reader.add_into(&mut agg_shred);
+            let leads = reader.drain_leads();
+            resync_avail_lead_us.extend(leads.avail_us);
+            resync_ready_lead_us.extend(leads.ready_us);
+        }
         let mut slot_decode_stats: Vec<_> = slot_decode_stats.into_values().collect();
         slot_decode_stats.sort_unstable_by_key(|s| s.slot);
 
@@ -450,7 +482,8 @@ impl ParallelDecoder {
             highest_slot: max_highest_slot,
             latency_us: merged_latency,
             slot_decode_stats,
-            resync_lead_us,
+            resync_avail_lead_us,
+            resync_ready_lead_us,
         }
     }
 
@@ -627,10 +660,13 @@ fn worker_loop(
     metrics_tx: Sender<WorkerMessage>,
     mut emitter: Box<dyn Emitter>,
     retention: DecoderRetentionConfig,
+    resync: Option<ResyncShadow>,
 ) {
     let mut decoder =
         ShredDecoder::with_retention(retention.slot_lookback, retention.cleanup_batch_interval);
-    decoder.set_resync_shadow(retention.resync_shadow);
+    if let Some(shadow) = resync {
+        decoder.attach_resync(shadow);
+    }
 
     // Opt-in latency-split diagnostic (SLIPSTREAM_PROFILE_SPLIT=1): per-batch
     // recv-path (arrival→worker-dequeue) vs decode (process_packets_arrival), so
@@ -741,8 +777,6 @@ fn worker_loop(
                 if profile_split && had_results && split_emit.len() < 200_000 {
                     split_emit.push(wall_ns().saturating_sub(te0) / 1_000);
                 }
-                // After the emit: resync's signature checks never delay a result.
-                decoder.drain_resync();
             }
             WorkerRequest::MetricsRequest => {
                 let snapshot = WorkerMetricsSnapshot {
@@ -753,7 +787,6 @@ fn worker_loop(
                     highest_slot: decoder.highest_slot(),
                     latency_us: emitter.drain_latency(),
                     slot_decode_stats: decoder.drain_slot_decode_stats(),
-                    resync_lead_us: decoder.drain_resync_lead_us(),
                 };
                 let _ = metrics_tx.try_send(WorkerMessage::Metrics(Box::new(snapshot)));
             }
@@ -950,23 +983,37 @@ mod tests {
     #[test]
     fn every_resync_counter_aggregates_across_workers() {
         let one = ShredMetrics {
-            resync_runs: 1,
-            resync_anchor_scans: 2,
-            resync_anchors: 3,
-            resync_anchor_chain_fail: 4,
-            resync_anchor_verify_fail: 5,
-            resync_would_emit: 6,
-            resync_confirmed: 7,
-            resync_mismatch: 8,
-            resync_unconfirmed: 9,
-            resync_ambiguous_stops: 10,
-            resync_invalid_stops: 11,
+            resync_events_dropped: 1,
+            resync_runs: 2,
+            resync_runs_discarded: 3,
+            resync_runs_overflowed: 4,
+            resync_scan_exhausted: 5,
+            resync_verify_throttled: 6,
+            resync_anchor_scans: 7,
+            resync_anchors: 8,
+            resync_anchor_chain_fail: 9,
+            resync_anchor_verify_fail: 10,
+            resync_would_emit: 11,
+            resync_confirmed: 12,
+            resync_mismatch: 13,
+            resync_framing_mismatch: 14,
+            resync_framing_unknown: 15,
+            resync_unconfirmed: 16,
+            resync_ambiguous_stops: 17,
+            resync_invalid_stops: 18,
+            resync_active_runs: 19,
+            resync_run_bytes: 20,
             ..Default::default()
         };
         let mut sum = one.clone();
         sum += one;
         let read = [
+            sum.resync_events_dropped,
             sum.resync_runs,
+            sum.resync_runs_discarded,
+            sum.resync_runs_overflowed,
+            sum.resync_scan_exhausted,
+            sum.resync_verify_throttled,
             sum.resync_anchor_scans,
             sum.resync_anchors,
             sum.resync_anchor_chain_fail,
@@ -974,11 +1021,16 @@ mod tests {
             sum.resync_would_emit,
             sum.resync_confirmed,
             sum.resync_mismatch,
+            sum.resync_framing_mismatch,
+            sum.resync_framing_unknown,
             sum.resync_unconfirmed,
             sum.resync_ambiguous_stops,
             sum.resync_invalid_stops,
+            sum.resync_active_runs,
+            sum.resync_run_bytes,
         ];
-        assert_eq!(read, [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22]);
+        let doubled: Vec<u64> = (1..=read.len() as u64).map(|v| v * 2).collect();
+        assert_eq!(read.to_vec(), doubled);
     }
 
     #[test]
