@@ -178,15 +178,21 @@ struct PrefixParser {
     /// before returning.
     pending: Vec<(usize, usize, TxSpans)>,
     /// Who brought each byte of `buffer`: `(end, arrival_ns, batch_end, shred index)` per
-    /// non-empty shred appended, ascending `end` and covering the buffer from 0. Lets the single
-    /// parse stamp each tx with the latest arrival among its OWN bytes and the shred holding its
-    /// first byte, and find the entry-batch ends the zero padding runs up to. Bytes carried over a
-    /// freeze keep their shreds but read exactly as the one run they once collapsed to: the latest
-    /// arrival among them, and a batch end only at their end. Reused like `pending`.
+    /// non-empty shred appended, ascending `end` and covering the buffer from 0 (bytes carried
+    /// over a freeze collapse to one run). Lets the single parse stamp each tx with the latest
+    /// arrival among its OWN bytes, and find the entry-batch ends the zero padding runs up to.
+    /// Reused like `pending`.
+    ///
+    /// When first-byte positions are tracked (resync on), the carried bytes keep their shreds
+    /// instead, reading exactly as the collapsed run would: the latest arrival among them, and a
+    /// batch end only at their end.
     arrivals: Vec<(usize, u64, bool, u32)>,
     /// Bytes of `arrivals[0]`'s shred an earlier freeze consumed: buffer byte 0 sits this far
     /// into that shred.
     first_skip: usize,
+    /// `arrivals` maps every byte to its shred: false once a collapse merged shreds, until the
+    /// buffer is next consumed whole.
+    exact: bool,
     /// Zero-padding tails skipped since the walker last drained this.
     padding_skips: u32,
     /// First run whose end lies past `pos`; only moves forward, reset with `arrivals`.
@@ -203,6 +209,7 @@ impl PrefixParser {
             pending: Vec::new(),
             arrivals: Vec::new(),
             first_skip: 0,
+            exact: true,
             padding_skips: 0,
             batch_scan: 0,
         }
@@ -246,7 +253,8 @@ impl PrefixParser {
             .map(|&(end, ..)| end)
     }
 
-    fn parse_available(&mut self) -> Vec<DecodedTransaction> {
+    /// `track_starts`: report each tx's first byte, and keep the per-shred runs that needs.
+    fn parse_available(&mut self, track_starts: bool) -> Vec<DecodedTransaction> {
         let mut out = Vec::new();
         if self.failed {
             return out;
@@ -344,6 +352,7 @@ impl PrefixParser {
             let consumed = self.pos;
             let chunk: Bytes = self.buffer.split_to(consumed).freeze();
             let (mut run, mut first) = (0, 0);
+            let positions = track_starts && self.exact;
             for (tx_start, tx_end, spans) in self.pending.drain(..) {
                 out.push(DecodedTransaction {
                     data: chunk.slice(tx_start..tx_end),
@@ -352,7 +361,11 @@ impl PrefixParser {
                     keys_offset: (spans.keys_start - tx_start) as u32,
                     num_keys: spans.num_keys as u16,
                     own_arrival_ns: latest_arrival(&self.arrivals, &mut run, tx_start, tx_end),
-                    start: shred_pos(&self.arrivals, self.first_skip, &mut first, tx_start),
+                    start: if positions {
+                        shred_pos(&self.arrivals, self.first_skip, &mut first, tx_start)
+                    } else {
+                        None
+                    },
                 });
             }
             // Rebase the runs onto what is left. The unconsumed bytes keep the latest arrival
@@ -366,17 +379,31 @@ impl PrefixParser {
                 .arrivals
                 .last()
                 .is_some_and(|&(_, _, batch_end, _)| batch_end);
-            let kept = self.arrivals.partition_point(|&(end, ..)| end <= consumed);
-            self.first_skip = match kept.checked_sub(1) {
-                Some(last_gone) => consumed - self.arrivals[last_gone].0,
-                None => self.first_skip + consumed,
-            };
-            self.arrivals.drain(..kept);
-            let last = self.arrivals.len().saturating_sub(1);
-            for (i, run) in self.arrivals.iter_mut().enumerate() {
-                run.0 -= consumed;
-                run.1 = carried;
-                run.2 = i == last && ends_batch;
+            if track_starts {
+                let kept = self.arrivals.partition_point(|&(end, ..)| end <= consumed);
+                self.first_skip = match kept.checked_sub(1) {
+                    Some(last_gone) => consumed - self.arrivals[last_gone].0,
+                    None => self.first_skip + consumed,
+                };
+                self.arrivals.drain(..kept);
+                let last = self.arrivals.len().saturating_sub(1);
+                for (i, run) in self.arrivals.iter_mut().enumerate() {
+                    run.0 -= consumed;
+                    run.1 = carried;
+                    run.2 = i == last && ends_batch;
+                }
+            } else {
+                let last_index = self.arrivals.last().map_or(0, |&(.., index)| index);
+                self.arrivals.clear();
+                if !self.buffer.is_empty() {
+                    self.arrivals
+                        .push((self.buffer.len(), carried, ends_batch, last_index));
+                    self.exact = false;
+                }
+            }
+            if self.buffer.is_empty() {
+                self.exact = true;
+                self.first_skip = 0;
             }
             self.batch_scan = 0;
             self.pos = 0;
@@ -2112,6 +2139,7 @@ impl ShredDecoder {
         // can never double-emit. Sets whose coding never arrives are covered by the
         // full-slot / slot-prefix fallbacks, both of which dedup the same way.
         //
+        let track_starts = self.resync.is_some();
         // Disjoint-field borrows: the payload walk reads `slots` while appending
         // into `speculative_emitted`, so no intermediate `Vec<Bytes>` (and its
         // per-shred clone/drop refcount traffic) is needed to separate them.
@@ -2146,7 +2174,7 @@ impl ShredDecoder {
         // Kept in lockstep with the appends above: `shreds` must always be the
         // count whose bytes the parser has consumed, or a later call re-appends.
         progress.shreds = prefix_len;
-        let new_txs = progress.parser.parse_available();
+        let new_txs = progress.parser.parse_available(track_starts);
         let padding_skips = std::mem::take(&mut progress.parser.padding_skips);
         self.metrics.prefix_padding_skips += u64::from(padding_skips);
         let new_txs = self.skip_speculative(fec_id.slot, new_txs);
@@ -2186,6 +2214,7 @@ impl ShredDecoder {
             return 0;
         }
 
+        let track_starts = self.resync.is_some();
         // Disjoint-field borrows — see `try_speculative_emit`.
         let Self {
             slots,
@@ -2212,7 +2241,7 @@ impl ShredDecoder {
         }
         progress.shreds = prefix_len;
         let was_failed = progress.parser.failed;
-        let new_txs = progress.parser.parse_available();
+        let new_txs = progress.parser.parse_available(track_starts);
         let padding_skips = std::mem::take(&mut progress.parser.padding_skips);
         let died = !was_failed && progress.parser.failed;
         self.metrics.prefix_padding_skips += u64::from(padding_skips);
@@ -2491,6 +2520,7 @@ impl ShredDecoder {
         // recovery-dependence flag through the filter so the delivered split stays
         // per-tx accurate.
         let seen = self.emitted_sigs.get(&fec_id.slot);
+        let track_starts = self.resync.is_some();
         let mut emit_txs = Vec::with_capacity(transactions.len());
         let mut emit_recovery_dependent = Vec::with_capacity(transactions.len());
         // A tx's span starts at `end − len`, not at the previous tx's end, so an
@@ -2506,7 +2536,9 @@ impl ShredDecoder {
             }
             let tx_start = end - tx.data.len();
             tx.own_arrival_ns = latest_arrival(&runs[..num_runs], &mut run, tx_start, end);
-            tx.start = shred_pos(&runs[..num_runs], 0, &mut first, tx_start);
+            if track_starts {
+                tx.start = shred_pos(&runs[..num_runs], 0, &mut first, tx_start);
+            }
             emit_recovery_dependent.push(depends);
             emit_txs.push(tx);
         }
@@ -2598,12 +2630,15 @@ impl ShredDecoder {
             Vec::new()
         };
         let (mut run, mut first) = (0, 0);
+        let track_starts = self.resync.is_some();
         let mut new_txs = Vec::new();
         for (mut tx, &end) in all_txs.into_iter().zip(tx_ends.iter()) {
             if end > boundary {
                 let tx_start = end - tx.data.len();
                 tx.own_arrival_ns = latest_arrival(&runs, &mut run, tx_start, end);
-                tx.start = shred_pos(&runs, 0, &mut first, tx_start);
+                if track_starts {
+                    tx.start = shred_pos(&runs, 0, &mut first, tx_start);
+                }
                 new_txs.push(tx);
             }
         }
@@ -3935,13 +3970,13 @@ mod tests {
 
         let mut parser = PrefixParser::new();
         parser.append(&payload[..split]);
-        assert!(parser.parse_available().is_empty());
+        assert!(parser.parse_available(false).is_empty());
 
         parser.append(&payload[split..]);
-        let txs = parser.parse_available();
+        let txs = parser.parse_available(false);
         assert_eq!(txs.len(), 1);
         assert_eq!(txs[0].signature.as_ref(), &[9u8; 64]);
-        assert!(parser.parse_available().is_empty(), "must not re-emit");
+        assert!(parser.parse_available(false).is_empty(), "must not re-emit");
     }
 
     #[test]
@@ -3957,15 +3992,15 @@ mod tests {
 
         let mut parser = PrefixParser::new();
         parser.append(&payload[..split]);
-        assert!(parser.parse_available().is_empty());
+        assert!(parser.parse_available(false).is_empty());
 
         parser.append(&payload[split..]);
-        let txs = parser.parse_available();
+        let txs = parser.parse_available(false);
         assert_eq!(txs.len(), 1);
         assert_eq!(txs[0].signature.as_ref(), &[42u8; 64]);
         assert_eq!(txs[0].num_account_keys(), 1);
         assert_eq!(txs[0].account_keys().next().unwrap(), &[2u8; 32]);
-        assert!(parser.parse_available().is_empty(), "must not re-emit");
+        assert!(parser.parse_available(false).is_empty(), "must not re-emit");
     }
 
     #[test]
@@ -3977,7 +4012,7 @@ mod tests {
 
         let mut parser = PrefixParser::new();
         parser.append(&payload);
-        let txs = parser.parse_available();
+        let txs = parser.parse_available(false);
 
         assert_eq!(txs.len(), 2);
         assert_eq!(txs[0].signature.as_ref(), &[10u8; 64]);
@@ -4093,22 +4128,27 @@ mod tests {
 
     /// A tx split across a freeze keeps the arrival of the bytes parsed before
     /// it: the carried run, not the shred that completed it, may be the latest.
+    /// Tracking first bytes keeps the carried shreds apart, and must read the same.
     #[test]
     fn prefix_parser_carries_arrivals_across_a_freeze() {
         let payload = entries_payload(&[minimal_legacy_tx(23), minimal_legacy_tx(24)]);
         // Tx 23 at [56, 190), tx 24 at [190, 324).
-        let mut parser = PrefixParser::new();
-        parser.append_at(&payload[..200], 5_000, false, 0);
-        let first = parser.parse_available();
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].own_arrival_ns, 5_000);
-        parser.append_at(&payload[200..], 2_000, false, 1);
-        let second = parser.parse_available();
-        assert_eq!(second.len(), 1);
-        assert_eq!(
-            second[0].own_arrival_ns, 5_000,
-            "tx 24's first 10 bytes arrived at 5_000, carried over the freeze"
-        );
+        for track in [false, true] {
+            let mut parser = PrefixParser::new();
+            parser.append_at(&payload[..150], 1_000, false, 0);
+            parser.append_at(&payload[150..200], 9_000, false, 1);
+            parser.append_at(&payload[200..260], 3_000, false, 2);
+            let first = parser.parse_available(track);
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].own_arrival_ns, 9_000);
+            parser.append_at(&payload[260..], 2_000, false, 3);
+            let second = parser.parse_available(track);
+            assert_eq!(second.len(), 1);
+            assert_eq!(
+                second[0].own_arrival_ns, 9_000,
+                "tx 24's first 10 bytes arrived at 9_000, carried over the freeze (track={track})"
+            );
+        }
     }
 
     #[test]
@@ -5473,12 +5513,15 @@ mod tests {
         out
     }
 
-    fn resync_counters(m: &ShredMetrics) -> [u64; 20] {
+    fn resync_counters(m: &ShredMetrics) -> [u64; 24] {
         [
             m.resync_events_dropped,
+            m.resync_spawn_failed,
             m.resync_runs,
             m.resync_runs_discarded,
             m.resync_runs_overflowed,
+            m.resync_runs_starved,
+            m.resync_payloads_refused,
             m.resync_scan_exhausted,
             m.resync_verify_throttled,
             m.resync_anchor_scans,
@@ -5494,7 +5537,8 @@ mod tests {
             m.resync_ambiguous_stops,
             m.resync_invalid_stops,
             m.resync_active_runs,
-            m.resync_run_bytes,
+            m.resync_retained_bytes,
+            m.resync_retained_peak,
         ]
     }
 
@@ -5573,7 +5617,7 @@ mod tests {
         );
         assert_eq!(
             resync_counters(&resync_metrics(&off)),
-            [0; 20],
+            [0; 24],
             "off does no work"
         );
         assert_eq!(off.drain_resync_leads(), (vec![], vec![]));
@@ -5726,11 +5770,14 @@ mod tests {
         for chunk in zeros.chunks(16) {
             decoder.process_packets_arrival(chunk, 2_000);
             decoder.resync_flush();
-            peak = peak.max(resync_metrics(&decoder).resync_run_bytes);
+            peak = peak.max(resync_metrics(&decoder).resync_retained_bytes);
         }
         let m = resync_metrics(&decoder);
         assert_eq!((m.resync_would_emit, m.resync_active_runs), (1, 1));
-        assert!(peak < 64, "held {peak} bytes of 2 MB of zeros");
+        assert!(
+            peak < 2_048,
+            "held {peak} bytes of 2 MB of zeros: its head shred and the one being read"
+        );
         assert_eq!((m.resync_runs_overflowed, m.resync_invalid_stops), (0, 0));
 
         let end = legacy_data_shred(slot, 2_002, true, &[0; 1_000]);
@@ -5780,26 +5827,111 @@ mod tests {
     fn prefix_parser_reports_each_txs_first_byte_across_a_freeze() {
         let payload = entries_payload(&[minimal_legacy_tx(25), minimal_legacy_tx(26)]);
         // Txs at [56, 190) and [190, 324).
-        let mut parser = PrefixParser::new();
-        parser.append_at(&payload[..100], 0, false, 4);
-        parser.append_at(&payload[100..200], 0, false, 5);
-        let first = parser.parse_available();
+        let at = |index, offset| Some(ShredPos { index, offset });
+        let parse = |track_first: bool, track_second: bool| {
+            let mut parser = PrefixParser::new();
+            parser.append_at(&payload[..100], 0, false, 4);
+            parser.append_at(&payload[100..200], 0, false, 5);
+            let first = parser.parse_available(track_first);
+            parser.append_at(&payload[200..], 0, false, 6);
+            let second = parser.parse_available(track_second);
+            (first[0].start, second[0].start, parser.exact)
+        };
         assert_eq!(
-            first[0].start,
-            Some(ShredPos {
-                index: 4,
-                offset: 56
-            })
-        );
-        parser.append_at(&payload[200..], 0, false, 6);
-        let second = parser.parse_available();
-        assert_eq!(
-            second[0].start,
-            Some(ShredPos {
-                index: 5,
-                offset: 90
-            }),
+            parse(true, true),
+            (at(4, 56), at(5, 90), true),
             "carried over the freeze, 90 bytes into shred 5"
+        );
+        assert_eq!(
+            parse(false, false),
+            (None, None, true),
+            "off: nothing tracked"
+        );
+        assert_eq!(
+            parse(false, true),
+            (None, None, true),
+            "turned on mid-slot: the collapsed carry cannot say, so it says nothing"
+        );
+    }
+
+    /// Shreds 0..=11 of one batch of eight signed txs, 120 bytes each; tx k starts at 56 + 172k.
+    fn eight_txs_in_twelve_shreds(slot: Slot) -> Vec<Bytes> {
+        let txs: Vec<Vec<u8>> = (0..8).map(|i| signed_legacy_tx(80 + i, i)).collect();
+        entries_payload(&txs)
+            .chunks(120)
+            .enumerate()
+            .map(|(i, chunk)| legacy_data_shred(slot, i as u32, false, chunk))
+            .collect()
+    }
+
+    /// Shred 0 never comes, so only resync sees txs 1..=7 (tx 0 starts in shred 0). However the
+    /// rest arrive, its runs meet up: one still scanning is taken over, an anchored one handed
+    /// its head and left to carry on, and all seven are recorded.
+    #[test]
+    fn resync_runs_meet_up_whatever_order_their_shreds_arrive_in() {
+        let shreds = eight_txs_in_twelve_shreds(990);
+        assert_eq!(shreds.len(), 12);
+        let recorded = |order: &[u32]| {
+            let mut decoder = resync_decoder(true);
+            let arrivals: Vec<(&Bytes, u64)> = order
+                .iter()
+                .map(|&i| (&shreds[i as usize], 1_000 + u64::from(i)))
+                .collect();
+            replay(&mut decoder, &arrivals);
+            let m = resync_metrics(&decoder);
+            (m.resync_would_emit, m.resync_runs_starved)
+        };
+        let in_order: Vec<u32> = (1..12).collect();
+        assert_eq!(recorded(&in_order), (7, 0));
+        // Codex's order: taking over the run at 3 used to delete the survivor's lookup for 4.
+        let mut codex = vec![1, 3, 2, 4];
+        codex.extend(5..12);
+        assert_eq!(recorded(&codex), (7, 0));
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..100 {
+            let mut order = in_order.clone();
+            for i in (1..order.len()).rev() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                order.swap(i, (seed % (i as u64 + 1)) as usize);
+            }
+            assert_eq!(recorded(&order), (7, 0), "order {order:?}");
+        }
+    }
+
+    /// Codex's case: behind a hole that never fills, an anchored run could still need every later
+    /// payload, so a long zero tail and the shreds of runs refused at the cap all stay wanted.
+    /// What the thread holds stays under its byte cap; what it turned away is counted.
+    #[test]
+    fn resync_holds_no_more_than_its_cap_behind_a_hole_that_never_fills() {
+        let slot = 991;
+        let payload = entries_payload(&[signed_legacy_tx(60, 0), signed_legacy_tx(61, 1)]);
+        // Shred 1 holds the end of tx 60 and all of tx 61; shred 2 never comes.
+        let s1 = legacy_data_shred(slot, 1, false, &payload[100..]);
+        let odd: Vec<Bytes> = (0..300u32)
+            .map(|i| legacy_data_shred(slot, 20_001 + 2 * i, false, &[1]))
+            .collect();
+        let zeros: Vec<Bytes> = (3..9_003)
+            .map(|i| legacy_data_shred(slot, i, false, &[0; 1_000]))
+            .collect();
+        let mut decoder = resync_decoder(true);
+        replay(&mut decoder, &[(&s1, 1_000)]);
+        for chunk in odd.chunks(16).chain(zeros.chunks(16)) {
+            decoder.process_packets_arrival(chunk, 2_000);
+            decoder.resync_flush();
+        }
+        let m = resync_metrics(&decoder);
+        assert_eq!((m.resync_would_emit, m.resync_events_dropped), (1, 0));
+        assert!(m.resync_runs_discarded > 0, "runs past the per-slot cap");
+        assert!(
+            m.resync_payloads_refused > 0,
+            "9 MB offered against an 8 MiB cap"
+        );
+        assert!(
+            m.resync_retained_peak <= resync::MAX_RETAINED_BYTES as u64,
+            "held {} bytes",
+            m.resync_retained_peak
         );
     }
 }

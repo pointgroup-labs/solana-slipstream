@@ -139,12 +139,19 @@ pub struct ShredMetrics {
     // but `resync_events_dropped` are counted on the resync thread and read through its handle.
     /// Events the worker could not hand the resync thread: its queue was full. Never waited on.
     pub resync_events_dropped: u64,
+    /// The resync thread could not be spawned, so resync stayed off.
+    pub resync_spawn_failed: u64,
     /// Runs started: contiguous data shreds from one whose predecessor was missing.
     pub resync_runs: u64,
     /// Runs not started: the per-slot or total cap on live runs was reached.
     pub resync_runs_discarded: u64,
-    /// Runs dropped for holding more than their byte cap.
+    /// Runs dropped at their own byte cap or the thread's.
     pub resync_runs_overflowed: u64,
+    /// Runs dropped on reaching a shred whose payload was not kept: refused at the byte cap, or
+    /// released while no live run could reach it.
+    pub resync_runs_starved: u64,
+    /// Payloads a live run could have needed, refused at the thread's byte cap.
+    pub resync_payloads_refused: u64,
     /// Runs dropped for spending their scan budget (offsets, chain checks or failed signatures).
     pub resync_scan_exhausted: u64,
     /// Runs dropped because the signature-check rate limit was spent.
@@ -179,8 +186,10 @@ pub struct ShredMetrics {
     pub resync_invalid_stops: u64,
     /// Gauge: runs alive on the resync thread.
     pub resync_active_runs: u64,
-    /// Gauge: bytes those runs hold.
-    pub resync_run_bytes: u64,
+    /// Gauge: bytes the resync thread holds, kept payloads and run buffers, under its cap.
+    pub resync_retained_bytes: u64,
+    /// Gauge: the most it has held. Summed across workers, an upper bound on their joint peak.
+    pub resync_retained_peak: u64,
 }
 
 impl std::ops::AddAssign for ShredMetrics {
@@ -222,9 +231,12 @@ impl std::ops::AddAssign for ShredMetrics {
         self.late_data_after_recovery += rhs.late_data_after_recovery;
         self.fec_sets_decoded_with_recovery += rhs.fec_sets_decoded_with_recovery;
         self.resync_events_dropped += rhs.resync_events_dropped;
+        self.resync_spawn_failed += rhs.resync_spawn_failed;
         self.resync_runs += rhs.resync_runs;
         self.resync_runs_discarded += rhs.resync_runs_discarded;
         self.resync_runs_overflowed += rhs.resync_runs_overflowed;
+        self.resync_runs_starved += rhs.resync_runs_starved;
+        self.resync_payloads_refused += rhs.resync_payloads_refused;
         self.resync_scan_exhausted += rhs.resync_scan_exhausted;
         self.resync_verify_throttled += rhs.resync_verify_throttled;
         self.resync_anchor_scans += rhs.resync_anchor_scans;
@@ -240,7 +252,8 @@ impl std::ops::AddAssign for ShredMetrics {
         self.resync_ambiguous_stops += rhs.resync_ambiguous_stops;
         self.resync_invalid_stops += rhs.resync_invalid_stops;
         self.resync_active_runs += rhs.resync_active_runs;
-        self.resync_run_bytes += rhs.resync_run_bytes;
+        self.resync_retained_bytes += rhs.resync_retained_bytes;
+        self.resync_retained_peak += rhs.resync_retained_peak;
     }
 }
 
