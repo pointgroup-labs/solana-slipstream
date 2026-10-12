@@ -22,12 +22,12 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use ahash::{AHashMap, AHashSet, RandomState};
 use bytes::Bytes;
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use solana_sdk::clock::Slot;
 
 use self::read::{Read, Stop, TxAt, Walk, read_tx, verify, walk_items};
@@ -49,6 +49,9 @@ const MAX_VERIFY_FAILS_PER_RUN: usize = 4;
 const VERIFIES_PER_SEC: f64 = 4_000.0;
 const VERIFY_BURST: f64 = 400.0;
 const MAX_SHADOW_PER_SLOT: usize = 16_384;
+/// The thread polls rather than parks: a parked receiver makes every worker `try_send` a futex
+/// wake, which cost the worker +1.6-3 µs per 16-packet batch on the 2026-10-12 capture.
+const IDLE_POLL: Duration = Duration::from_micros(100);
 const MAX_LEAD_SAMPLES: usize = 65_536;
 
 /// Worker → resync thread.
@@ -292,13 +295,19 @@ impl Core {
     }
 
     fn run(mut self, rx: Receiver<Event>) {
-        for event in rx {
-            self.handle(event);
-            let c = &self.shared.counters;
-            c.resync_active_runs
-                .store(self.runs as u64, Ordering::Relaxed);
-            c.resync_run_bytes
-                .store(self.run_bytes as u64, Ordering::Relaxed);
+        loop {
+            match rx.try_recv() {
+                Ok(event) => {
+                    self.handle(event);
+                    let c = &self.shared.counters;
+                    c.resync_active_runs
+                        .store(self.runs as u64, Ordering::Relaxed);
+                    c.resync_run_bytes
+                        .store(self.run_bytes as u64, Ordering::Relaxed);
+                }
+                Err(TryRecvError::Empty) => thread::sleep(IDLE_POLL),
+                Err(TryRecvError::Disconnected) => return,
+            }
         }
     }
 
