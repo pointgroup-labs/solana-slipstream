@@ -130,6 +130,9 @@ struct ShredInfo {
     /// downstream takes a minimum over these, so one fabricated zero would drag
     /// the whole slot's estimate to the floor and inflate every other sample.
     reference_tick: Option<u8>,
+    /// DATA_COMPLETE: this shred ends an entry batch. Firedancer leaders zero-pad a batch up to
+    /// here, and the padding need not be a multiple of the 8-byte chunk length.
+    batch_end: bool,
     /// Unix-epoch ns this shred became available: its first copy's wire
     /// arrival, or for a Reed-Solomon-rebuilt shred the arrival stamp of the
     /// batch that rebuilt it. Set on insertion into `SlotData`; 0 before that.
@@ -173,12 +176,16 @@ struct PrefixParser {
     /// to `parse_available` to avoid a per-call allocation; always drained
     /// before returning.
     pending: Vec<(usize, usize, TxSpans)>,
-    /// Who brought each byte of `buffer`: `(end, arrival_ns)` per non-empty
-    /// shred appended, ascending `end` and covering the buffer from 0 (bytes
-    /// carried over a freeze collapse to one run). Lets the single parse stamp
-    /// each tx with the latest arrival among its OWN bytes. Reused like
-    /// `pending`.
-    arrivals: Vec<(usize, u64)>,
+    /// Who brought each byte of `buffer`: `(end, arrival_ns, batch_end)` per
+    /// non-empty shred appended, ascending `end` and covering the buffer from 0
+    /// (bytes carried over a freeze collapse to one run). Lets the single parse
+    /// stamp each tx with the latest arrival among its OWN bytes, and find the
+    /// entry-batch ends the zero padding runs up to. Reused like `pending`.
+    arrivals: Vec<(usize, u64, bool)>,
+    /// Zero-padding tails skipped since the walker last drained this.
+    padding_skips: u32,
+    /// First run whose end lies past `pos`; only moves forward, reset with `arrivals`.
+    batch_scan: usize,
 }
 
 impl PrefixParser {
@@ -190,20 +197,46 @@ impl PrefixParser {
             failed: false,
             pending: Vec::new(),
             arrivals: Vec::new(),
+            padding_skips: 0,
+            batch_scan: 0,
         }
     }
 
     #[cfg(test)]
     fn append(&mut self, payload: &[u8]) {
-        self.append_at(payload, 0);
+        self.append_at(payload, 0, false);
     }
 
-    /// Append one shred's payload, which arrived at `arrival_ns`.
-    fn append_at(&mut self, payload: &[u8], arrival_ns: u64) {
+    /// Append one shred's payload, which arrived at `arrival_ns`; `batch_end` is its
+    /// DATA_COMPLETE flag.
+    fn append_at(&mut self, payload: &[u8], arrival_ns: u64, batch_end: bool) {
         if !payload.is_empty() {
             self.buffer.extend_from_slice(payload);
-            self.arrivals.push((self.buffer.len(), arrival_ns));
+            self.arrivals
+                .push((self.buffer.len(), arrival_ns, batch_end));
+        } else if batch_end && let Some(last) = self.arrivals.last_mut() {
+            // An empty DATA_COMPLETE shred ends the batch where the previous shred did.
+            last.2 = true;
         }
+    }
+
+    /// The entry-batch end, if one lies under 8 bytes past `pos` — the only place a padding
+    /// tail too short to read as a chunk length can end. Amortised O(1): at most 8 runs fit.
+    fn batch_end_near(&mut self, pos: usize) -> Option<usize> {
+        while self
+            .arrivals
+            .get(self.batch_scan)
+            .is_some_and(|&(end, ..)| end <= pos)
+        {
+            self.batch_scan += 1;
+        }
+        self.arrivals
+            .get(self.batch_scan..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|&&(end, ..)| end - pos < 8)
+            .find(|&&(.., batch_end)| batch_end)
+            .map(|&(end, ..)| end)
     }
 
     fn parse_available(&mut self) -> Vec<DecodedTransaction> {
@@ -215,6 +248,17 @@ impl PrefixParser {
         loop {
             match self.state {
                 PrefixParserState::ChunkLen => {
+                    // Under 8 zero bytes before a known batch end are padding, not a chunk
+                    // length: read as one, they plus the next batch's length killed the walk
+                    // in every Firedancer slot (4 of 35 in a 2026-10-12 capture).
+                    if self.buffer.get(self.pos) == Some(&0)
+                        && let Some(end) = self.batch_end_near(self.pos)
+                        && self.buffer[self.pos..end].iter().all(|&b| b == 0)
+                    {
+                        self.pos = end;
+                        self.padding_skips += 1;
+                        continue;
+                    }
                     if self.buffer.len().saturating_sub(self.pos) < 8 {
                         break;
                     }
@@ -308,11 +352,17 @@ impl PrefixParser {
             let carried = self
                 .arrivals
                 .iter()
-                .filter(|&&(end, _)| end > consumed)
-                .fold(0, |own, &(_, arrival)| own.max(arrival));
+                .filter(|&&(end, ..)| end > consumed)
+                .fold(0, |own, &(_, arrival, _)| own.max(arrival));
+            // The carried bytes end where the last shred did, so they end a batch iff it did.
+            let ends_batch = self
+                .arrivals
+                .last()
+                .is_some_and(|&(.., batch_end)| batch_end);
             self.arrivals.clear();
+            self.batch_scan = 0;
             if !self.buffer.is_empty() {
-                self.arrivals.push((self.buffer.len(), carried));
+                self.arrivals.push((self.buffer.len(), carried, ends_batch));
             }
             self.pos = 0;
         }
@@ -337,19 +387,24 @@ impl Default for PrefixParser {
 }
 
 /// Latest arrival among the bytes `[start, end)` of a buffer described by
-/// `runs` — `(end, arrival_ns)` per non-empty shred, ascending `end`, covering
+/// `runs` — `(end, arrival_ns, _)` per non-empty shred, ascending `end`, covering
 /// the buffer from 0. `cursor` is the first run that can hold `start`; callers
 /// pass ascending spans, so it only moves forward. 0 if the runs fall short.
 #[inline]
-fn latest_arrival(runs: &[(usize, u64)], cursor: &mut usize, start: usize, end: usize) -> u64 {
+fn latest_arrival(
+    runs: &[(usize, u64, bool)],
+    cursor: &mut usize,
+    start: usize,
+    end: usize,
+) -> u64 {
     while runs
         .get(*cursor)
-        .is_some_and(|&(run_end, _)| run_end <= start)
+        .is_some_and(|&(run_end, ..)| run_end <= start)
     {
         *cursor += 1;
     }
     let mut own = 0;
-    for &(run_end, arrival) in runs.get(*cursor..).unwrap_or_default() {
+    for &(run_end, arrival, _) in runs.get(*cursor..).unwrap_or_default() {
         own = own.max(arrival);
         if run_end >= end {
             return own;
@@ -441,6 +496,7 @@ fn parse_shred(data: Bytes, storage: ShredStorage) -> ParseResult {
     let flags = data[OFFSET_OF_FLAGS];
     // LAST_IN_SLOT requires both bits (0xC0) to be set.
     let is_last_in_slot = (flags & LAST_IN_SLOT_FLAG) == LAST_IN_SLOT_FLAG;
+    let batch_end = flags & DATA_COMPLETE_FLAG != 0;
     // Free: the byte is already loaded for the flag test above. Always `Some`
     // here — the length check at the top of this function guarantees byte 85.
     let reference_tick = Some(flags & TICK_REFERENCE_MASK);
@@ -475,6 +531,7 @@ fn parse_shred(data: Bytes, storage: ShredStorage) -> ParseResult {
         fec_set_index,
         is_last_in_slot,
         reference_tick,
+        batch_end,
         arrival_ns: 0,
         payload,
         raw_data,
@@ -1550,15 +1607,17 @@ impl ShredDecoder {
                     // range (the shard starts at `erasure_offset` 64 on Merkle
                     // shreds), so it is covered by the code word rather than
                     // reconstructed by guesswork.
-                    let (is_last_in_slot, reference_tick) = if recovered_data.len() > flags_offset {
-                        let flags = recovered_data[flags_offset];
-                        (
-                            flags & LAST_IN_SLOT_FLAG == LAST_IN_SLOT_FLAG,
-                            Some(flags & TICK_REFERENCE_MASK),
-                        )
-                    } else {
-                        (false, None)
-                    };
+                    let (is_last_in_slot, reference_tick, batch_end) =
+                        if recovered_data.len() > flags_offset {
+                            let flags = recovered_data[flags_offset];
+                            (
+                                flags & LAST_IN_SLOT_FLAG == LAST_IN_SLOT_FLAG,
+                                Some(flags & TICK_REFERENCE_MASK),
+                                flags & DATA_COMPLETE_FLAG != 0,
+                            )
+                        } else {
+                            (false, None, false)
+                        };
 
                     // Same rule as the live path: only LAST_IN_SLOT finalizes the slot.
                     if is_last_in_slot {
@@ -1576,6 +1635,7 @@ impl ShredDecoder {
                         fec_set_index: fec_id.fec_set_index,
                         is_last_in_slot,
                         reference_tick,
+                        batch_end,
                         arrival_ns: now_ns,
                         payload,
                         raw_data: recovered_data,
@@ -1912,13 +1972,17 @@ impl ShredDecoder {
         let progress = speculative_emitted.entry(fec_id).or_default();
         let mut prefix_len = prev_len;
         while let Some(shred) = slot_data.shreds.get(&(fec_id.fec_set_index + prefix_len)) {
-            progress.parser.append_at(&shred.payload, shred.arrival_ns);
+            progress
+                .parser
+                .append_at(&shred.payload, shred.arrival_ns, shred.batch_end);
             prefix_len += 1;
         }
         // Kept in lockstep with the appends above: `shreds` must always be the
         // count whose bytes the parser has consumed, or a later call re-appends.
         progress.shreds = prefix_len;
         let new_txs = progress.parser.parse_available();
+        let padding_skips = std::mem::take(&mut progress.parser.padding_skips);
+        self.metrics.prefix_padding_skips += u64::from(padding_skips);
         let new_txs = self.skip_speculative(fec_id.slot, new_txs);
         if new_txs.is_empty() {
             return;
@@ -1975,11 +2039,18 @@ impl ShredDecoder {
         let progress = slot_prefix_emitted.entry(slot).or_default();
         let mut prefix_len = prev_len;
         while let Some(shred) = slot_data.shreds.get(&prefix_len) {
-            progress.parser.append_at(&shred.payload, shred.arrival_ns);
+            progress
+                .parser
+                .append_at(&shred.payload, shred.arrival_ns, shred.batch_end);
             prefix_len += 1;
         }
         progress.shreds = prefix_len;
+        let was_failed = progress.parser.failed;
         let new_txs = progress.parser.parse_available();
+        let padding_skips = std::mem::take(&mut progress.parser.padding_skips);
+        let died = !was_failed && progress.parser.failed;
+        self.metrics.prefix_padding_skips += u64::from(padding_skips);
+        self.metrics.prefix_walks_died += u64::from(died);
         let new_txs = self.skip_speculative(slot, new_txs);
         if new_txs.is_empty() {
             return prefix_len;
@@ -2119,7 +2190,7 @@ impl ShredDecoder {
         let mut synth_ranges: Vec<(usize, usize)> = Vec::new();
         // `(end, arrival_ns)` per non-empty data shred, for each tx's
         // `own_arrival_ns` below. `num_data` ≤ 64 (`parse_coding_shred`).
-        let mut runs = [(0usize, 0u64); 64];
+        let mut runs = [(0usize, 0u64, false); 64];
         let mut num_runs = 0;
 
         for i in 0..num_data {
@@ -2129,7 +2200,7 @@ impl ShredDecoder {
                     let start = payload.len();
                     payload.extend_from_slice(&shred.payload);
                     if payload.len() > start && num_runs < runs.len() {
-                        runs[num_runs] = (payload.len(), shred.arrival_ns);
+                        runs[num_runs] = (payload.len(), shred.arrival_ns, shred.batch_end);
                         num_runs += 1;
                     }
                     if i < 64 && synthesized & (1u64 << i) != 0 {
@@ -2350,9 +2421,22 @@ impl ShredDecoder {
 
         let (all_txs, tx_ends, trunc) = self.extract_transactions_with_offsets(&combined);
 
+        // The splice is the slot's own shreds back to back, so their arrivals stamp each tx.
+        // Built only when the join yields something.
+        let runs = if tx_ends.iter().any(|&end| end > boundary) {
+            (successor_id.fec_set_index + succ_num_data)
+                .checked_sub(1)
+                .map_or_else(Vec::new, |last| {
+                    self.runs_ending_at(successor_id.slot, last, combined.len())
+                })
+        } else {
+            Vec::new()
+        };
+        let mut run = 0;
         let mut new_txs = Vec::new();
-        for (tx, &end) in all_txs.into_iter().zip(tx_ends.iter()) {
+        for (mut tx, &end) in all_txs.into_iter().zip(tx_ends.iter()) {
             if end > boundary {
+                tx.own_arrival_ns = latest_arrival(&runs, &mut run, end - tx.data.len(), end);
                 new_txs.push(tx);
             }
         }
@@ -2493,6 +2577,39 @@ impl ShredDecoder {
                 self.pending_join_payloads.insert(next_succ, combined);
             }
         }
+    }
+
+    /// `(end, arrival_ns, batch_end)` runs over the `len` payload bytes that end with shred
+    /// `last`'s, walking back through the slot's stored shreds. Empty when a shred is gone or
+    /// the lengths disagree, so the caller stamps nothing rather than something wrong.
+    fn runs_ending_at(&self, slot: Slot, last: u32, len: usize) -> Vec<(usize, u64, bool)> {
+        let Some(slot_data) = self.slots.get(&slot) else {
+            return Vec::new();
+        };
+        let mut runs = Vec::new();
+        let mut total = 0;
+        let mut index = Some(last);
+        while total < len {
+            let Some(shred) = index.and_then(|i| slot_data.shreds.get(&i)) else {
+                return Vec::new();
+            };
+            if !shred.payload.is_empty() {
+                runs.push((shred.payload.len(), shred.arrival_ns, shred.batch_end));
+            }
+            total += shred.payload.len();
+            index = index.and_then(|i| i.checked_sub(1));
+        }
+        if total != len {
+            return Vec::new();
+        }
+        // Collected back to front as lengths; flip and turn them into ends, in place.
+        runs.reverse();
+        let mut end = 0;
+        for run in &mut runs {
+            end += run.0;
+            run.0 = end;
+        }
+        runs
     }
 
     fn cleanup_old_slots(&mut self) {
@@ -3809,11 +3926,11 @@ mod tests {
         let payload = entries_payload(&[minimal_legacy_tx(23), minimal_legacy_tx(24)]);
         // Tx 23 at [56, 190), tx 24 at [190, 324).
         let mut parser = PrefixParser::new();
-        parser.append_at(&payload[..200], 5_000);
+        parser.append_at(&payload[..200], 5_000, false);
         let first = parser.parse_available();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].own_arrival_ns, 5_000);
-        parser.append_at(&payload[200..], 2_000);
+        parser.append_at(&payload[200..], 2_000, false);
         let second = parser.parse_available();
         assert_eq!(second.len(), 1);
         assert_eq!(
@@ -3824,7 +3941,11 @@ mod tests {
 
     #[test]
     fn latest_arrival_takes_the_max_over_the_runs_a_span_touches() {
-        let runs: [(usize, u64); 3] = [(100, 1_000), (190, 4_000), (300, 2_000)];
+        let runs: [(usize, u64, bool); 3] = [
+            (100, 1_000, false),
+            (190, 4_000, false),
+            (300, 2_000, false),
+        ];
         let mut cursor = 0;
         assert_eq!(latest_arrival(&runs, &mut cursor, 0, 90), 1_000);
         assert_eq!(latest_arrival(&runs, &mut cursor, 90, 150), 4_000);
@@ -3867,6 +3988,60 @@ mod tests {
         assert_eq!(r.path, DecodePath::FecSet);
         assert_eq!(r.transactions[0].own_arrival_ns, 1_000);
         assert_eq!(r.transactions[0].own_wait_ns(r.first_seen_ns), Some(5_000));
+    }
+
+    /// A Firedancer leader zero-pads an entry batch up to its DATA_COMPLETE shred's end, by a
+    /// count that need not be a multiple of the 8-byte chunk length. The walks skip that tail and
+    /// read the next batch; a non-zero tail still stops the slot walk, counted.
+    #[test]
+    fn the_prefix_walks_skip_a_batchs_zero_padding_and_die_on_garbage() {
+        let run = |tail: &[u8]| {
+            let slot = 958;
+            let mut first = entries_payload(&[minimal_legacy_tx(41)]);
+            first.extend_from_slice(tail);
+            let s0 = legacy_data_shred(slot, 0, true, &first);
+            let s1 = legacy_data_shred(slot, 1, false, &entries_payload(&[minimal_legacy_tx(42)]));
+            let mut decoder = ShredDecoder::new();
+            decoder.set_speculative(true);
+            let mut emitted = Vec::new();
+            for (shred, t) in [(&s0, 1_000), (&s1, 2_000)] {
+                for r in decoder.process_packets_arrival(std::slice::from_ref(shred), t) {
+                    emitted.extend(r.transactions.iter().map(|tx| tx.signature[0]));
+                }
+            }
+            emitted.sort_unstable();
+            let m = decoder.metrics();
+            (emitted, m.prefix_padding_skips, m.prefix_walks_died)
+        };
+        let (emitted, skips, died) = run(&[0; 5]);
+        assert_eq!(emitted, vec![41, 42], "the batch after the padding is read");
+        assert!(skips >= 1, "the padding is skipped, counted");
+        assert_eq!(died, 0);
+        let (emitted, _, died) = run(&[0, 0, 1, 0, 0]);
+        assert_eq!(emitted, vec![41], "a non-zero tail is not padding");
+        assert_eq!(died, 1, "and the slot walk's death is counted");
+
+        // The padding may sit at the end of a plain shred whose batch an EMPTY DATA_COMPLETE
+        // shred then closes: that boundary is the previous shred's end.
+        let slot = 959;
+        let mut first = entries_payload(&[minimal_legacy_tx(43)]);
+        first.extend_from_slice(&[0; 5]);
+        let shreds = [
+            legacy_data_shred(slot, 0, false, &first),
+            legacy_data_shred(slot, 1, true, &[]),
+            legacy_data_shred(slot, 2, false, &entries_payload(&[minimal_legacy_tx(44)])),
+        ];
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(true);
+        let mut emitted: Vec<u8> = shreds
+            .iter()
+            .zip([1_000, 1_500, 2_000])
+            .flat_map(|(shred, t)| decoder.process_packets_arrival(std::slice::from_ref(shred), t))
+            .flat_map(|r| r.transactions.into_iter().map(|tx| tx.signature[0]))
+            .collect();
+        emitted.sort_unstable();
+        assert_eq!(emitted, vec![43, 44]);
+        assert_eq!(decoder.metrics().prefix_walks_died, 0);
     }
 
     /// v0 transaction with `num_keys` static account keys and `num_lookups`
@@ -4674,6 +4849,63 @@ mod tests {
             (2, 2),
             "both sets completed — the predecessor directly, the successor by \
              join — so neither may read as incomplete"
+        );
+    }
+
+    /// A joined straddler is stamped from the shreds that hold it: the latest of the
+    /// predecessor's tail and the successor's own data shreds, not the completing coding shred.
+    #[test]
+    fn a_joined_straddler_is_stamped_with_its_own_shreds_arrival() {
+        let slot = 976;
+        let tx_a = minimal_legacy_tx(53);
+        let tx_a_len = tx_a.len();
+        let payload = entries_payload(&[tx_a, minimal_legacy_tx(54)]);
+        // As `straddling_tx_falls_through_to_cross_fec_join`: the successor starts inside tx 54.
+        let boundary = 8 + 48 + tx_a_len + 20;
+        let (n_bytes, succ_bytes) = payload.split_at(boundary);
+        let qn = n_bytes.len() / 4;
+        let pred: Vec<Bytes> = (0..4u32)
+            .map(|i| {
+                let end = if i == 3 {
+                    n_bytes.len()
+                } else {
+                    qn * (i as usize + 1)
+                };
+                legacy_data_shred_fec(slot, 4 + i, 4, 0, &n_bytes[qn * i as usize..end])
+            })
+            .collect();
+        let qs = succ_bytes.len() / 4;
+        let succ: Vec<Bytes> = (0..4u32)
+            .map(|i| {
+                let end = if i == 3 {
+                    succ_bytes.len()
+                } else {
+                    qs * (i as usize + 1)
+                };
+                legacy_data_shred_fec(slot, 8 + i, 8, 0, &succ_bytes[qs * i as usize..end])
+            })
+            .collect();
+
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(false);
+        let mut batch = pred;
+        batch.push(legacy_coding_shred(slot, 2000, 4, 4, 1, 0));
+        let _ = decoder.process_packets_arrival(&batch, 1_000);
+        // The successor's own data shreds, out of order; 2_500 is the latest of them.
+        for (shred, t) in succ.iter().zip([2_000, 2_500, 2_200, 2_100]) {
+            let _ = decoder.process_packets_arrival(std::slice::from_ref(shred), t);
+        }
+        let results =
+            decoder.process_packets_arrival(&[legacy_coding_shred(slot, 2001, 8, 4, 1, 0)], 5_000);
+        let joined = results
+            .iter()
+            .find(|r| !r.transactions.is_empty())
+            .expect("the join emits the straddler");
+        assert_eq!(joined.path, DecodePath::CrossFec);
+        assert_eq!(joined.transactions[0].signature[0], 54);
+        assert_eq!(
+            joined.transactions[0].own_wait_ns(joined.first_seen_ns),
+            Some(2_500)
         );
     }
 

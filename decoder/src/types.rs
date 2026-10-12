@@ -23,8 +23,8 @@ pub struct DecodedTransaction {
     /// Unix-epoch ns at which the LAST of the data shreds holding this
     /// transaction's bytes arrived (a Reed-Solomon-rebuilt shred counts at the
     /// batch that rebuilt it) — the earliest instant it could have been decoded
-    /// had no earlier byte of the slot been required. `0` = not stamped: only
-    /// the slot-prefix, speculative and single-FEC-set paths stamp it.
+    /// had no earlier byte of the slot been required. `0` = not stamped: the
+    /// full-slot path does not, nor a join whose shreds were already evicted.
     pub own_arrival_ns: u64,
 }
 

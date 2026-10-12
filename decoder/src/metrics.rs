@@ -94,6 +94,12 @@ pub struct ShredMetrics {
     /// On Merkle data shreds this risks appending merkle root/proof bytes to the
     /// payload — bump indicates corrupted shreds in the wild.
     pub size_field_fallbacks: u64,
+    /// Sub-8-byte zero tails before a DATA_COMPLETE batch end that the prefix walks skipped as
+    /// padding (Firedancer pads batches) instead of dying on them.
+    pub prefix_padding_skips: u64,
+    /// Slot-prefix walks that stopped on an unparseable stream; everything after the point
+    /// waits for the FEC-set, join or full-slot paths.
+    pub prefix_walks_died: u64,
     /// `extract_transactions_best_effort` returned early due to a parse error
     /// mid-entry-stream but had already produced ≥1 transaction. These are the
     /// FEC sets where cross-FEC-set entry joining *could* recover the tail tx.
@@ -157,6 +163,8 @@ impl std::ops::AddAssign for ShredMetrics {
         self.txs_delivered_via_recovery += rhs.txs_delivered_via_recovery;
         self.txs_delivered_via_data += rhs.txs_delivered_via_data;
         self.size_field_fallbacks += rhs.size_field_fallbacks;
+        self.prefix_padding_skips += rhs.prefix_padding_skips;
+        self.prefix_walks_died += rhs.prefix_walks_died;
         self.fec_set_decode_truncations += rhs.fec_set_decode_truncations;
         self.fec_set_decode_unparseable += rhs.fec_set_decode_unparseable;
         self.legacy_full_slot_decodes += rhs.legacy_full_slot_decodes;
