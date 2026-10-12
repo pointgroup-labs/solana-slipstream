@@ -90,6 +90,10 @@ pub struct ShredMetrics {
     pub txs_delivered_speculative: u64,
     pub txs_delivered_via_recovery: u64,
     pub txs_delivered_via_data: u64,
+    /// Txs delivered by hole resync (`DecodePath::Resync`, `resync_emit`). Every one is ALSO
+    /// delivered by an ordered path, so it is not part of the split above and never feeds
+    /// `txs_delivered_speculative`.
+    pub txs_delivered_resync: u64,
     /// `parse_shred` fell back to `data.len()` because `size_field` was invalid.
     /// On Merkle data shreds this risks appending merkle root/proof bytes to the
     /// payload — bump indicates corrupted shreds in the wild.
@@ -198,6 +202,11 @@ pub struct ShredMetrics {
     pub resync_retained_bytes: u64,
     /// Gauge: the most it has held. Summed across workers, an upper bound on their joint peak.
     pub resync_retained_peak: u64,
+    /// `resync_emit`: verified txs the resync thread could not hand back, its return queue full.
+    pub resync_ready_dropped: u64,
+    /// `resync_emit`: handed back but not delivered, because an ordered path had already emitted
+    /// the signature (or its slot was evicted) by the time the worker drained it.
+    pub resync_ready_late: u64,
 }
 
 impl std::ops::AddAssign for ShredMetrics {
@@ -226,6 +235,7 @@ impl std::ops::AddAssign for ShredMetrics {
         self.txs_delivered_speculative += rhs.txs_delivered_speculative;
         self.txs_delivered_via_recovery += rhs.txs_delivered_via_recovery;
         self.txs_delivered_via_data += rhs.txs_delivered_via_data;
+        self.txs_delivered_resync += rhs.txs_delivered_resync;
         self.size_field_fallbacks += rhs.size_field_fallbacks;
         self.prefix_padding_skips += rhs.prefix_padding_skips;
         self.prefix_walks_died += rhs.prefix_walks_died;
@@ -264,6 +274,8 @@ impl std::ops::AddAssign for ShredMetrics {
         self.resync_active_runs += rhs.resync_active_runs;
         self.resync_retained_bytes += rhs.resync_retained_bytes;
         self.resync_retained_peak += rhs.resync_retained_peak;
+        self.resync_ready_dropped += rhs.resync_ready_dropped;
+        self.resync_ready_late += rhs.resync_ready_late;
     }
 }
 

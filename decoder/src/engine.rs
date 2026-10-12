@@ -16,7 +16,7 @@ use crate::{
     batch::{self, BatchMetrics},
     fec::{FecMetrics, FecSet, FecSetId, ReedSolomonCache, parse_coding_shred},
     metrics::{ShredMetrics, SlotDecodeStats},
-    resync::{self, Event, Ordered, ResyncShadow},
+    resync::{self, Event, Ordered, Ready, ResyncShadow},
 };
 
 // Shred header constants (from Solana protocol)
@@ -702,6 +702,9 @@ pub struct ShredDecoder {
     /// cross-FEC join, full-slot) skips these, so a speculatively-emitted tx is never
     /// re-emitted no matter which path later decodes the set. Evicted with the slot.
     emitted_sigs: AHashMap<Slot, AHashSet<Bytes>>,
+    /// Signatures hole resync delivered, per slot (`drain_resync`). Kept apart from
+    /// `emitted_sigs` on purpose: the ordered paths must still deliver these.
+    resync_emitted: AHashMap<Slot, AHashSet<Bytes>>,
     slot_decode_stats: AHashMap<Slot, SlotDecodeStats>,
     /// Per slot, the arrival stamp of the FIRST shred seen for each FEC set —
     /// data or coding, whichever came first. Doubles as the `fec_sets_seen`
@@ -774,6 +777,7 @@ impl ShredDecoder {
             slot_prefix_emitted: AHashMap::with_capacity(slot_capacity),
             prefix_retry_slots: AHashSet::with_capacity(slot_capacity),
             emitted_sigs: AHashMap::with_capacity(slot_capacity),
+            resync_emitted: AHashMap::new(),
             slot_decode_stats: AHashMap::with_capacity(slot_capacity),
             slot_fec_sets_seen: AHashMap::with_capacity(slot_capacity),
             disable_speculative: std::env::var("SLIPSTREAM_NO_SPECULATIVE").is_ok(),
@@ -801,8 +805,19 @@ impl ShredDecoder {
     /// `try_send` each, dropped and counted (`resync_events_dropped`) when its queue is full.
     /// Runs only beside the speculative paths, whose slot walk is its frontier.
     pub fn set_resync_shadow(&mut self, enabled: bool) {
-        self.resync = enabled.then(|| {
-            ResyncShadow::spawn("resync".to_string(), self.slot_lookback, &resync::KILLED)
+        self.set_resync(enabled, false);
+    }
+
+    /// [`Self::set_resync_shadow`], and with `emit` (needs `shadow`) every tx it verifies is also
+    /// handed back for [`Self::drain_resync`] to deliver as [`DecodePath::Resync`].
+    pub fn set_resync(&mut self, shadow: bool, emit: bool) {
+        self.resync = shadow.then(|| {
+            ResyncShadow::spawn(
+                "resync".to_string(),
+                self.slot_lookback,
+                &resync::KILLED,
+                emit,
+            )
         });
     }
 
@@ -834,6 +849,67 @@ impl ShredDecoder {
     pub fn resync_flush(&self) {
         if let Some(shadow) = &self.resync {
             shadow.flush();
+        }
+    }
+
+    /// Deliver what hole resync verified since the last call, as [`DecodePath::Resync`] results
+    /// appended to `out`. Never blocks; a no-op unless `resync_emit` is on and the kill switch
+    /// has not tripped. Call it AFTER the batch's ordered results are emitted: a signature an
+    /// ordered path already emitted is skipped (exact, this worker owns `emitted_sigs`), so a
+    /// resync delivery never follows its ordered copy. It records nothing in `emitted_sigs` and
+    /// offers resync no `Emitted` event, so the ordered paths still deliver every one of these
+    /// and the audit still judges them. Counts `txs_delivered_resync`, never
+    /// `txs_delivered_speculative`.
+    pub fn drain_resync(&mut self, out: &mut Vec<DecodeResult>) {
+        let Self {
+            resync,
+            emitted_sigs,
+            resync_emitted,
+            metrics,
+            highest_slot_seen,
+            slot_lookback,
+            ..
+        } = self;
+        let Some(shadow) = resync.as_ref().filter(|r| r.emits()) else {
+            return;
+        };
+        let evicted_below = highest_slot_seen.saturating_sub(*slot_lookback);
+        let first = out.len();
+        while let Some(Ready { slot, tx }) = shadow.try_ready() {
+            // Past eviction the signature sets are gone, so "not yet emitted" is unknowable.
+            if slot < evicted_below
+                || emitted_sigs
+                    .get(&slot)
+                    .is_some_and(|seen| seen.contains(&tx.signature))
+            {
+                metrics.resync_ready_late += 1;
+                continue;
+            }
+            // The thread hands each signature back once; this keeps "never twice" local.
+            if !resync_emitted
+                .entry(slot)
+                .or_default()
+                .insert(tx.signature.clone())
+            {
+                continue;
+            }
+            metrics.txs_delivered_resync += 1;
+            // One result per (slot, arrival): txs one shred released share their stamp.
+            if let Some(last) = out[first..].last_mut()
+                && last.slot == slot
+                && last.first_seen_ns == tx.own_arrival_ns
+            {
+                last.transactions.push(tx);
+                continue;
+            }
+            out.push(DecodeResult {
+                slot,
+                first_seen_ns: tx.own_arrival_ns,
+                transactions: vec![tx],
+                path: DecodePath::Resync,
+                fec_first_seen_ns: None,
+                reference_tick: None,
+            });
         }
     }
 
@@ -2897,6 +2973,7 @@ impl ShredDecoder {
         self.slot_prefix_emitted
             .retain(|slot, _| *slot >= threshold);
         self.emitted_sigs.retain(|slot, _| *slot >= threshold);
+        self.resync_emitted.retain(|slot, _| *slot >= threshold);
         // A slot's stats reach here only if the consumer never drained them, so
         // this is silent loss in whatever counts drained slots — and the shape of
         // the loss makes it read as missing DATA rather than as a missed read.
@@ -5516,16 +5593,62 @@ mod tests {
     /// Speculative on, and resync with a kill switch of its own: the process-wide one would let
     /// one test's mismatch silence every other test running beside it.
     fn resync_decoder(enabled: bool) -> ShredDecoder {
+        resync_decoder_with(enabled, false).0
+    }
+
+    /// [`resync_decoder`] with `resync_emit`, and the decoder's own kill switch.
+    fn resync_decoder_with(
+        enabled: bool,
+        emit: bool,
+    ) -> (ShredDecoder, &'static std::sync::atomic::AtomicBool) {
+        let kill: &'static std::sync::atomic::AtomicBool =
+            Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
         let mut decoder = ShredDecoder::new();
         decoder.set_speculative(true);
         if enabled {
             decoder.attach_resync(ResyncShadow::spawn(
                 "resync-test".to_string(),
                 DEFAULT_SLOT_LOOKBACK,
-                Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false))),
+                kill,
+                emit,
             ));
         }
-        decoder
+        (decoder, kill)
+    }
+
+    /// [`replay`], draining resync after each batch the way the worker does.
+    fn replay_drained(decoder: &mut ShredDecoder, shreds: &[(&Bytes, u64)]) -> Emitted {
+        let mut out = Vec::new();
+        for &(shred, t) in shreds {
+            let mut results = decoder.process_packets_arrival(std::slice::from_ref(shred), t);
+            decoder.resync_flush();
+            decoder.drain_resync(&mut results);
+            for r in results {
+                let txs = r
+                    .transactions
+                    .iter()
+                    .map(|tx| (tx.signature.clone(), tx.data.clone()))
+                    .collect();
+                out.push((r.slot, r.path, r.first_seen_ns, txs));
+            }
+        }
+        out
+    }
+
+    fn resync_deliveries(emitted: &Emitted) -> Vec<(u64, Bytes)> {
+        emitted
+            .iter()
+            .filter(|r| r.1 == DecodePath::Resync)
+            .flat_map(|r| r.3.iter().map(|(sig, _)| (r.2, sig.clone())))
+            .collect()
+    }
+
+    fn without_resync(emitted: &Emitted) -> Emitted {
+        emitted
+            .iter()
+            .filter(|r| r.1 != DecodePath::Resync)
+            .cloned()
+            .collect()
     }
 
     fn resync_metrics(decoder: &ShredDecoder) -> ShredMetrics {
@@ -5663,6 +5786,199 @@ mod tests {
             "off does no work"
         );
         assert_eq!(off.drain_resync_leads(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn resync_emission_is_off_by_default() {
+        assert!(!crate::parallel::DecoderRetentionConfig::default().resync_emit);
+        let slot = 960;
+        let s = hole_at_two(slot, signed_legacy_tx(32, 3));
+        let shreds = [
+            (&s[0], 1_000_000),
+            (&s[1], 1_100_000),
+            (&s[3], 1_200_000),
+            (&s[4], 1_300_000),
+            (&s[5], 1_400_000),
+            (&s[2], 5_000_000),
+            (&s[6], 5_100_000),
+        ];
+        for enabled in [false, true] {
+            let (mut decoder, _) = resync_decoder_with(enabled, false);
+            let emitted = replay_drained(&mut decoder, &shreds);
+            assert!(resync_deliveries(&emitted).is_empty(), "shadow {enabled}");
+            let m = resync_metrics(&decoder);
+            assert_eq!((m.txs_delivered_resync, m.resync_ready_late), (0, 0));
+            assert_eq!(
+                m.resync_would_emit,
+                u64::from(enabled),
+                "the shadow still records"
+            );
+        }
+    }
+
+    #[test]
+    fn resync_emits_a_tx_past_a_hole_once_and_the_ordered_path_still_delivers_it() {
+        let slot = 961;
+        let tx32 = signed_legacy_tx(32, 3);
+        let s = hole_at_two(slot, tx32.clone());
+        let before = [
+            (&s[0], 1_000_000),
+            (&s[1], 1_100_000),
+            (&s[3], 1_200_000),
+            (&s[4], 1_300_000),
+            (&s[5], 1_400_000),
+        ];
+        let after = [(&s[2], 5_000_000), (&s[6], 5_100_000)];
+
+        let (mut on, _) = resync_decoder_with(true, true);
+        let mut emitted = replay_drained(&mut on, &before);
+        let sig32 = Bytes::copy_from_slice(&tx32[1..65]);
+        assert_eq!(
+            resync_deliveries(&emitted),
+            vec![(1_400_000, sig32.clone())],
+            "tx 32 as soon as shred 5 completes it, stamped with that shred's arrival"
+        );
+        let resync = emitted.iter().find(|r| r.1 == DecodePath::Resync).unwrap();
+        assert_eq!(resync.3[0].1.as_ref(), &tx32[..], "the tx's own bytes");
+        emitted.extend(replay_drained(&mut on, &after));
+        assert_eq!(
+            resync_deliveries(&emitted).len(),
+            1,
+            "never twice, filling the hole included"
+        );
+
+        let (mut off, _) = resync_decoder_with(true, false);
+        let mut expected = replay_drained(&mut off, &before);
+        expected.extend(replay_drained(&mut off, &after));
+        assert_eq!(
+            without_resync(&emitted),
+            expected,
+            "the ordered paths deliver exactly what they did, tx 32 included"
+        );
+        assert!(
+            expected
+                .iter()
+                .any(|r| r.3.iter().any(|(sig, _)| *sig == sig32)),
+            "tx 32 again, in order"
+        );
+        let (m_on, m_off) = (resync_metrics(&on), resync_metrics(&off));
+        assert_eq!(
+            m_on.txs_delivered_speculative, m_off.txs_delivered_speculative,
+            "the Alpenglow detector's series does not count resync"
+        );
+        assert_eq!(
+            (m_on.txs_delivered_resync, m_off.txs_delivered_resync),
+            (1, 0)
+        );
+        assert_eq!(
+            (m_on.resync_confirmed, m_on.resync_mismatch),
+            (1, 0),
+            "the audit still judges what was delivered"
+        );
+    }
+
+    #[test]
+    fn resync_never_delivers_behind_an_ordered_copy() {
+        let slot = 962;
+        let s = hole_at_two(slot, signed_legacy_tx(32, 3));
+        let (mut decoder, _) = resync_decoder_with(true, true);
+        // Recorded and handed back, but not drained before the hole fills.
+        replay(
+            &mut decoder,
+            &[
+                (&s[0], 1_000),
+                (&s[1], 1_100),
+                (&s[3], 1_200),
+                (&s[4], 1_300),
+                (&s[5], 1_400),
+                (&s[2], 1_500),
+            ],
+        );
+        let mut out = Vec::new();
+        decoder.drain_resync(&mut out);
+        assert!(out.is_empty(), "the ordered path got there first");
+        let m = resync_metrics(&decoder);
+        assert_eq!((m.resync_ready_late, m.txs_delivered_resync), (1, 0));
+    }
+
+    /// The worker's half alone, fed directly: what the ordered paths emitted, what an evicted
+    /// slot held, and a signature handed back twice are never delivered.
+    #[test]
+    fn resync_drain_delivers_each_signature_once_and_never_behind_an_ordered_copy() {
+        let (shadow, ready) = ResyncShadow::feeding(Box::leak(Box::new(
+            std::sync::atomic::AtomicBool::new(false),
+        )));
+        let mut decoder = ShredDecoder::new();
+        decoder.attach_resync(shadow);
+        decoder.highest_slot_seen = 1_000;
+        let tx = |seed: u8, arrival_ns: u64| {
+            let bytes = Bytes::from(signed_legacy_tx(seed, seed));
+            DecodedTransaction {
+                signature: bytes.slice(1..65),
+                keys_offset: 69,
+                num_keys: 2,
+                own_arrival_ns: arrival_ns,
+                start: None,
+                data: bytes,
+            }
+        };
+        let ordered = tx(1, 10);
+        decoder.record_emitted(990, std::slice::from_ref(&ordered), 10);
+        for (slot, t) in [
+            (990, ordered),
+            (990, tx(2, 20)),
+            (990, tx(3, 20)),
+            (990, tx(2, 20)),
+            (991, tx(4, 30)),
+            (1_000 - DEFAULT_SLOT_LOOKBACK - 1, tx(5, 40)),
+        ] {
+            ready.send(Ready { slot, tx: t }).unwrap();
+        }
+        let mut out = Vec::new();
+        decoder.drain_resync(&mut out);
+        let got: Vec<(Slot, u64, usize)> = out
+            .iter()
+            .map(|r| (r.slot, r.first_seen_ns, r.transactions.len()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(990, 20, 2), (991, 30, 1)],
+            "txs one shred released share a result"
+        );
+        assert!(out.iter().all(|r| r.path == DecodePath::Resync));
+        let m = decoder.metrics();
+        assert_eq!(
+            (m.txs_delivered_resync, m.resync_ready_late),
+            (3, 2),
+            "the ordered copy and the evicted slot are late; the repeat is dropped"
+        );
+        assert_eq!(m.txs_delivered_speculative, 0);
+        assert!(
+            !decoder.emitted_sigs[&990].contains(&tx(2, 20).signature),
+            "a resync delivery leaves the ordered paths free to deliver it"
+        );
+    }
+
+    #[test]
+    fn resync_emits_nothing_once_its_kill_switch_trips() {
+        let slot = 963;
+        let s = hole_at_two(slot, signed_legacy_tx(32, 3));
+        let (mut decoder, kill) = resync_decoder_with(true, true);
+        replay(
+            &mut decoder,
+            &[
+                (&s[0], 1_000),
+                (&s[1], 1_100),
+                (&s[3], 1_200),
+                (&s[4], 1_300),
+                (&s[5], 1_400),
+            ],
+        );
+        kill.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut out = Vec::new();
+        decoder.drain_resync(&mut out);
+        assert!(out.is_empty());
+        assert_eq!(resync_metrics(&decoder).txs_delivered_resync, 0);
     }
 
     #[test]

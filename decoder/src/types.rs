@@ -134,6 +134,9 @@ pub enum DecodePath {
     CrossFecRecovery,
     /// Legacy whole-slot decode (`full_slot_results`).
     FullSlot,
+    /// Hole resync (`ShredDecoder::drain_resync`): a tx found past a missing shred, delivered
+    /// before the ordered paths, which still deliver it. Off unless `resync_emit` is on.
+    Resync,
 }
 
 impl DecodePath {
@@ -149,6 +152,7 @@ impl DecodePath {
             Self::CrossFec => "cross_fec",
             Self::CrossFecRecovery => "cross_fec_recovery",
             Self::FullSlot => "full_slot",
+            Self::Resync => "resync",
         }
     }
 

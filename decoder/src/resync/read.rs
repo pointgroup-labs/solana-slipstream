@@ -37,7 +37,9 @@ pub(crate) struct TxAt {
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) sig_start: usize,
-    keys_start: usize,
+    pub(super) keys_start: usize,
+    /// Static account keys at `keys_start`.
+    pub(super) num_keys: u16,
     /// What signature 0 signs: the message after the signatures (legacy, v0), or everything
     /// before them, version byte included (v1).
     msg_start: usize,
@@ -165,6 +167,7 @@ pub(super) fn read_tx(data: &[u8], start: usize) -> Read<TxAt> {
         end: p,
         sig_start,
         keys_start,
+        num_keys: num_keys as u16,
         msg_start,
         msg_end: p,
     })
@@ -177,6 +180,7 @@ fn read_v1(data: &[u8], start: usize) -> Read<TxAt> {
             end: s.end,
             sig_start: s.sig_start,
             keys_start: s.keys_start,
+            num_keys: s.num_keys as u16,
             msg_start: start,
             msg_end: s.sig_start,
         }),

@@ -102,7 +102,12 @@ impl<F: FnMut(DecodeResult) + Send + 'static> Emitter for CallbackEmitter<F> {
         // Without this an embedded consumer inherits `drain_latency`'s empty
         // default and reports `samples=0` forever — i.e. the delivery path that
         // matters most in-process is the one with no latency visibility at all.
-        self.latency.record_from_ns(result.first_seen_ns);
+        //
+        // Resync results stay out: their stamp is the shred that let the resync
+        // thread record the tx, and its poll and verify would read as pipeline time.
+        if result.path != crate::DecodePath::Resync {
+            self.latency.record_from_ns(result.first_seen_ns);
+        }
         (self.on_result)(result);
     }
 
@@ -168,6 +173,10 @@ pub struct DecoderRetentionConfig {
     /// A shadow hole-resync thread per worker, named `resync-N` — see
     /// `ShredDecoder::set_resync_shadow`. Off by default.
     pub resync_shadow: bool,
+    /// With `resync_shadow`, also deliver what resync verifies, as `DecodePath::Resync`
+    /// results after each batch's ordered ones — see `ShredDecoder::drain_resync`. Off by
+    /// default, and inert without `resync_shadow`.
+    pub resync_emit: bool,
 }
 
 impl Default for DecoderRetentionConfig {
@@ -176,6 +185,7 @@ impl Default for DecoderRetentionConfig {
             slot_lookback: DEFAULT_SLOT_LOOKBACK,
             cleanup_batch_interval: DEFAULT_CLEANUP_BATCH_INTERVAL,
             resync_shadow: false,
+            resync_emit: false,
         }
     }
 }
@@ -279,6 +289,7 @@ impl ParallelDecoder {
                     format!("resync-{worker_id}"),
                     retention.slot_lookback,
                     &resync::KILLED,
+                    retention.resync_emit,
                 )
             });
             if let Some(shadow) = &shadow {
@@ -683,6 +694,8 @@ fn worker_loop(
     // GrpcEmitter `latency` metric, so it tells us whether the headline latency
     // is real worker-side time or a downstream metric artifact.
     let mut split_total: Vec<u64> = Vec::new();
+    // Reused across batches: resync deliveries drained after each batch's ordered results.
+    let mut resync_out: Vec<DecodeResult> = Vec::new();
 
     debug!("Decoder worker {} started", worker_id);
 
@@ -776,6 +789,12 @@ fn worker_loop(
                 }
                 if profile_split && had_results && split_emit.len() < 200_000 {
                     split_emit.push(wall_ns().saturating_sub(te0) / 1_000);
+                }
+                // After the ordered results, so a signature this batch emitted in order is
+                // skipped rather than delivered behind its ordered copy.
+                decoder.drain_resync(&mut resync_out);
+                for result in resync_out.drain(..) {
+                    emitter.emit(result);
                 }
             }
             WorkerRequest::MetricsRequest => {
@@ -1008,6 +1027,9 @@ mod tests {
             resync_active_runs: 23,
             resync_retained_bytes: 24,
             resync_retained_peak: 25,
+            resync_ready_dropped: 26,
+            resync_ready_late: 27,
+            txs_delivered_resync: 28,
             ..Default::default()
         };
         let mut sum = one.clone();
@@ -1038,6 +1060,9 @@ mod tests {
             sum.resync_active_runs,
             sum.resync_retained_bytes,
             sum.resync_retained_peak,
+            sum.resync_ready_dropped,
+            sum.resync_ready_late,
+            sum.txs_delivered_resync,
         ];
         let doubled: Vec<u64> = (1..=read.len() as u64).map(|v| v * 2).collect();
         assert_eq!(read.to_vec(), doubled);
@@ -1148,6 +1173,23 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert!(collected.lock().unwrap().is_empty());
         decoder.shutdown();
+    }
+
+    #[test]
+    fn a_resync_result_is_not_a_pipeline_latency_sample() {
+        let mut emitter = CallbackEmitter::new(|_r: DecodeResult| {});
+        let a_ms_ago = wall_ns() - 1_000_000;
+        for path in [DecodePath::FecSet, DecodePath::Resync] {
+            emitter.emit(DecodeResult {
+                slot: 7,
+                transactions: Vec::new(),
+                first_seen_ns: a_ms_ago,
+                path,
+                fec_first_seen_ns: None,
+                reference_tick: None,
+            });
+        }
+        assert_eq!(emitter.drain_latency().len(), 1);
     }
 
     #[test]

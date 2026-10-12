@@ -1,4 +1,5 @@
-//! Hole resync, phase 0: shadow only, emits nothing, and runs on its own thread.
+//! Hole resync on its own thread: a shadow that records and audits, and with `resync_emit` hands
+//! each verified tx back to the worker (`ShredDecoder::drain_resync`) ahead of the ordered paths.
 //!
 //! Reed-Solomon fires at the 32nd of a set's 64 arrivals with ~17 of 32 data shreds present, so
 //! nearly every set has a hole ahead of most of its txs and the slot walk waits on it. A run of
@@ -31,7 +32,10 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use solana_sdk::clock::Slot;
 
 use self::read::{Read, Stop, TxAt, Walk, read_tx, verify, walk_items};
-use crate::{metrics::ShredMetrics, types::ShredPos};
+use crate::{
+    metrics::ShredMetrics,
+    types::{DecodedTransaction, ShredPos},
+};
 
 pub(crate) static KILLED: AtomicBool = AtomicBool::new(false);
 
@@ -62,6 +66,16 @@ const MAX_SHADOW_PER_SLOT: usize = 16_384;
 /// wake, which cost the worker +1.6-3 µs per 16-packet batch on the 2026-10-12 capture.
 const IDLE_POLL: Duration = Duration::from_micros(100);
 const MAX_LEAD_SAMPLES: usize = 65_536;
+/// Verified txs waiting for the worker's next drain. The worker drains once per packet batch
+/// (~100 µs); the 2026-10-12 capture recorded ~2.3k/s per worker, so this is ~0.4 s of backlog.
+const READY_CAPACITY: usize = 1_024;
+
+/// Resync thread → worker (`resync_emit`): one verified tx, recorded before any ordered path
+/// emitted it. `tx.own_arrival_ns` is the arrival of the shred that let resync record it.
+pub(crate) struct Ready {
+    pub(crate) slot: Slot,
+    pub(crate) tx: DecodedTransaction,
+}
 
 /// Worker → resync thread.
 pub(crate) enum Event {
@@ -136,6 +150,7 @@ counters!(
     resync_active_runs,
     resync_retained_bytes,
     resync_retained_peak,
+    resync_ready_dropped,
 );
 
 #[inline]
@@ -168,6 +183,8 @@ struct Shared {
 pub(crate) struct ResyncShadow {
     /// `None` when the thread could not be spawned: resync is then off, counted.
     tx: Option<Sender<Event>>,
+    /// `resync_emit`: what the thread hands back. `None` when emission is off.
+    ready: Option<Receiver<Ready>>,
     shared: Arc<Shared>,
     kill: &'static AtomicBool,
     thread: Option<thread::JoinHandle<()>>,
@@ -212,17 +229,29 @@ fn pin_resync_thread() {}
 impl ResyncShadow {
     /// Spawns the thread. It inherits the caller's CPU affinity unless `SLIPSTREAM_RESYNC_CORES`
     /// names cores for it, so spawn it from outside a pinned worker. A failed spawn leaves resync
-    /// off rather than aborting the process.
-    pub(crate) fn spawn(name: String, slot_lookback: Slot, kill: &'static AtomicBool) -> Self {
+    /// off rather than aborting the process. `emit`: hand verified txs back (see [`Ready`]).
+    pub(crate) fn spawn(
+        name: String,
+        slot_lookback: Slot,
+        kill: &'static AtomicBool,
+        emit: bool,
+    ) -> Self {
         let (tx, rx) = bounded(CHANNEL_CAPACITY);
+        let (ready_tx, ready_rx) = if emit {
+            let (t, r) = bounded(READY_CAPACITY);
+            (Some(t), Some(r))
+        } else {
+            (None, None)
+        };
         let shared = Arc::new(Shared::default());
-        let core = Core::new(shared.clone(), slot_lookback, kill);
+        let core = Core::new(shared.clone(), slot_lookback, kill, ready_tx);
         match thread::Builder::new().name(name).spawn(move || {
             pin_resync_thread();
             core.run(rx)
         }) {
             Ok(thread) => Self {
                 tx: Some(tx),
+                ready: ready_rx,
                 shared,
                 kill,
                 thread: Some(thread),
@@ -232,12 +261,25 @@ impl ResyncShadow {
                 bump(&shared.counters.resync_spawn_failed);
                 Self {
                     tx: None,
+                    ready: None,
                     shared,
                     kill,
                     thread: None,
                 }
             }
         }
+    }
+
+    /// Whether verified txs come back at all: emission on, thread up, kill switch not tripped.
+    #[inline]
+    pub(crate) fn emits(&self) -> bool {
+        self.ready.is_some() && self.live()
+    }
+
+    /// The next verified tx, never blocking. Callers check [`Self::emits`] first.
+    #[inline]
+    pub(crate) fn try_ready(&self) -> Option<Ready> {
+        self.ready.as_ref()?.try_recv().ok()
     }
 
     #[inline]
@@ -255,6 +297,21 @@ impl ResyncShadow {
 
     pub(crate) fn reader(&self) -> ResyncReader {
         ResyncReader(self.shared.clone())
+    }
+
+    /// A live, emitting shadow with no thread: the test feeds its return queue directly.
+    #[cfg(test)]
+    pub(crate) fn feeding(kill: &'static AtomicBool) -> (Self, Sender<Ready>) {
+        let (tx, _) = bounded(1);
+        let (ready_tx, ready_rx) = bounded(READY_CAPACITY);
+        let shadow = Self {
+            tx: Some(tx),
+            ready: Some(ready_rx),
+            shared: Arc::new(Shared::default()),
+            kill,
+            thread: None,
+        };
+        (shadow, ready_tx)
     }
 
     /// Blocks until the thread has handled everything offered before. Tests and replays only.
@@ -400,6 +457,8 @@ impl Bucket {
 struct Core {
     shared: Arc<Shared>,
     kill: &'static AtomicBool,
+    /// `resync_emit`: where each newly recorded tx is offered, dropped and counted when full.
+    ready: Option<Sender<Ready>>,
     lookback: Slot,
     highest: Slot,
     slots: AHashMap<Slot, SlotState>,
@@ -414,10 +473,16 @@ struct Core {
 }
 
 impl Core {
-    fn new(shared: Arc<Shared>, lookback: Slot, kill: &'static AtomicBool) -> Self {
+    fn new(
+        shared: Arc<Shared>,
+        lookback: Slot,
+        kill: &'static AtomicBool,
+        ready: Option<Sender<Ready>>,
+    ) -> Self {
         Self {
             shared,
             kill,
+            ready,
             lookback: lookback.max(1),
             highest: 0,
             slots: AHashMap::new(),
@@ -628,6 +693,7 @@ impl Core {
             bucket,
             runs: active,
             retained,
+            ready,
             ..
         } = self;
         let c = &shared.counters;
@@ -713,6 +779,17 @@ impl Core {
                             ready_at,
                         });
                         bump(&c.resync_would_emit);
+                        // Once per signature, as the record is: the vacant entry is the dedup.
+                        if let Some(ready) = ready.as_ref()
+                            && ready
+                                .try_send(Ready {
+                                    slot,
+                                    tx: decoded(bytes, tx, first, avail_ns),
+                                })
+                                .is_err()
+                        {
+                            bump(&c.resync_ready_dropped);
+                        }
                     }
                 }
             }
@@ -801,6 +878,20 @@ impl Core {
             self.leads.avail_us.clear();
             self.leads.ready_us.clear();
         }
+    }
+}
+
+/// An owned copy of a recorded tx, framed by the strict reader: `bytes` is `tx.start..tx.end`.
+fn decoded(bytes: &[u8], tx: &TxAt, start: ShredPos, arrival_ns: u64) -> DecodedTransaction {
+    let data = Bytes::copy_from_slice(bytes);
+    let sig = tx.sig_start - tx.start;
+    DecodedTransaction {
+        signature: data.slice(sig..sig + 64),
+        keys_offset: (tx.keys_start - tx.start) as u32,
+        num_keys: tx.num_keys,
+        own_arrival_ns: arrival_ns,
+        start: Some(start),
+        data,
     }
 }
 
@@ -1023,6 +1114,7 @@ mod tests {
             Arc::new(Shared::default()),
             50,
             Box::leak(Box::new(AtomicBool::new(false))),
+            None,
         )
     }
 
@@ -1134,6 +1226,7 @@ mod tests {
         bump(&shared.counters.resync_spawn_failed);
         let off = ResyncShadow {
             tx: None,
+            ready: None,
             shared,
             kill: Box::leak(Box::new(AtomicBool::new(false))),
             thread: None,
@@ -1155,6 +1248,7 @@ mod tests {
             "resync-test".to_string(),
             50,
             Box::leak(Box::new(AtomicBool::new(false))),
+            false,
         );
         let reader = shadow.reader();
         for index in 0..20_000u32 {
