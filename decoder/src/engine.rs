@@ -640,6 +640,9 @@ pub struct ShredDecoder {
     /// Lowest slot currently tracked — used to skip cleanup when unnecessary.
     min_slot_tracked: Slot,
     decoded_slots: AHashSet<Slot>,
+    /// Slots the slot-prefix walk parsed in order and cleanly through their LAST_IN_SLOT shred,
+    /// so every FEC set they saw was delivered. Read once, at the stats drain.
+    walked_whole: AHashSet<Slot>,
     metrics: ShredMetrics,
     fec_metrics: FecMetrics,
     fec_sets: AHashMap<FecSetId, FecSet>,
@@ -755,6 +758,7 @@ impl ShredDecoder {
             highest_slot_seen: 0,
             min_slot_tracked: Slot::MAX,
             decoded_slots: AHashSet::with_capacity(slot_capacity),
+            walked_whole: AHashSet::with_capacity(slot_capacity),
             metrics: ShredMetrics::default(),
             fec_metrics: FecMetrics::default(),
             fec_sets: AHashMap::with_capacity(fec_capacity),
@@ -996,9 +1000,16 @@ impl ShredDecoder {
             .collect();
         let mut out = Vec::with_capacity(settled.len());
         for slot in settled {
-            if let Some(stats) = self.slot_decode_stats.remove(&slot) {
+            if let Some(mut stats) = self.slot_decode_stats.remove(&slot) {
+                // Per-set crediting names the parser that won a set, and misses a set the prefix
+                // walk delivered after it was retired: Firedancer's padded batches put ~13 % of
+                // their sets there from slipstream ab4bc6b on, with 100 % of txs decoded.
+                if self.walked_whole.contains(&slot) || self.decoded_slots.contains(&slot) {
+                    stats.fec_set_successes = stats.fec_sets_seen;
+                }
                 out.push(stats);
             }
+            self.walked_whole.remove(&slot);
             // Per-slot, not a blanket clear: a live slot's set must stay
             // deduped or its FEC sets are recounted on the next tick.
             self.slot_fec_sets_seen.remove(&slot);
@@ -2362,6 +2373,7 @@ impl ShredDecoder {
         if !slot_data.shreds.contains_key(&prev_len) {
             return prev_len; // no new contiguous shred from index 0 → nothing to re-parse
         }
+        let complete_index = slot_data.complete_index;
 
         let progress = slot_prefix_emitted.entry(slot).or_default();
         let mut prefix_len = prev_len;
@@ -2379,6 +2391,9 @@ impl ShredDecoder {
         let new_txs = progress.parser.parse_available(track_starts);
         let padding_skips = std::mem::take(&mut progress.parser.padding_skips);
         let died = !was_failed && progress.parser.failed;
+        if complete_index.is_some_and(|last| prefix_len > last) && progress.parser.is_clean() {
+            self.walked_whole.insert(slot);
+        }
         self.metrics.prefix_padding_skips += u64::from(padding_skips);
         self.metrics.prefix_walks_died += u64::from(died);
         let new_txs = self.skip_speculative(slot, new_txs);
@@ -2976,6 +2991,7 @@ impl ShredDecoder {
             self.slots.remove(slot);
         }
         self.decoded_slots.retain(|slot| *slot >= threshold);
+        self.walked_whole.retain(|slot| *slot >= threshold);
 
         self.fec_sets.retain(|fec_id, _| fec_id.slot >= threshold);
 
@@ -5399,6 +5415,77 @@ mod tests {
             "the retired set stays uncredited — the residual, and it is bookkeeping, \
              not loss. If this ever reads (2, 2) the gap was closed; update the tile \
              description and `atomic-arb-fec-sets-incomplete-is-not-loss`."
+        );
+    }
+
+    /// The same retired set inside a slot the prefix walk read whole, through LAST_IN_SLOT: every
+    /// set it saw was delivered, so the drain reports it complete. Short of the last shred, or
+    /// with a hole, the per-set count stands.
+    #[test]
+    fn a_slot_walked_whole_reports_every_seen_set_complete() {
+        let build = |slot: u64, last_flags: u8| {
+            let tx_a = minimal_legacy_tx(81);
+            let tx_a_len = tx_a.len();
+            let payload = entries_payload(&[tx_a, minimal_legacy_tx(82)]);
+            let (n_bytes, succ_bytes) = payload.split_at(8 + 48 + tx_a_len + 20);
+            let (qn, qs) = (n_bytes.len() / 4, succ_bytes.len() / 4);
+            let set0: Vec<Bytes> = (0..4u32)
+                .map(|i| {
+                    let end = if i == 3 {
+                        n_bytes.len()
+                    } else {
+                        qn * (i as usize + 1)
+                    };
+                    legacy_data_shred_fec(slot, i, 0, 0, &n_bytes[qn * i as usize..end])
+                })
+                .chain(std::iter::once(legacy_coding_shred(slot, 3000, 0, 4, 1, 0)))
+                .collect();
+            let set4: Vec<Bytes> = (0..4u32)
+                .map(|i| {
+                    let end = if i == 3 {
+                        succ_bytes.len()
+                    } else {
+                        qs * (i as usize + 1)
+                    };
+                    let flags = if i == 3 { last_flags } else { 0 };
+                    legacy_data_shred_fec(slot, 4 + i, 4, flags, &succ_bytes[qs * i as usize..end])
+                })
+                .chain(std::iter::once(legacy_coding_shred(slot, 3001, 4, 4, 1, 0)))
+                .collect();
+            (set0, set4)
+        };
+        let run = |slot: u64, last_flags: u8, drop_one: bool| {
+            let (mut set0, set4) = build(slot, last_flags);
+            if drop_one {
+                set0.remove(1);
+            }
+            let mut decoder = ShredDecoder::new();
+            decoder.set_speculative(true);
+            decoder.process_packets_arrival(&set4, 1_000);
+            decoder.process_packets_arrival(&set0, 2_000);
+            let walked = decoder.walked_whole.contains(&slot);
+            decoder.highest_slot_seen = slot + ShredDecoder::STATS_SETTLE_SLOTS;
+            let stats = decoder
+                .drain_slot_decode_stats()
+                .into_iter()
+                .find(|s| s.slot == slot)
+                .unwrap();
+            (walked, stats.fec_sets_seen, stats.fec_set_successes)
+        };
+        assert_eq!(
+            run(978, LAST_IN_SLOT_FLAG, false),
+            (true, 2, 2),
+            "walked whole: both sets complete"
+        );
+        assert_eq!(
+            run(979, 0, false),
+            (false, 2, 1),
+            "no LAST_IN_SLOT: the per-set count stands"
+        );
+        let (walked, seen, ok) = run(980, LAST_IN_SLOT_FLAG, true);
+        assert!(
+            !walked && ok < seen,
+            "a hole is never reported complete: {seen}/{ok}"
         );
     }
 
