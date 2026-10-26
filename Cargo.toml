@@ -3,6 +3,12 @@ resolver = "3"
 exclude = ["bpf"]
 members = ["proto", "decoder", "ingest", "reed-solomon", "server", "bench"]
 
+[workspace.package]
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/pointgroup-labs/solana-slipstream"
+
 [workspace.dependencies]
 ahash = "0.8"
 anyhow = "1.0"

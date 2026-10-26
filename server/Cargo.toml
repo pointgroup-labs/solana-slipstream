@@ -1,8 +1,11 @@
 [package]
 name = "solana-slipstream"
 version = "0.4.0"
-edition = "2024"
-description = "High-speed transaction streamer - reconstructs transactions from Solana shreds"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Streams pre-confirmation Solana transactions decoded from raw shreds over gRPC"
 
 [lib]
 name = "solana_slipstream"

@@ -1,7 +1,10 @@
 [package]
 name = "solana-slipstream-decoder"
 version = "0.3.1"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Solana shred decoder, FEC reconstruction, and parallel decoding pipeline"
 
 [lib]
