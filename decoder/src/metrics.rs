@@ -101,6 +101,8 @@ pub struct ShredMetrics {
     /// Sub-8-byte zero tails before a DATA_COMPLETE batch end that the prefix walks skipped as
     /// padding (Firedancer pads batches) instead of dying on them.
     pub prefix_padding_skips: u64,
+    /// Alpenglow block markers (header, footer) the prefix walks stepped over; ~2 per slot.
+    pub prefix_markers_skipped: u64,
     /// Slot-prefix walks that stopped on an unparseable stream; everything after the point
     /// waits for the FEC-set, join or full-slot paths.
     pub prefix_walks_died: u64,
@@ -240,6 +242,7 @@ impl std::ops::AddAssign for ShredMetrics {
         self.txs_delivered_resync += rhs.txs_delivered_resync;
         self.size_field_fallbacks += rhs.size_field_fallbacks;
         self.prefix_padding_skips += rhs.prefix_padding_skips;
+        self.prefix_markers_skipped += rhs.prefix_markers_skipped;
         self.prefix_walks_died += rhs.prefix_walks_died;
         self.fec_set_decode_truncations += rhs.fec_set_decode_truncations;
         self.fec_set_decode_unparseable += rhs.fec_set_decode_unparseable;

@@ -195,6 +195,8 @@ struct PrefixParser {
     exact: bool,
     /// Zero-padding tails skipped since the walker last drained this.
     padding_skips: u32,
+    /// Block markers stepped over since the walker last drained this.
+    markers_skipped: u32,
     /// First run whose end lies past `pos`; only moves forward, reset with `arrivals`.
     batch_scan: usize,
 }
@@ -211,6 +213,7 @@ impl PrefixParser {
             first_skip: 0,
             exact: true,
             padding_skips: 0,
+            markers_skipped: 0,
             batch_scan: 0,
         }
     }
@@ -234,9 +237,10 @@ impl PrefixParser {
         }
     }
 
-    /// The entry-batch end, if one lies under 8 bytes past `pos` — the only place a padding
-    /// tail too short to read as a chunk length can end. Amortised O(1): at most 8 runs fit.
-    fn batch_end_near(&mut self, pos: usize) -> Option<usize> {
+    /// The entry-batch end, if one lies under `window` bytes past `pos` — under 8 is the only
+    /// place a padding tail too short to read as a chunk length can end. Amortised O(1): at most
+    /// `window` runs fit.
+    fn batch_end_near(&mut self, pos: usize, window: usize) -> Option<usize> {
         while self
             .arrivals
             .get(self.batch_scan)
@@ -248,7 +252,7 @@ impl PrefixParser {
             .get(self.batch_scan..)
             .unwrap_or_default()
             .iter()
-            .take_while(|&&(end, ..)| end - pos < 8)
+            .take_while(|&&(end, ..)| end - pos < window)
             .find(|&&(_, _, batch_end, _)| batch_end)
             .map(|&(end, ..)| end)
     }
@@ -267,7 +271,7 @@ impl PrefixParser {
                     // length: read as one, they plus the next batch's length killed the walk
                     // in every Firedancer slot (4 of 35 in a 2026-10-12 capture).
                     if self.buffer.get(self.pos) == Some(&0)
-                        && let Some(end) = self.batch_end_near(self.pos)
+                        && let Some(end) = self.batch_end_near(self.pos, 8)
                         && self.buffer[self.pos..end].iter().all(|&b| b == 0)
                     {
                         self.pos = end;
@@ -283,10 +287,29 @@ impl PrefixParser {
                         self.failed = true;
                         break;
                     }
-                    self.pos += 8;
                     if num_entries == 0 {
-                        continue;
+                        match block_marker_len(&self.buffer[self.pos..]) {
+                            PartialParse::Complete(len) => {
+                                self.pos += len;
+                                self.markers_skipped += 1;
+                                continue;
+                            }
+                            // A marker's head never straddles a batch end, so a nearby end
+                            // makes these zeros padding or an empty batch.
+                            PartialParse::Incomplete
+                                if self
+                                    .batch_end_near(self.pos, BLOCK_MARKER_HEAD_LEN)
+                                    .is_none() =>
+                            {
+                                break;
+                            }
+                            _ => {
+                                self.pos += 8;
+                                continue;
+                            }
+                        }
                     }
+                    self.pos += 8;
                     self.state = PrefixParserState::EntryHeader {
                         entries_left: num_entries,
                     };
@@ -2173,6 +2196,19 @@ impl ShredDecoder {
                 Ok(n) if n <= 1024 => n,
                 _ => return (transactions, tx_ends, true),
             };
+            if num_entries == 0 {
+                match block_marker_len(&buf[pos - 8..]) {
+                    PartialParse::Complete(len) => {
+                        pos += len - 8;
+                        continue;
+                    }
+                    // Cut at the end of a FEC set: the join with its successor finishes it.
+                    PartialParse::Incomplete if pos < buf.len() => {
+                        return (transactions, tx_ends, true);
+                    }
+                    _ => {}
+                }
+            }
 
             for _ in 0..num_entries {
                 // Entry: { num_hashes: u64, hash: [u8;32], transactions: Vec<Tx> }
@@ -2322,7 +2358,9 @@ impl ShredDecoder {
         progress.shreds = prefix_len;
         let new_txs = progress.parser.parse_available(track_starts);
         let padding_skips = std::mem::take(&mut progress.parser.padding_skips);
+        let markers_skipped = std::mem::take(&mut progress.parser.markers_skipped);
         self.metrics.prefix_padding_skips += u64::from(padding_skips);
+        self.metrics.prefix_markers_skipped += u64::from(markers_skipped);
         let new_txs = self.skip_speculative(fec_id.slot, new_txs);
         if new_txs.is_empty() {
             return;
@@ -2390,11 +2428,13 @@ impl ShredDecoder {
         let was_failed = progress.parser.failed;
         let new_txs = progress.parser.parse_available(track_starts);
         let padding_skips = std::mem::take(&mut progress.parser.padding_skips);
+        let markers_skipped = std::mem::take(&mut progress.parser.markers_skipped);
         let died = !was_failed && progress.parser.failed;
         if complete_index.is_some_and(|last| prefix_len > last) && progress.parser.is_clean() {
             self.walked_whole.insert(slot);
         }
         self.metrics.prefix_padding_skips += u64::from(padding_skips);
+        self.metrics.prefix_markers_skipped += u64::from(markers_skipped);
         self.metrics.prefix_walks_died += u64::from(died);
         let new_txs = self.skip_speculative(slot, new_txs);
         if new_txs.is_empty() {
@@ -3251,6 +3291,37 @@ fn read_short_vec_len_partial(data: &[u8], pos: &mut usize) -> PartialParse<usiz
         shift += 7;
     }
     PartialParse::Invalid
+}
+
+/// An Alpenglow block marker: a zero entry count, `u16` version 1, a `u8` variant and a `u16`
+/// body length (agave `entry/src/block_component.rs`).
+const BLOCK_MARKER_HEAD_LEN: usize = 13;
+
+/// Bytes taken by the block marker whose zero entry count starts `rest`. A zero body is not a
+/// marker but an empty batch before a one-entry batch, which spells exactly that; every real
+/// marker body carries at least its version tag. Unknown variants are refused, so the walk fails
+/// closed on a format it cannot size.
+fn block_marker_len(rest: &[u8]) -> PartialParse<usize> {
+    let head = &rest[..rest.len().min(BLOCK_MARKER_HEAD_LEN)];
+    if head.get(8).is_some_and(|&b| b != 1)
+        || head.get(9).is_some_and(|&b| b != 0)
+        || head.get(10).is_some_and(|&b| b > 3)
+    {
+        return PartialParse::Invalid;
+    }
+    if head.len() < BLOCK_MARKER_HEAD_LEN {
+        return PartialParse::Incomplete;
+    }
+    let body = u16::from_le_bytes([head[11], head[12]]) as usize;
+    if body == 0 {
+        return PartialParse::Invalid;
+    }
+    let len = BLOCK_MARKER_HEAD_LEN + body;
+    if rest.len() < len {
+        PartialParse::Incomplete
+    } else {
+        PartialParse::Complete(len)
+    }
 }
 
 #[inline(always)]
@@ -4171,6 +4242,117 @@ mod tests {
         assert_eq!(txs[1].signature.as_ref(), &[11u8; 64]);
         assert!(parser.buffer.is_empty());
         assert!(matches!(parser.state, PrefixParserState::ChunkLen));
+    }
+
+    /// Shred 0 of mainnet slot 461817150, verbatim: a `BlockHeader` marker (variant 1, 41-byte
+    /// body: version tag, parent slot 461817149, parent block id).
+    const MAINNET_BLOCK_HEADER: &str = "00000000000000000100012900013dc5861b000000000111794213\
+        aacf146b2019e87728a2c771bc64fc1b6b2570a6b618608db8abe2";
+
+    fn mainnet_block_header() -> Vec<u8> {
+        (0..MAINNET_BLOCK_HEADER.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&MAINNET_BLOCK_HEADER[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// A `BlockFooter` marker (variant 0) with a 553-byte body, the size mainnet slots carry.
+    fn block_footer() -> Vec<u8> {
+        let mut marker = vec![0u8; 8];
+        marker.extend_from_slice(&[1, 0, 0]);
+        marker.extend_from_slice(&553u16.to_le_bytes());
+        marker.push(1);
+        marker.extend_from_slice(&[0xab; 552]);
+        marker
+    }
+
+    /// The tick batch that closes an Alpenglow slot: one entry, one hash, no transactions.
+    fn tick_batch() -> Vec<u8> {
+        let mut batch = 1u64.to_le_bytes().to_vec();
+        batch.extend_from_slice(&1u64.to_le_bytes());
+        batch.extend_from_slice(&[0x5a; 32]);
+        batch.extend_from_slice(&0u64.to_le_bytes());
+        batch
+    }
+
+    #[test]
+    fn prefix_parser_steps_over_alpenglow_block_markers() {
+        let mut parser = PrefixParser::new();
+        parser.append(&mainnet_block_header());
+        parser.append(&one_tx_entry_payload(&minimal_legacy_tx(20)));
+        parser.append(&block_footer());
+        parser.append(&tick_batch());
+        let txs = parser.parse_available(false);
+
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0].signature.as_ref(), &[20u8; 64]);
+        assert_eq!(parser.markers_skipped, 2);
+        assert!(parser.is_clean());
+    }
+
+    #[test]
+    fn prefix_parser_waits_for_a_marker_cut_inside_its_head() {
+        let header = mainnet_block_header();
+        let mut parser = PrefixParser::new();
+        parser.append(&header[..10]);
+        assert!(parser.parse_available(false).is_empty());
+        assert!(!parser.failed);
+
+        parser.append(&header[10..]);
+        parser.append(&one_tx_entry_payload(&minimal_legacy_tx(21)));
+        assert_eq!(parser.parse_available(false).len(), 1);
+        assert!(parser.is_clean());
+    }
+
+    #[test]
+    fn an_empty_batch_before_a_one_entry_batch_is_not_a_marker() {
+        let mut payload = vec![0u8; 8];
+        payload.extend_from_slice(&one_tx_entry_payload(&minimal_legacy_tx(22)));
+        let mut parser = PrefixParser::new();
+        parser.append(&payload);
+
+        assert_eq!(parser.parse_available(false).len(), 1);
+        assert_eq!(parser.markers_skipped, 0);
+    }
+
+    #[test]
+    fn an_unknown_marker_variant_fails_the_walk_closed() {
+        let mut header = mainnet_block_header();
+        header[10] = 9;
+        let mut parser = PrefixParser::new();
+        parser.append(&header);
+        parser.append(&one_tx_entry_payload(&minimal_legacy_tx(23)));
+
+        assert!(parser.parse_available(false).is_empty());
+        assert!(parser.failed);
+    }
+
+    #[test]
+    fn extraction_steps_over_markers_and_reads_the_batches_between() {
+        let mut slot = mainnet_block_header();
+        slot.extend_from_slice(&one_tx_entry_payload(&minimal_legacy_tx(24)));
+        slot.extend_from_slice(&block_footer());
+        slot.extend_from_slice(&tick_batch());
+
+        let (txs, _, truncated) =
+            ShredDecoder::new().extract_transactions_with_offsets(&Bytes::from(slot));
+        assert_eq!(txs.len(), 1);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn a_slot_of_markers_alone_decodes_instead_of_erroring() {
+        let shreds = [
+            legacy_data_shred(800, 0, true, &mainnet_block_header()),
+            legacy_data_shred(800, 1, true, &block_footer()),
+            legacy_data_shred_flags(800, 2, LAST_IN_SLOT_FLAG, &tick_batch()),
+        ];
+        let mut decoder = ShredDecoder::new();
+        decoder.set_speculative(false);
+        decoder.process_packets_arrival(&shreds, 1);
+
+        assert_eq!(decoder.metrics().deserialize_errors, 0);
+        assert!(decoder.decoded_slots.contains(&800));
     }
 
     #[test]
