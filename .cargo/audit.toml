@@ -1,14 +1,17 @@
 # cargo-audit policy.
 #
-# Every advisory below is confined to dev-dependencies of the `slipstream-bench`
-# crate, which links `solana-ledger 4.0` for the head-to-head benchmark against
-# `solana_ledger::shred::layout::get_slot` (see BENCHMARKS.md head-to-head
-# section). The decoder and server production trees use the fixed versions of
-# every advisory crate listed here:
+# Every advisory below except two is confined to dev-dependencies of the
+# `slipstream-bench` crate, which links `solana-ledger 4.0` for the head-to-head
+# benchmark against `solana_ledger::shred::layout::get_slot` (see BENCHMARKS.md
+# head-to-head section). The two that reach the production tree are bincode 1.x
+# (RUSTSEC-2025-0141) and crypto-bigint 0.5 (RUSTSEC-2026-0387); both entries
+# carry their own residual-risk note. The decoder and server production trees use
+# the fixed versions of every other advisory crate listed here:
 #
 #   curve25519-dalek 4.1.3   (production) vs 3.2.0 (bench dev-dep, vulnerable)
 #   ed25519-dalek     2.2.0  (production) vs 1.0.1 (bench dev-dep, vulnerable)
-#   rustls-webpki     0.103.13 (production) vs 0.101.7 (bench dev-dep, vulnerable)
+#   rustls            0.23.46  (production) vs 0.21.12 (bench dev-dep, vulnerable)
+#   rustls-webpki     0.103.16 (production) vs 0.101.7 (bench dev-dep, vulnerable)
 #   h2                0.4.19   (production) vs 0.3.27 (bench dev-dep, vulnerable)
 #
 # Re-evaluate the entire file on every solana-ledger major bump: most ignores
@@ -131,4 +134,41 @@ ignore = [
   #                production speaks h2 0.4.19 via reqwest 0.13 / hyper 1.9, above
   #                the fix line. The bench dev-dep serves no HTTP/2.
   "RUSTSEC-2026-0258",
+
+  # rustls 0.21 `Debug` leaks session secrets; unauthenticated ServerHello
+  # downgrade to classical key exchange.
+  # Fixed in: >=0.23.46. No 0.21.x patch exists.
+  # Blocker: tokio-rustls 0.24 -> tonic 0.9.2 -> solana-storage-bigtable 4.0
+  #          -> solana-ledger 4.0 (bench dev-dep), same chain as RUSTSEC-2026-0258.
+  # Residual risk: none in production. `cargo tree -e no-dev -i rustls@0.21.12` is
+  #                empty; production speaks rustls 0.23.46, at the fix line.
+  "RUSTSEC-2026-0346",
+  "RUSTSEC-2026-0349",
+
+  # rustls-webpki may accept distrusted intermediates.
+  # Fixed in: >=0.103.16, or >=0.104.0-alpha.8.
+  # Blocker: rustls 0.21 -> the solana-storage-bigtable chain above (bench dev-dep).
+  # Residual risk: none in production. Production resolves rustls-webpki 0.103.16.
+  "RUSTSEC-2026-0382",
+
+  # zstd stream leak across a reused context; zstd-safe uninitialised memory on a
+  # failed legacy-frame decode and an out-of-capacity `Vec` length in `Seekable`.
+  # Fixed in: zstd >=0.14.3, zstd-safe >=8.2.0.
+  # Blocker: agave-snapshots 4.0 pins zstd 0.13, reached only via solana-ledger 4.0
+  #          (bench dev-dep).
+  # Residual risk: none in production. `cargo tree -e no-dev -i zstd@0.13.3` is
+  #                empty — production decompresses nothing.
+  "RUSTSEC-2026-0391",
+  "RUSTSEC-2026-0398",
+  "RUSTSEC-2026-0403",
+
+  # crypto-bigint 0.5 timing variability in operations meant to be constant-time.
+  # Fixed in: >=0.7.6.
+  # Blocker: solana-sdk 4.0 -> solana-program -> solana-secp256k1-recover -> k256 0.13
+  #          -> elliptic-curve 0.13, which cannot reach crypto-bigint 0.7.
+  # Residual risk: low. This one IS in the production tree, but only secret-key
+  #                arithmetic leaks through timing, and no slipstream code path
+  #                calls secp256k1 at all (`git grep -E 'secp256k1|k256'` over
+  #                `*.rs` is empty); Solana transaction signatures are ed25519.
+  "RUSTSEC-2026-0387",
 ]
