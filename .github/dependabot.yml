@@ -2,7 +2,8 @@ version: 2
 
 # Weekly (Monday 08:00 UTC) dependency PRs for the two ecosystems this repo
 # actually uses: cargo and github-actions. Patch bumps are grouped per ecosystem;
-# minors land individually so their changelogs get read before merging.
+# minors land individually so their changelogs get read before merging. The 7-day
+# cooldown lets a freshly published (possibly hijacked) release age before we adopt it.
 updates:
   - package-ecosystem: cargo
     directory: /
@@ -11,6 +12,8 @@ updates:
       day: monday
       time: '08:00'
       timezone: Etc/UTC
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 7
     commit-message:
       prefix: chore
@@ -30,6 +33,8 @@ updates:
       day: monday
       time: '08:00'
       timezone: Etc/UTC
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     commit-message:
       prefix: ci
