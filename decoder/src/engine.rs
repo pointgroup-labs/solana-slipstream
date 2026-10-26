@@ -982,7 +982,8 @@ impl ShredDecoder {
         }
     }
 
-    /// Samples since the last drain: kernel arrival of a slot's footer shred minus the leader's own
+    /// Samples since the last drain: when the decoder first held a slot's footer (its shred's
+    /// kernel arrival, or the batch that let Reed-Solomon rebuild it) minus the leader's own
     /// `block_producer_time_nanos`, the one leader-side wall clock Alpenglow puts on the wire.
     /// Signed: the two clocks are only NTP-aligned.
     pub fn drain_block_end_latency(&mut self) -> Vec<i64> {
@@ -1646,11 +1647,8 @@ impl ShredDecoder {
             }
         }
         self.metrics.shreds_added += 1;
-        if let Some(producer_ns) = footer_producer_ns
-            && self.block_end_latency_us.len() < MAX_BLOCK_END_SAMPLES
-        {
-            self.block_end_latency_us
-                .push(now_ns.wrapping_sub(producer_ns) as i64 / 1_000);
+        if let Some(producer_ns) = footer_producer_ns {
+            push_block_end(&mut self.block_end_latency_us, now_ns, producer_ns);
         }
 
         self.updated_slots.insert(slot);
@@ -1977,6 +1975,13 @@ impl ShredDecoder {
                         }
                         _ => None,
                     };
+                    // Rebuilt before its own copy arrived: the copy will be a duplicate, so this is
+                    // the footer's only sample, and skipping it biased the series toward early shreds.
+                    if shred_index == fec_id.fec_set_index
+                        && let Some(producer_ns) = block_footer_producer_ns(&payload)
+                    {
+                        push_block_end(&mut self.block_end_latency_us, now_ns, producer_ns);
+                    }
                     // Create ShredInfo for the recovered shred
                     let shred_info = ShredInfo {
                         slot: fec_id.slot,
@@ -3346,6 +3351,12 @@ fn block_marker_len(rest: &[u8]) -> PartialParse<usize> {
         PartialParse::Incomplete
     } else {
         PartialParse::Complete(len)
+    }
+}
+
+fn push_block_end(samples: &mut Vec<i64>, held_ns: u64, producer_ns: u64) {
+    if samples.len() < MAX_BLOCK_END_SAMPLES {
+        samples.push(held_ns.wrapping_sub(producer_ns) as i64 / 1_000);
     }
 }
 

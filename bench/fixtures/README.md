@@ -16,3 +16,5 @@ Size distribution in the source files:
 License: jito-labs/shredstream-proxy is Apache-2.0. These fixtures are captured wire bytes, not original work — re-distribution under the same license is preserved by attribution here.
 
 `alpenglow_slot_data.bin` is every data shred (320, index order, no coding shreds) of mainnet slot 461817150, captured on 2026-10-26 from a validator's retransmit feed after Alpenglow went live. Shred 0 opens the slot with a `BlockHeader` block marker and the slot carries a `BlockFooter` before its closing tick batch; `decoder/tests/alpenglow_block_markers.rs` walks it. Same len-prefixed format.
+
+`alpenglow_footer_set.bin` is the 32 coding shreds of slot 461817150's footer FEC set (index 256), followed by that set's first data shred — the one carrying the `BlockFooter` marker. `alpenglow_block_markers.rs` rebuilds the footer from the coding shreds alone. Same len-prefixed format.
