@@ -230,8 +230,8 @@ fn run_diff(shreds: Vec<Bytes>, label: &str) -> Tally {
         }
 
         let rs = WireRs::new(meta.num_data as usize, meta.num_coding as usize)
-            .expect("Sia::new failed for valid (D, P)");
-        rs.encode(&mut shards).expect("Sia encode failed");
+            .expect("ReedSolomon::new failed for valid (D, P)");
+        rs.encode(&mut shards).expect("encode failed");
 
         let mut set_match = true;
         for p in 0..meta.num_coding {
@@ -293,7 +293,7 @@ fn workspace_root() -> PathBuf {
 }
 
 #[test]
-fn sia_vandermonde_wire_compat_against_real_shreds() {
+fn vandermonde_parity_matches_real_shreds() {
     let root = workspace_root();
     let mut any_complete = 0usize;
     let mut total_match = 0usize;
@@ -337,13 +337,12 @@ fn sia_vandermonde_wire_compat_against_real_shreds() {
     );
     assert_eq!(
         total_mismatch, 0,
-        "Sia produced non-matching parity for {} of {} complete sets — \
-         not wire-compatible with Solana's Vandermonde construction. \
-         Fall back to the in-house spec.",
+        "solana-slipstream-reed-solomon produced non-matching parity for {} of {} complete \
+         sets — not wire-compatible with Solana's Vandermonde construction",
         total_mismatch, any_complete
     );
     println!(
-        "VERDICT: Sia is wire-compatible with Solana's Vandermonde RS over GF(2^8) \
-         on {any_complete} complete FEC sets. Crate swap is safe."
+        "VERDICT: wire-compatible with Solana's Vandermonde RS over GF(2^8) \
+         on {any_complete} complete FEC sets."
     );
 }

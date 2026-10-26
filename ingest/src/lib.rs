@@ -21,13 +21,11 @@ pub mod xdp_loader;
 pub use afxdp::{AfXdpConfig, AfXdpReceiver, QueueStats};
 pub use listener::{ListenerConfig, ShredListener};
 pub use listener_metrics::{ListenerMetrics, ListenerSnapshot};
-#[cfg(all(target_os = "linux", feature = "afxdp"))]
-pub use xdp_loader::XdpShredRedirect;
-// Re-exported so existing `solana_slipstream_ingest::LatencyTracker` imports keep
-// resolving; it moved down into the decoder because the emitters that record
-// into it are defined there, and this crate depends on that one.
 pub use race::{RaceSnapshot, RaceSourceSnapshot, ShredRaceTracker};
 pub use race_core::{SourceLeadSamples, decode_lead};
 pub use retransmit::{DestSnapshot, RetransmitSnapshot, ShredRetransmitter, format_dests};
+#[cfg(all(target_os = "linux", feature = "afxdp"))]
+pub use xdp_loader::XdpShredRedirect;
+// Defined in the decoder because the emitters that record into it live there.
 pub use solana_slipstream_decoder::LatencyTracker;
 pub use tx_race::{TxRaceSnapshot, TxRaceSourceSnapshot, TxRaceTracker, TxRaceVerdict};

@@ -53,8 +53,8 @@ const MIN_PACKET_SIZE: usize = 64;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 static LISTENER_PIN_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-/// Kernel receive buffer (16MB) to absorb bursts without drops. Matches the
-/// production bot's `SO_RCVBUF`; the box's `rmem_max` already permits it.
+/// Kernel receive buffer (16MB) to absorb bursts without drops. Linux silently
+/// caps `SO_RCVBUF` at `net.core.rmem_max`, so raise that sysctl to match.
 const RECV_BUFFER_SIZE: usize = 16 * 1024 * 1024;
 
 /// Number of packets to receive in a single recvmmsg syscall (Linux only).
@@ -78,11 +78,12 @@ fn wall_clock_ns() -> u64 {
 /// to what the kernel wrote.
 ///
 /// The `set_len` is deliberately NOT folded in here. A receive path has to be
-/// able to look at the bytes *before* deciding to keep them: on a multi-feed box
-/// the first-arrival race drops ~88 % of everything that arrives, and a loser
-/// that was copied first paid an allocation plus a ~1.2 KB memcpy to be thrown
-/// away. Racing on the buffer in place and calling this only on a win removes
-/// that work — measured at ~33 k discarded packets/s on `av-fra`.
+/// able to look at the bytes *before* deciding to keep them: with several feeds
+/// racing, the first-arrival race drops ~88 % of everything that arrives, and a
+/// loser that was copied first paid an allocation plus a ~1.2 KB memcpy to be
+/// thrown away. Racing on the buffer in place and calling this only on a win
+/// removes that work — measured at ~33 k discarded packets/s on a multi-feed
+/// production host.
 #[inline]
 fn packet_from_filled_buffer(buffer: &mut BytesMut) -> Bytes {
     if buffer.len() <= SMALL_DATAGRAM_COPY_SIZE {
@@ -99,6 +100,7 @@ fn packet_from_filled_buffer(buffer: &mut BytesMut) -> Bytes {
 pub struct ListenerConfig {
     pub bind_addr: SocketAddr,
     pub num_threads: usize,
+    /// Unused: packets route straight into the decoder's worker channels.
     #[allow(dead_code)]
     pub channel_size: usize,
     pub batch_size: usize,
@@ -132,7 +134,8 @@ impl Default for ListenerConfig {
             bind_addr: "0.0.0.0:20000".parse().unwrap(),
             num_threads: 4,
             channel_size: 10000,
-            // Per-burst flush — see `config::default_batch_size`.
+            // Per-burst flush: route each recvmmsg burst as it drains instead of
+            // pooling packets across syscalls.
             batch_size: 1,
             batch_timeout: Duration::from_millis(1),
             multicast_groups: Vec::new(),
@@ -290,13 +293,13 @@ fn create_reuseport_socket(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = bind_device; // silence unused on non-linux
+        let _ = bind_device;
     }
 
     socket.bind(&addr.into())?;
 
     // Multicast group memberships. For multicast reception with SO_REUSEPORT,
-    // every per-thread socket must join the group so the kernel fan-outs deliveries.
+    // every per-thread socket must join the group so the kernel fans deliveries out.
     if !multicast_groups.is_empty() {
         let iface = multicast_iface.unwrap_or(Ipv4Addr::UNSPECIFIED);
         for group in multicast_groups {
@@ -489,10 +492,11 @@ unsafe fn scm_timestampns(hdr: *const libc::msghdr) -> Option<u64> {
     None
 }
 
-/// Receiver loop using `recvmmsg()` to batch up to 64 packets per syscall (Linux only).
+/// Receiver loop using `recvmmsg()` to batch up to `RECVMMSG_BATCH_SIZE` (16) packets
+/// per syscall (Linux only).
 ///
-/// At 50K pkt/s, this reduces syscalls from 50K/s to ~800/s, saving ~50μs of kernel
-/// transition overhead per batch. Pre-allocates a contiguous receive buffer.
+/// At 50K pkt/s with full batches, this reduces syscalls from 50K/s to ~3K/s, saving
+/// ~50μs of kernel transition overhead per batch. Pre-allocates a contiguous receive buffer.
 #[cfg(target_os = "linux")]
 fn receiver_loop_mmsg(
     socket: UdpSocket,
@@ -807,16 +811,16 @@ fn route_batch(
 /// again at `thread_id` 0, so the head of the core list collects one thread from
 /// every listener while the tail only gets threads from the widest ones.
 ///
-/// Measured on a box racing 8 shred sources over 4 cores — thread counts
+/// Measured on a host racing 8 shred sources over 4 cores — thread counts
 /// 4/4/4/4/2/2/2/1 — cores held 8, 7, 4 and 4 listener threads, and their
 /// scheduler wait share tracked that exactly: 68.9%, 59.1%, 11.0%, 4.3%. The
 /// busiest source's first thread sits on the most contended core, so the skew
 /// lands hardest on the feed that wins the most races.
 ///
-/// Unset ⇒ unpinned, today's behavior. Unlike the decoder worker map, there is
-/// no identity-map fallback: floating is the safe default on a box shared with
-/// a validator or other services, and Tier-1 isolated-core deployments opt in
-/// explicitly via the env var.
+/// Unset ⇒ unpinned. Unlike the decoder worker map, there is no identity-map
+/// fallback: floating is the safe default on a host shared with a validator or
+/// other services, and Tier-1 isolated-core deployments opt in explicitly via
+/// the env var.
 #[cfg(target_os = "linux")]
 fn pin_listener_thread(thread_id: usize) {
     use std::mem;
@@ -896,14 +900,14 @@ mod tests {
     #[test]
     fn listener_threads_spread_evenly_whatever_the_per_source_thread_counts() {
         let cores = [44, 45, 46, 47];
-        // The production shape: eight racing shred sources, four of them 4-wide
-        // and the rest narrower.
+        // A measured deployment shape: eight racing shred sources, four of them
+        // 4-wide and the rest narrower.
         let sources = [4, 4, 4, 4, 2, 2, 2, 1];
 
         // Keying on each listener's own thread_id restarts at 0 per source, so
         // the head of the core list collects a thread from every source. These
-        // are the counts measured on the box, whose scheduler wait shares were
-        // 68.9% / 59.1% / 11.0% / 4.3% in the same order.
+        // are the per-core counts measured on a live 8-source host, whose
+        // scheduler wait shares were 68.9% / 59.1% / 11.0% / 4.3% in the same order.
         assert_eq!(spread(&cores, &sources, false), vec![8, 7, 4, 4]);
 
         // A process-global counter deals the same 23 threads evenly.

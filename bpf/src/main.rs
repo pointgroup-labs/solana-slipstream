@@ -1,17 +1,16 @@
 //! XDP redirect for AF_XDP shred ingest.
 //!
-//! `ingest/src/afxdp.rs` owns the UMEM and the RX rings but does not load a BPF
-//! program — `xdpilone` stays libbpf-free, so the program is the operator's to
-//! supply. This is that program.
+//! Attached in-process by `ingest/src/xdp_loader.rs` (aya); `ingest/src/afxdp.rs`
+//! owns the UMEM and the RX rings.
 //!
-//! The hazard it is written around: on a box where the shred consumer shares a
+//! The hazard it is written around: on a host where the shred consumer shares a
 //! NIC with a validator, an XDP program sees *every* frame on that link,
 //! including gossip, TVU, repair and RPC. Anything it fails to pass through is
 //! traffic the validator never receives. So the default is `XDP_PASS`, every
 //! parse failure is `XDP_PASS`, and a frame is diverted only after two
 //! independent gates:
 //!
-//!   1. its destination port is present in `SHRED_PORTS`
+//!   1. its destination port is present in `PORT_TABLE`
 //!   2. an XSK socket is bound to its RX queue in `XSKS_MAP`
 //!
 //! and a *tunnelled* frame must clear a third: its inner destination address is
@@ -33,11 +32,11 @@
 //!
 //! # Cost
 //!
-//! This runs in the driver's receive path, once per frame. The C original
-//! compiled to 57 BPF instructions / 378 bytes of JIT-ed native code, i.e. tens
-//! of nanoseconds. Both languages go through the same LLVM BPF backend, so the
-//! figure to keep in view is the one this exists to save: kernel-to-application
-//! delivery measured at p50 36.8us on the target box — a thousand times larger
+//! This runs in the driver's receive path, once per frame. An equivalent C
+//! program compiled to 57 BPF instructions / 378 bytes of JIT-ed native code, i.e.
+//! tens of nanoseconds. Both languages go through the same LLVM BPF backend, so
+//! the figure to keep in view is the one this exists to save: kernel-to-application
+//! delivery measured at p50 36.8us on a production host — a thousand times larger
 //! than the program itself.
 
 #![no_std]
@@ -78,13 +77,6 @@ static XSKS_MAP: XskMap = XskMap::with_max_entries(64, 0);
 #[map]
 static PORT_TABLE: Array<u8> = Array::with_max_entries(65536, 0);
 
-/// Diverted frames per queue.
-///
-/// Per-CPU, not a plain array. Queues write distinct indices, but eight u64s
-/// share one 64-byte cache line, so a plain array would have every queue's
-/// increment bouncing the same line between cores — false sharing on a counter
-/// that exists only to be read occasionally. Per-CPU gives each core its own
-/// copy; the reader sums them.
 /// Inner IPv4 destinations to divert, for tunnelled traffic only.
 ///
 /// A tunnel carries everything its peer sends, so the port alone is too blunt a
@@ -103,6 +95,13 @@ static PORT_TABLE: Array<u8> = Array::with_max_entries(65536, 0);
 #[map]
 static TUNNEL_DST_TABLE: HashMap<u32, u8> = HashMap::with_max_entries(64, 0);
 
+/// Diverted frames per queue.
+///
+/// Per-CPU, not a plain array. Queues write distinct indices, but eight u64s
+/// share one 64-byte cache line, so a plain array would have every queue's
+/// increment bouncing the same line between cores — false sharing on a counter
+/// that exists only to be read occasionally. Per-CPU gives each core its own
+/// copy; the reader sums them.
 #[map]
 static REDIRECT_COUNT: PerCpuArray<u64> = PerCpuArray::with_max_entries(64, 0);
 
@@ -150,8 +149,8 @@ fn try_redirect(ctx: &XdpContext) -> Option<u32> {
 
     // Plain UDP, or UDP inside a GRE tunnel. The tunnel case exists because the
     // DoubleZero feed reaches the NIC encapsulated: without this it is proto 47
-    // here, falls through, and the whole feed stays on the kernel path — and it
-    // is one of the two feeds that actually wins the first-arrival race.
+    // here, falls through, and the whole feed stays on the kernel path — and in
+    // measured deployments it wins a large share of first arrivals.
     let udp_offset = match proto {
         IpProto::Udp => EthHdr::LEN + ihl * 4,
         IpProto::Gre => EthHdr::LEN + ihl * 4 + gre_inner_udp_offset(ctx, EthHdr::LEN + ihl * 4)?,

@@ -162,8 +162,8 @@ mod tests {
 
     /// Regression: an out-of-scope transaction must be filtered *before* the
     /// race, so it never increments the race counters. Racing before filtering
-    /// (the old order) let the whole decoded firehose inflate `first`, even for
-    /// a single configured program.
+    /// would let the whole decoded firehose inflate `first`, even for a single
+    /// configured program.
     #[test]
     fn out_of_scope_tx_never_enters_the_race() {
         let registry = FilterRegistry::new();

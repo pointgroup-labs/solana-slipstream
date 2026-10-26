@@ -65,12 +65,12 @@ struct PacketFingerprint {
     /// rather than merely detectable.
     ///
     /// One combined hash reports *that* two copies of a shred differ and never
-    /// *where*, and on this deployment 55 % of one feed's duplicates differ —
-    /// large enough that "unexplained" is not an acceptable resting state for a
-    /// counter guarding shred integrity. `tcpdump` already refuted the framing
-    /// hypothesis (both feeds carry the same 1203/1228 payload lengths), so the
-    /// divergence is in content, and head-vs-tail is the next bisection. Costs
-    /// 8 bytes per tracked shred.
+    /// *where*, and in one measured deployment 55 % of one feed's duplicates
+    /// differed — large enough that "unexplained" is not an acceptable resting
+    /// state for a counter guarding shred integrity. `tcpdump` refuted the framing
+    /// hypothesis there (both feeds carried the same 1203/1228 payload lengths), so
+    /// the divergence is in content, and head-vs-tail bisects it. Costs 8 bytes per
+    /// tracked shred.
     head: u64,
     tail: u64,
 }
@@ -241,9 +241,8 @@ pub struct RaceSourceSnapshot {
     pub mismatch_tail: u64,
     pub mismatch_len: u64,
     /// Slots this source reported that failed the sanity bounds and were pinned
-    /// to the watermark. Collected since the race core was extracted but never
-    /// surfaced on this arm, so a shred source feeding bad slot headers had its
-    /// packets silently re-slotted with no operator signal.
+    /// to the watermark. Non-zero means this source is feeding slot headers
+    /// outside the bounds, and its packets were re-slotted.
     pub rejected_slots: u64,
     pub duplicate_delta_mean_us: u64,
     pub duplicate_delta_max_us: u64,
@@ -329,7 +328,7 @@ mod tests {
             snap.sources[2].mismatch_head, 0,
             "head flagged for a tail change"
         );
-        // Lengths are equal here, which is exactly the production case:
+        // Lengths are equal here, which is the observed case:
         // `tcpdump` shows both feeds carrying the same 1203/1228 payloads.
         assert_eq!(snap.sources[1].mismatch_len, 0);
         assert_eq!(snap.sources[2].mismatch_len, 0);

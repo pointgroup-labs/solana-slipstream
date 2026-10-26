@@ -1,11 +1,12 @@
-//! Transaction Streamer Library
+//! Slipstream server library
 //!
 //! Decodes Solana shreds and transaction batches, streams transactions via gRPC.
 //!
 //! # Architecture
 //!
 //! ```text
-//! Gateway (UDP) -> Listener -> ShredReconstructor -> gRPC Server -> Bot
+//! Shred source (UDP / multicast / AF_XDP) -> ShredListener -> ParallelDecoder
+//!     workers -> GrpcEmitter -> gRPC subscribers
 //! ```
 //!
 //! # Shred Sources
@@ -32,8 +33,8 @@ pub mod listener {
 }
 pub mod listener_metrics {
     pub use solana_slipstream_ingest::listener_metrics::*;
-    // Moved down into the decoder (the emitters that record into it live
-    // there); named explicitly so the glob above still covers this path.
+    // Defined in the decoder, where the emitters that record into it live; the
+    // glob above does not reach it, so it is named explicitly.
     pub use solana_slipstream_ingest::LatencyTracker;
 }
 /// The tx race driven over the committed real-shred fixtures, both arms through
@@ -46,12 +47,9 @@ pub mod server;
 #[allow(dead_code)] // snapshot/summary helpers used only from the binary crate
 mod server_metrics;
 
-// Public: an embedder implements `TxSink` here and gets the race, the claim
-// protocol and every tx-ready provider client without reimplementing them. What
-// used to keep this crate-internal — `DeliveryCtx` carrying an
-// `Arc<ServerMetrics>` — now lives in `ServerSink`, which stays `pub(crate)`
-// alongside `server_metrics`. So the seam is exported and the server's internals
-// are not.
+// Public so an embedder can implement `TxSink` and reuse the race, the claim
+// protocol and the tx-ready clients. `ServerSink` (which carries `ServerMetrics`)
+// stays `pub(crate)`.
 #[allow(dead_code)] // the delivery seam is driven from the binary crate
 pub mod tx_delivery;
 #[allow(dead_code)] // tx-ready sources are driven from the binary crate

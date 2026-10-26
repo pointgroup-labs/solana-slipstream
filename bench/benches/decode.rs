@@ -290,8 +290,9 @@ fn bench_batch_throughput_real(c: &mut Criterion) {
 }
 
 // Same real fixture, but split by the actual Slipstream production knobs.
-// This is the useful decoder-cost view for embedded bot integration:
+// This is the useful decoder-cost view for an embedded integration:
 // - `default_packets` includes batch/gateway detection + defensive copy.
+// - `raw_shreds` skips batch detection but keeps the defensive copy.
 // - `compact_raw_shreds` is what listener/AF_XDP paths use after right-sizing
 //   datagrams and knowing the source only sends raw shreds.
 fn bench_slipstream_decode_modes_real(c: &mut Criterion) {
@@ -438,7 +439,7 @@ fn bench_parse_header_real(c: &mut Criterion) {
 // Synthesizes the minimum wire-format VersionedTransaction `parse_transaction_fast`
 // needs: 1 signature, `num_keys` static account keys, 0 instructions. Variant
 // flag (legacy vs v0) and ATL lookup count are parameters so the bench can
-// time the per-key slice cost at realistic widths without depending on
+// time key-count sensitivity at realistic widths without depending on
 // solana-sdk types — `parse_transaction_fast`'s whole point is to avoid them.
 fn synth_versioned_tx(is_v0: bool, num_keys: usize, num_lookups: usize) -> Bytes {
     let mut buf = Vec::with_capacity(96 + num_keys * 32 + num_lookups * 34);
@@ -471,12 +472,10 @@ fn synth_versioned_tx(is_v0: bool, num_keys: usize, num_lookups: usize) -> Bytes
 }
 
 // Fair tx-parse timing: head-to-head we already have via parse_header_real,
-// but that doesn't exercise account_keys allocation. This bench isolates the
-// per-key `Bytes::slice` cost (one atomic refcount bump per key) across the
+// but that doesn't exercise the account-key span. This bench guards it across the
 // widths a real workload sees: small system-program txs (3 keys), Jupiter-class
 // swaps (32 keys), and MEV bundles with address-table lookups (32 keys + 4 ATLs).
-// Numbers here tell us whether lazy account-key materialization is worth the
-// public-API churn it would require (see BENCHMARKS.md "Future work").
+// 3 and 32 keys must cost the same (see BENCHMARKS.md "parse_tx_real").
 fn bench_parse_tx_real(c: &mut Criterion) {
     let cases: &[(&str, Bytes)] = &[
         ("legacy_3_keys", synth_versioned_tx(false, 3, 0)),
@@ -582,7 +581,7 @@ fn extract_udp_payloads(pcap: &[u8]) -> Result<Vec<Bytes>, &'static str> {
     };
     let linktype = read_u32(&pcap[20..24]);
 
-    // (l3_offset, ethertype_extractor) per link type
+    // L3 offset per link type
     let l3_offset: usize = match linktype {
         1 => 14,   // Ethernet
         113 => 16, // LINUX_SLL

@@ -11,8 +11,7 @@
 //! one `try_send` apiece into a bounded channel, dropped and counted when full. This thread owns
 //! the runs, the scans, the signature checks and the audit, which confirms a recorded tx only when
 //! an ordered path emits the same signature from the same first byte (shred index and offset)
-//! with the same bytes. One disagreement disables resync for the process. Design and the capture
-//! replay behind it: atomic-arb `.claude/tasks/todo-2026-10-12-shred-hole-resync.md`.
+//! with the same bytes. One disagreement disables resync for the process.
 
 mod read;
 
@@ -39,7 +38,7 @@ use crate::{
 
 pub(crate) static KILLED: AtomicBool = AtomicBool::new(false);
 
-/// ~2 s of one worker's events at the 2026-10-12 capture's rate. A queued shred event holds its
+/// ~2 s of one worker's events at a mainnet capture's rate. A queued shred event holds its
 /// datagram (~1.2 KB), so this also bounds what is in flight: ~5 MB a worker, outside the cap.
 const CHANNEL_CAPACITY: usize = 4_096;
 /// Agave's `DEFAULT_MAX_DATA_SHREDS_PER_SLOT` (`cost-model/src/shred_limit.rs`). A data shred at
@@ -58,16 +57,17 @@ const STORED_OVERHEAD: usize = 64;
 const MAX_SCAN_OFFSETS_PER_RUN: u32 = 32 * 1024;
 const MAX_CHAIN_CHECKS_PER_RUN: u32 = 64;
 const MAX_VERIFY_FAILS_PER_RUN: usize = 4;
-/// ~11 % of a core at the 27 µs measured on MRDN; the 2026-10-12 capture needed ~950/s.
+/// ~11 % of a core at 27 µs per verify (measured on a production host); a mainnet capture needed
+/// ~950/s.
 const VERIFIES_PER_SEC: f64 = 4_000.0;
 const VERIFY_BURST: f64 = 400.0;
 const MAX_SHADOW_PER_SLOT: usize = 16_384;
 /// The thread polls rather than parks: a parked receiver makes every worker `try_send` a futex
-/// wake, which cost the worker +1.6-3 µs per 16-packet batch on the 2026-10-12 capture.
+/// wake, which cost the worker +1.6-3 µs per 16-packet batch on a mainnet capture replay.
 const IDLE_POLL: Duration = Duration::from_micros(100);
 const MAX_LEAD_SAMPLES: usize = 65_536;
 /// Verified txs waiting for the worker's next drain. The worker drains once per packet batch
-/// (~100 µs); the 2026-10-12 capture recorded ~2.3k/s per worker, so this is ~0.4 s of backlog.
+/// (~100 µs); a mainnet capture recorded ~2.3k/s per worker, so this is ~0.4 s of backlog.
 const READY_CAPACITY: usize = 1_024;
 
 /// Resync thread → worker (`resync_emit`): one verified tx, recorded before any ordered path
@@ -192,8 +192,8 @@ pub(crate) struct ResyncShadow {
 }
 
 /// Confine the calling thread to `SLIPSTREAM_RESYNC_CORES` (comma-separated; unset = inherit).
-/// Without it the thread lands on the embedding process's mask — in the bot, the async-runtime
-/// cores the dispatch path runs on — and its 100 µs polling wakes them for shadow work.
+/// Without it the thread lands on the embedding process's mask (typically the async-runtime cores
+/// the dispatch path runs on), and its 100 µs polling wakes them for shadow work.
 #[cfg(target_os = "linux")]
 fn pin_resync_thread() {
     let Ok(spec) = std::env::var("SLIPSTREAM_RESYNC_CORES") else {
@@ -1317,7 +1317,7 @@ mod tests {
         assert_eq!(st.present.capacity(), 0, "the map refuses it again");
     }
 
-    /// Codex's case, measured from the allocations rather than the counter: a run that never
+    /// Adversarial case, measured from the allocations rather than the counter: a run that never
     /// anchors waits on a hole that never fills, so every later payload stays wanted. Payloads
     /// arrive as slices of whole datagrams; the thread must keep neither the datagrams nor more
     /// than its cap.

@@ -5,16 +5,16 @@
 //! co-located validator turns the race winnings into block completeness for the
 //! validator too.
 //!
-//! Measured on a box mirroring only its DoubleZero groups with an external
+//! Measured on a host mirroring only its DoubleZero groups with an external
 //! `socat` per group: slots requiring REPAIR — a round trip to a peer — fell
 //! from 45.0% to 2.1%, and per-slot FEC recoveries from 379.7 to 159.7.
 //!
 //! Doing it here instead of outside is better on both axes that matter:
 //!
 //! - Coverage. An external mirror can only replay one transport. This sees every
-//!   configured source, so the validator gets whichever won each shred — on the
-//!   box above the external mirror carried no `helius` shreds at all, and helius
-//!   took 48% of first arrivals.
+//!   configured source, so the validator gets whichever won each shred — on that
+//!   host the external mirror carried no Helius shreds at all, and Helius took 48%
+//!   of first arrivals.
 //! - Volume. The race filter has already collapsed the sources, so this sends
 //!   each shred once: 4.2k pps against the external mirror's 34.8k pps of
 //!   overlapping copies, which the validator's own dedup then had to hash.
@@ -65,8 +65,8 @@ const MAX_SHRED_DATAGRAM: usize = 2048;
 /// full queue drops rather than stalling the receive path.
 const DEFAULT_QUEUE_DEPTH: usize = 8192;
 
-/// Datagrams per `sendmmsg`. At production rates this turns roughly 4k
-/// syscalls/s into 130.
+/// Datagrams per `sendmmsg`. At ~4k shreds/s this turns ~4k syscalls/s into
+/// ~130.
 const SEND_BATCH: usize = 32;
 
 /// How long the sender parks waiting for the first packet of a batch before
@@ -183,11 +183,11 @@ impl ShredRetransmitter {
         // parked on a congested WAN path would delay the *other* destinations —
         // including the co-located validator this exists for. Non-blocking turns
         // that into an `EAGAIN` we count and move past. Loopback never fills, so
-        // this changed nothing while the list held one local address.
+        // a lone local destination never sees it.
         //
-        // `SO_SNDBUF` is deliberately left alone: the box already runs
-        // `net.core.wmem_default` far above a 32-datagram batch, and a hand-set
-        // buffer would only mask back-pressure we would rather count.
+        // `SO_SNDBUF` is deliberately left alone: a 32-datagram batch fits well
+        // inside a tuned `net.core.wmem_default`, and a hand-set buffer would only
+        // mask back-pressure we would rather count.
         let sockets = dests
             .iter()
             .map(|d| {
@@ -250,7 +250,7 @@ impl ShredRetransmitter {
 }
 
 /// Pin the sender to `SLIPSTREAM_RETRANSMIT_CORES`. Unset ⇒ unpinned, which on a
-/// box that pins its listeners and decoders means this thread is free to land on
+/// host that pins its listeners and decoders means this thread is free to land on
 /// one of their cores.
 ///
 /// Priority is intentionally left alone. The listeners and decode workers may be

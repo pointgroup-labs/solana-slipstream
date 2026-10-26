@@ -1,9 +1,8 @@
 //! Load, attach and steer the XDP redirect program that feeds AF_XDP ingest.
 //!
-//! `afxdp.rs` owns the UMEM and the RX rings; something still has to put a BPF
-//! program on the interface and tell it which ports to divert and which queues
-//! have a socket. That was left to the operator (`ip link set … xdp obj …` plus
-//! `bpftool map update`). This does it in-process instead.
+//! `afxdp.rs` owns the UMEM and the RX rings; this module puts the BPF program
+//! on the interface, in-process, and tells it which ports to divert and which
+//! queues have a socket.
 //!
 //! Doing it here is not only ergonomics. The program in `bpf/` is built with
 //! `aya-ebpf`, which emits its map definitions in the legacy `maps` section —
@@ -16,10 +15,10 @@
 //!
 //! # Why the maps are populated separately from attaching
 //!
-//! On a box where the shred consumer shares a NIC with a validator, this program
+//! On a host where the shred consumer shares a NIC with a validator, this program
 //! sees every frame on the link — gossip, TVU, repair, RPC. The program's own
 //! defence is that it passes everything through unless a port is in
-//! `SHRED_PORTS` *and* a socket is in `XSKS_MAP`. Keeping attach and populate as
+//! `PORT_TABLE` *and* a socket is in `XSKS_MAP`. Keeping attach and populate as
 //! separate calls preserves that: attach first, confirm on live traffic that
 //! nothing changed, then add ports. Removing a port reverts that traffic to the
 //! kernel path with no detach.

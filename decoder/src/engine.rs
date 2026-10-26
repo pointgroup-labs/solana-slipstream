@@ -269,7 +269,7 @@ impl PrefixParser {
                 PrefixParserState::ChunkLen => {
                     // Under 8 zero bytes before a known batch end are padding, not a chunk
                     // length: read as one, they plus the next batch's length killed the walk
-                    // in every Firedancer slot (4 of 35 in a 2026-10-12 capture).
+                    // in every Firedancer slot (4 of 35 slots in one mainnet capture).
                     if self.buffer.get(self.pos) == Some(&0)
                         && let Some(end) = self.batch_end_near(self.pos, 8)
                         && self.buffer[self.pos..end].iter().all(|&b| b == 0)
@@ -543,7 +543,7 @@ fn parse_shred(data: Bytes, storage: ShredStorage) -> ParseResult {
     }
 
     // Stored shreds live in the slot map / FEC set for the lookback window. The
-    // public/bot APIs defensively copy because callers may pass a ~1.2KB slice of
+    // public/embedded APIs defensively copy because callers may pass a ~1.2KB slice of
     // a full ~64KB receive buffer; retaining that slice would pin the large backing
     // allocation (RSS + TLB cost when FEC-set assembly walks scattered payloads).
     // The ingest listener/AF_XDP path already hands us right-sized `Bytes`, so it
@@ -562,7 +562,7 @@ fn parse_shred(data: Bytes, storage: ShredStorage) -> ParseResult {
         Err(_) => return ParseResult::InvalidVariant,
     };
 
-    // Sanity check slot (current ~394M, cap at 10B - safe for decades)
+    // Sanity check slot (cap at 10B: decades of headroom at ~2.5 slots/s)
     if slot > 10_000_000_000 {
         return ParseResult::InvalidSlot;
     }
@@ -604,7 +604,7 @@ fn parse_shred(data: Bytes, storage: ShredStorage) -> ParseResult {
     // packet length. If it falls outside that range we fall back to `data.len()` and
     // bump `size_field_fallbacks` so upstream corruption is visible — note that on
     // Merkle shreds this fallback concatenates merkle root + proof bytes into the
-    // payload, which `extract_transactions_best_effort` will then reject as a truncated
+    // payload, which `extract_transactions_with_offsets` will then reject as a truncated
     // entry stream. The fallback exists for diagnostics, not for correctness.
     let (actual_data_size, size_field_fallback) =
         if size_field >= SIZE_OF_DATA_SHRED_HEADERS && size_field <= data.len() {
@@ -824,7 +824,7 @@ impl ShredDecoder {
     }
 
     /// Enable/disable speculative prefix emit at runtime (overrides the env-read
-    /// default). Lets the embedded bot opt in without an env var, and lets tests
+    /// default). Lets an embedding application opt in without an env var, and lets tests
     /// exercise the path deterministically.
     pub fn set_speculative(&mut self, enabled: bool) {
         self.disable_speculative = !enabled;
@@ -999,7 +999,7 @@ impl ShredDecoder {
 
     /// Slots the stream must have moved past before their stats are emitted.
     ///
-    /// ~13 s at 400 ms slots: comfortably beyond the consumer's 10 s reporter
+    /// ~13 s at 400 ms slots: comfortably beyond a consumer draining on a 10 s
     /// tick and beyond late FEC recovery, while still well inside the
     /// `slot_lookback` window that retires the tracking itself.
     pub const STATS_SETTLE_SLOTS: Slot = 32;
@@ -1016,7 +1016,7 @@ impl ShredDecoder {
     /// * clearing `slot_fec_sets_seen` let an already-counted FEC set be
     ///   counted as *seen* again on the next tick while its success was not
     ///   re-counted, so `fec_set_successes / fec_sets_seen` drifted downward
-    ///   with no loss behind it. Measured downstream at 82.7 %, entirely
+    ///   with no loss behind it. Measured at 82.7 % on live traffic, entirely
     ///   artefact.
     ///
     /// Now a slot leaves once, whole, and only after the stream is
@@ -1037,7 +1037,7 @@ impl ShredDecoder {
             if let Some(mut stats) = self.slot_decode_stats.remove(&slot) {
                 // Per-set crediting names the parser that won a set, and misses a set the prefix
                 // walk delivered after it was retired: Firedancer's padded batches put ~13 % of
-                // their sets there from slipstream ab4bc6b on, with 100 % of txs decoded.
+                // their sets there once the walk skips batch padding, with 100 % of txs decoded.
                 if self.walked_whole.contains(&slot) || self.decoded_slots.contains(&slot) {
                     stats.fec_set_successes = stats.fec_sets_seen;
                 }
@@ -1130,8 +1130,8 @@ impl ShredDecoder {
     /// for that slot (small boundary TX loss is acceptable for ~100-200ms latency gain).
     pub fn process_packets(&mut self, packets: &[Bytes]) -> Vec<DecodeResult> {
         // Public API: no caller-supplied arrival time, so stamp now. This is the
-        // replay/benchmark path — the live listener routes directly and calls
-        // `process_packets_arrival` with a recv-time stamp.
+        // replay/benchmark path — the live path stamps per packet at recv time and
+        // calls the `*_arrival_multi` variants.
         let arrival_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -1177,9 +1177,9 @@ impl ShredDecoder {
 
     /// Like [`process_packets`](Self::process_packets) but with a caller-supplied
     /// arrival timestamp — the wall-clock nanoseconds at which the earliest packet
-    /// in `packets` was received from the kernel. Used by the live listener path
-    /// so latency is measured wire-to-emit (including listener pooling + channel
-    /// transit), not just decoder-internal processing.
+    /// in `packets` was received from the kernel, for callers with one recv stamp
+    /// per batch, so latency is measured wire-to-emit (including listener pooling +
+    /// channel transit), not just decoder-internal processing.
     pub fn process_packets_arrival(
         &mut self,
         packets: &[Bytes],
@@ -1300,13 +1300,13 @@ impl ShredDecoder {
 
     /// Process a batch of raw shred packets, returning raw entry bytes.
     ///
-    /// Zero-copy path for the embedded shred decoder in the bot: instead of
-    /// parsing entries and extracting transactions (which the bot would then
-    /// have to deserialize again), this returns the raw combined shred payloads
+    /// Zero-copy path for an embedded consumer: instead of parsing entries and
+    /// extracting transactions (which the consumer would then have to
+    /// deserialize again), this returns the raw combined shred payloads
     /// so the consumer can deserialize entries once directly. Saves ~30-50μs
     /// per transaction by eliminating `bincode::serialize(&tx)`,
     /// `bs58::encode(signature)`, and `Pubkey::to_string()` per account key.
-    #[allow(dead_code)] // Used by bot crate through lib.rs, not by the binary
+    #[allow(dead_code)] // Library API; the server binary does not call it
     pub fn process_packets_raw(&mut self, packets: &[Bytes]) -> Vec<RawDecodeResult> {
         let arrival_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1333,10 +1333,9 @@ impl ShredDecoder {
         results
     }
 
-    /// Shared by `process_packets`, `process_packets_arrival`, and `process_packets_raw`.
-    /// `arrival_ns` is the wall-clock nanoseconds at which the earliest packet
-    /// arrived — stamped at recv time by the live listener, or at call time by
-    /// the replay/bench paths.
+    /// Shared by every `process_*` entry point. `arrivals[i]` is the wall-clock ns at which
+    /// `packets[i]` arrived — stamped at recv time by the live listener, or at call time by the
+    /// replay/bench paths.
     fn process_packets_inner(
         &mut self,
         packets: &[Bytes],
@@ -1460,7 +1459,7 @@ impl ShredDecoder {
                 }
             };
 
-            // P1: emit FEC sets this packet completed before the rest of the batch
+            // Emit FEC sets this packet completed before the rest of the batch
             // parses. Only directly-complete sets (all data shreds present) reach
             // `completed_fec_sets` mid-loop — recovery runs at batch-end — so
             // assembly succeeds and decode call-order (cross-FEC joins) is unchanged.
@@ -1728,7 +1727,7 @@ impl ShredDecoder {
         // re-probe and re-clone all 64 positions for nothing — ~32× per set.
         // Tallied locally and folded in below: `fec_set` is a mutable borrow out
         // of `self.fec_sets` and `self.slots` is read here, so touching
-        // `self.stats` inside the loop would not borrow-check.
+        // `self.metrics` inside the loop would not borrow-check.
         let mut short_refused = 0u64;
         if created {
             let fec_start = coding_info.fec_set_index;
@@ -1840,7 +1839,6 @@ impl ShredDecoder {
                     // relative to the recovered data.
                     let recovered_data = recovered_erasure_shard;
 
-                    // Calculate offsets based on shred type
                     // For Merkle: size_field at packet offset 86 = erasure offset 22
                     // For Legacy: size_field at offset 86
                     let size_offset = if is_merkle {
@@ -1854,8 +1852,7 @@ impl ShredDecoder {
                         SIZE_OF_DATA_SHRED_HEADERS // 88
                     };
 
-                    // Read size_field from the recovered erasure shard
-                    // This should be valid since size_field is part of the erasure-coded data
+                    // Valid: size_field is part of the erasure-coded data.
                     let size_field = if recovered_data.len() >= size_offset + 2 {
                         u16::from_le_bytes([
                             recovered_data[size_offset],
@@ -1977,7 +1974,6 @@ impl ShredDecoder {
                         }
                         _ => None,
                     };
-                    // Create ShredInfo for the recovered shred
                     let shred_info = ShredInfo {
                         slot: fec_id.slot,
                         index: shred_index,
@@ -2087,7 +2083,7 @@ impl ShredDecoder {
     }
 
     /// Try to assemble a raw slot for the embedded path (no entry deserialization).
-    #[allow(dead_code)] // Used by bot crate through process_packets_raw
+    #[allow(dead_code)] // Reached only through the library API (process_packets_raw)
     fn try_assemble_raw_slot(&mut self, slot: Slot, arrival_ns: u64) -> Option<RawDecodeResult> {
         let combined = self.try_assemble_slot_data(slot)?;
         let first_seen_ns = arrival_ns;
@@ -2210,9 +2206,8 @@ impl ShredDecoder {
         // buffer or hit a truncation/parse-error mid-chunk. Returning after
         // only the first chunk would silently drop the rest.
         //
-        // (Empirically the shreds.pcap we tested against has 1 chunk per FEC
-        // payload — the loop is defensive hardening, not a fix for an
-        // observed loss in that capture.)
+        // (Empirically, mainnet captures show 1 chunk per FEC payload — the
+        // loop is defensive hardening, not a fix for an observed loss.)
         while pos < buf.len() {
             let num_entries = match read_u64_le(buf, &mut pos) {
                 Ok(n) if n <= 1024 => n,
@@ -2322,9 +2317,9 @@ impl ShredDecoder {
     }
 
     /// Speculatively emit a FEC set's transactions from its contiguous data-shred
-    /// prefix, before the completing shred arrives. This is experimental and
-    /// opt-in because a FEC prefix is not a structural proof that the parser is at
-    /// an entry boundary; replay must show `dup_sigs=0` and no tx-count inflation.
+    /// prefix, before the completing shred arrives. On by default (`SLIPSTREAM_NO_SPECULATIVE=1`
+    /// disables it); a FEC prefix is not a structural proof of an entry boundary, which is why
+    /// replay must show `dup_sigs=0` and no tx-count inflation.
     /// `prev_len` is the caller's already-read progress count, threaded in so
     /// this doesn't re-hash `fec_id` to fetch what the caller just looked up.
     fn try_speculative_emit(
@@ -2342,7 +2337,6 @@ impl ShredDecoder {
         // skip_speculative and records its own emissions, so pre-coding speculation
         // can never double-emit. Sets whose coding never arrives are covered by the
         // full-slot / slot-prefix fallbacks, both of which dedup the same way.
-        //
         let track_starts = self.resync.as_ref().is_some_and(|r| r.live());
         // Disjoint-field borrows: the payload walk reads `slots` while appending
         // into `speculative_emitted`, so no intermediate `Vec<Bytes>` (and its
@@ -2483,10 +2477,10 @@ impl ShredDecoder {
     ///
     /// This is the low-latency path: instead of waiting for the entire slot (~67 FEC sets),
     /// we decode each FEC set independently and emit transactions immediately. Entry
-    /// boundaries that span FEC sets are handled by `extract_transactions_best_effort()`
+    /// boundaries that span FEC sets are handled by `extract_transactions_with_offsets()`
     /// which returns partial results on truncation; the straddler tx (and any further
     /// boundary-resident txs) is recovered via cross-FEC-set join when the successor
-    /// arrives — see `try_cross_fec_join`.
+    /// arrives — see `do_cross_fec_join`.
     ///
     /// May push 0..N `DecodeResult`s into `out`:
     /// - 0: incomplete, already-decoded, or unparseable with no usable predecessor.
@@ -2525,7 +2519,6 @@ impl ShredDecoder {
             _ => return,
         };
         let num_data = fec_set.num_data_shreds as u32;
-        // Was this set completed via Reed-Solomon recovery
         let used_fec_recovery = fec_set.was_recovered();
         let synthesized = fec_set.synthesized_mask();
         // Read once: `first_seen_ns` below is the shred that made the set
@@ -2560,7 +2553,7 @@ impl ShredDecoder {
         }
 
         // Set 0 (and any set the slot-wide prefix run already reached) is served by
-        // the slot-prefix parser, not the per-set one, so 015's check above misses it.
+        // the slot-prefix parser, not the per-set one, so the per-set early-out above misses it.
         // The slot-prefix parser is continuous across FEC boundaries and counts shreds
         // from slot index 0, so `shreds >= fec_set_index + num_data` means it consumed
         // past this set's end; `is_clean()` means it did so at a chunk boundary — no
@@ -2592,7 +2585,7 @@ impl ShredDecoder {
         // Byte ranges within `payload` contributed by a synthesized (RS-filled)
         // shred, used below to attribute individual txs rather than the whole set.
         let mut synth_ranges: Vec<(usize, usize)> = Vec::new();
-        // `(end, arrival_ns)` per non-empty data shred, for each tx's
+        // `(end, arrival_ns, batch_end, shred index)` per non-empty data shred, for each tx's
         // `own_arrival_ns` below. `num_data` ≤ 64 (`parse_coding_shred`).
         let mut runs = [(0usize, 0u64, false, 0u32); 64];
         let mut num_runs = 0;
@@ -2668,7 +2661,6 @@ impl ShredDecoder {
             return;
         }
 
-        // Normal extraction path.
         if truncated {
             self.metrics.fec_set_decode_truncations += 1;
             self.slot_stats_mut(fec_id.slot).fec_set_truncated += 1;
@@ -3075,10 +3067,10 @@ impl ShredDecoder {
         // the loss makes it read as missing DATA rather than as a missed read.
         //
         // The drain window is `slot_lookback - STATS_SETTLE_SLOTS` (18 slots,
-        // ~7.2 s at the defaults). `STATS_SETTLE_SLOTS` was sized against the
-        // consumer's 10 s reporter tick; the window between it and the eviction
-        // was not, and 10 s is ~25 slots. So ~5-7 slots per tick were evicted
-        // unread and the consumer's coverage ratio sat at a flat ~82 %, pinned by
+        // ~7.2 s at the defaults). `STATS_SETTLE_SLOTS` was sized against a
+        // 10 s drain tick; the window between it and the eviction was not, and
+        // 10 s is ~25 slots. So ~5-7 slots per tick were evicted unread and a
+        // downstream coverage ratio sat at a flat ~82 %, pinned by
         // arithmetic rather than by delivery. Counted, never inferred: a stalled
         // reporter and a dead feed are indistinguishable without this number.
         let stats_before = self.slot_decode_stats.len();
@@ -3544,7 +3536,7 @@ fn skip_bytes(data: &[u8], pos: &mut usize, count: usize) -> Result<(), String> 
 /// Extracts only what we need from a VersionedTransaction:
 /// - First signature as zero-copy Bytes slice
 /// - Absolute offset and count of the static account-key array
-/// - Transaction byte range (start..end) in the source buffer
+/// - Advances `pos` to the end of the transaction
 ///
 /// Avoids constructing any Solana SDK types (no `Vec<Signature>`, no `Pubkey`
 /// allocs, no `CompiledInstruction` parsing into owned types). The signature is
@@ -3854,13 +3846,8 @@ pub fn extract_slot_shred_only(packet: &[u8]) -> Option<Slot> {
 #[cfg(test)]
 mod tests {
 
-    /// A slot still receiving shreds must not be reported, and a finished one
-    /// must leave exactly once.
-    ///
-    /// The old drain took the whole map on every call, so a slot straddling a
-    /// consumer's tick was emitted in pieces — one block became several rows
-    /// each holding a fraction of its transactions. A consumer joining those
-    /// against the block's real size read a fully decoded slot as ~50 %.
+    /// The old drain took the whole map on every call, so a slot straddling a drain was emitted
+    /// in pieces.
     #[test]
     fn only_slots_the_stream_has_passed_are_drained() {
         let mut decoder = ShredDecoder::new();
@@ -3888,14 +3875,11 @@ mod tests {
         );
     }
 
-    /// A slot whose stats are retired before anyone drains them must be
-    /// COUNTED, not silently dropped.
-    ///
     /// The drain window is `slot_lookback - STATS_SETTLE_SLOTS` — 18 slots at
     /// the defaults, ~7.2 s. A consumer ticking every 10 s (~25 slots) leaves
     /// the remainder to be evicted here, and with no counter its slot totals
-    /// read as a census while being a sample: downstream that produced a flat
-    /// ~82 % "coverage" that was pure arithmetic, and it was chased as data loss.
+    /// read as a census while being a sample: a flat ~82 % "coverage" that was
+    /// pure arithmetic.
     #[test]
     fn stats_retired_before_a_drain_are_counted_not_silently_dropped() {
         let mut decoder = ShredDecoder::new();
@@ -4144,9 +4128,9 @@ mod tests {
 
     #[test]
     fn data_complete_boundary_does_not_finalize_slot() {
-        // Regression for the "Harmonic" slot-loss bug: a slot whose first entry
-        // batch ends on DATA_COMPLETE (idx 0) must NOT be marked decoded — doing so
-        // dropped every later shred (idx 1..N, the real txs) as already-recovered.
+        // Regression: a slot whose first entry batch ends on DATA_COMPLETE (idx 0) must
+        // NOT be marked decoded — doing so dropped every later shred (idx 1..N, the real
+        // txs) as already-recovered.
         let tx = minimal_legacy_tx(42);
         let batch0 = one_tx_entry_payload(&tx);
 
@@ -4583,7 +4567,7 @@ mod tests {
     }
 
     /// The FEC-set path stamps from the tx's own start, so an entry header that
-    /// arrived late in an earlier shred cannot hide the wait (Codex counterexample).
+    /// arrived late in an earlier shred cannot hide the wait.
     #[test]
     fn a_fec_set_stamp_ignores_a_late_header_only_shred() {
         let slot = 956;
@@ -5460,8 +5444,8 @@ mod tests {
 
         // A joined set is a COMPLETED set. It used to be credited only to
         // `cross_fec_results`, so `fec_set_successes / fec_sets_seen` reported
-        // this delivered transaction as an incomplete set — measured downstream
-        // as an 8-11 % "loss rate" against 100 % real transaction coverage.
+        // this delivered transaction as an incomplete set — measured on live
+        // traffic as an 8-11 % "loss rate" against 100 % real transaction coverage.
         let stats = &decoder.slot_decode_stats[&slot];
         assert_eq!(stats.cross_fec_results, 1, "the join happened");
         assert_eq!(
@@ -5619,9 +5603,9 @@ mod tests {
     /// `decoded_fec_sets` before its bytes were ever parsed, so nothing revisits
     /// it and it stays uncredited even though every transaction was delivered.
     ///
-    /// This is why the tile settles at ~1.7 % rather than 0 %. It is NOT loss —
-    /// transaction coverage over the same slots is 100.0 %. Closing it means
-    /// changing when a set is retired, which is a decode-path change on a
+    /// This is why the `fec_set_successes / fec_sets_seen` gap settles at ~1.7 % rather than
+    /// 0 %. It is NOT loss — transaction coverage over the same slots is 100.0 %. Closing it
+    /// means changing when a set is retired, which is a decode-path change on a
     /// latency-critical hot loop for a cosmetic gain; measured as not worth it.
     /// `fec_set_successes / fec_sets_seen` is "which parser won", not "did the
     /// set complete".
@@ -5669,8 +5653,7 @@ mod tests {
             (stats.fec_sets_seen, stats.fec_set_successes),
             (2, 1),
             "the retired set stays uncredited — the residual, and it is bookkeeping, \
-             not loss. If this ever reads (2, 2) the gap was closed; update the tile \
-             description and `atomic-arb-fec-sets-incomplete-is-not-loss`."
+             not loss. If this ever reads (2, 2) the gap was closed; update this test's doc."
         );
     }
 
@@ -5748,10 +5731,10 @@ mod tests {
     #[test]
     fn slot_prefix_early_out_skips_set0_completion_reparse() {
         // fec_set_index=0 keeps this set on the slot-wide prefix walk instead of
-        // the per-set `speculative_emitted` parser 015's early-out inspects — the
+        // the per-set `speculative_emitted` parser the per-set early-out inspects — the
         // slot-prefix walk claims fec_set_index=0 as soon as it starts making
         // progress, so `speculative_emitted` for this set stays empty and only
-        // the new `slot_prefix_emitted` early-out can fire here.
+        // the `slot_prefix_emitted` early-out can fire here.
         let slot = 976;
         let payload = entries_payload(&[minimal_legacy_tx(61), minimal_legacy_tx(62)]);
         let q = payload.len() / 4;
@@ -5813,7 +5796,7 @@ mod tests {
         // but at fec_set_index=0/4 (not 4/8) so the slot-wide prefix walk actually
         // covers set 0: when set 0 completes, the walk is sitting mid-`tx_b`
         // (`is_clean() == false`), which must force the fall-through to the full
-        // completion path rather than the new early-out.
+        // completion path rather than the slot-prefix early-out.
         let slot = 977;
         let tx_a = minimal_legacy_tx(81);
         let tx_b = minimal_legacy_tx(82);
@@ -6227,7 +6210,7 @@ mod tests {
         let (m_on, m_off) = (resync_metrics(&on), resync_metrics(&off));
         assert_eq!(
             m_on.txs_delivered_speculative, m_off.txs_delivered_speculative,
-            "the Alpenglow detector's series does not count resync"
+            "txs_delivered_speculative does not count resync"
         );
         assert_eq!(
             (m_on.txs_delivered_resync, m_off.txs_delivered_resync),
@@ -6524,8 +6507,8 @@ mod tests {
         assert!(chain_fail >= 2, "txs 51 and 52 both chain into the tail");
     }
 
-    /// Codex's case: 50,000 holes, each run one byte and never resolving. Live runs are capped and
-    /// found by index, so the work is linear; the version that scanned a Vec of runs per shred
+    /// Adversarial case: 50,000 holes, each run one byte and never resolving. Live runs are capped
+    /// and found by index, so the work is linear; the version that scanned a Vec of runs per shred
     /// made ~1.25e9 visits per pass here.
     #[test]
     fn resync_bounds_the_work_fifty_thousand_holes_can_ask_for() {
@@ -6595,7 +6578,7 @@ mod tests {
     /// resync anchors on it when a hole hides A's start. When the real B later lands in the same
     /// slot, its signature and bytes match what resync recorded; only its first byte does not.
     #[test]
-    fn resync_framing_audit_catches_a_signed_tx_embedded_in_anothers_data() {
+    fn resync_framing_audit_catches_a_signed_tx_embedded_in_another_txs_data() {
         let slot = 980;
         let b = signed_legacy_tx(71, 7);
         let a = signed_tx_with_data(70, 1, &b);
@@ -6688,10 +6671,10 @@ mod tests {
         };
         let in_order: Vec<u32> = (1..12).collect();
         assert_eq!(recorded(&in_order), (7, 0));
-        // Codex's order: taking over the run at 3 used to delete the survivor's lookup for 4.
-        let mut codex = vec![1, 3, 2, 4];
-        codex.extend(5..12);
-        assert_eq!(recorded(&codex), (7, 0));
+        // Regression order: taking over the run at 3 used to delete the survivor's lookup for 4.
+        let mut takeover_order = vec![1, 3, 2, 4];
+        takeover_order.extend(5..12);
+        assert_eq!(recorded(&takeover_order), (7, 0));
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         for _ in 0..100 {
             let mut order = in_order.clone();
@@ -6705,9 +6688,9 @@ mod tests {
         }
     }
 
-    /// Codex's case: behind a hole that never fills, an anchored run could still need every later
-    /// payload, so a long zero tail and the shreds of runs refused at the cap all stay wanted.
-    /// What the thread holds stays under its byte cap; what it turned away is counted.
+    /// Adversarial case: behind a hole that never fills, an anchored run could still need every
+    /// later payload, so a long zero tail and the shreds of runs refused at the cap all stay
+    /// wanted. What the thread holds stays under its byte cap; what it turned away is counted.
     #[test]
     fn resync_holds_no_more_than_its_cap_behind_a_hole_that_never_fills() {
         let slot = 991;
@@ -6740,9 +6723,9 @@ mod tests {
         );
     }
 
-    /// Codex's case: a coding-only set may name a `fec_set_index` past Agave's 32,768 data shreds a
-    /// slot yet inside the decoder's own bound, so Reed-Solomon rebuilds a data shred there.
-    /// Resync must refuse it before it sizes anything.
+    /// Adversarial case: a coding-only set may name a `fec_set_index` past Agave's 32,768 data
+    /// shreds a slot yet inside the decoder's own bound, so Reed-Solomon rebuilds a data shred
+    /// there. Resync must refuse it before it sizes anything.
     #[test]
     fn resync_refuses_a_rebuilt_shred_past_a_slots_real_maximum() {
         const SHARD_SIZE: usize = 1139;

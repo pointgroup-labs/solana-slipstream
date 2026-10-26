@@ -92,10 +92,10 @@ struct Stats {
     /// Events folded into `duplicate_delta_sum_us`. Incremented in the same arm
     /// as the sum so the mean is a ratio of two counts of the SAME event.
     ///
-    /// It used to be derived as `duplicate - earlier_but_lost`, two independently
-    /// loaded Relaxed atomics that `observe` bumps in separate steps — so a
-    /// concurrent inversion landing between the loads made the denominator
-    /// underflow to 0 and printed `dup_mean=0us` beside a non-zero sum.
+    /// Not derived as `duplicate - earlier_but_lost`: those are two independently
+    /// loaded Relaxed atomics that `observe` bumps in separate steps, so a
+    /// concurrent inversion landing between the loads would underflow the
+    /// denominator to 0 and print `dup_mean=0us` beside a non-zero sum.
     duplicate_delta_count: AtomicU64,
     duplicate_delta_max_us: AtomicU64,
     /// Slots rejected as implausible. Non-zero means a source is feeding garbage.
@@ -212,7 +212,7 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
     /// Without lead sampling. Use this when nothing reads the distribution.
     ///
     /// The rings are not free: they cost `SHARDS x sources x 2 x 1024 x 8` bytes
-    /// (5 MiB for a four-source shred race) and a `record_us` on every contested
+    /// (4 MiB for a four-source shred race) and a `record_us` on every contested
     /// observation. The shred race runs per *packet* — an order of magnitude
     /// hotter than the tx race — and exposes no drain, so it would pay both for
     /// samples nobody can read.
@@ -350,8 +350,9 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
                 let head_to_head = winner.src != source_id;
                 // Same signature from another block: seconds apart, not a race.
                 // Excluded from the lead samples so one re-inclusion cannot drag
-                // a µs-scale p99 into the seconds. (`duplicate_delta_max_us`
-                // below still has no such guard — see the review findings.)
+                // a µs-scale p99 into the seconds. (The duplicate-delta counters
+                // below have no such guard, so one cross-slot repeat can inflate
+                // `duplicate_delta_max_us` to seconds.)
                 let same_event = winner.slot == slot;
 
                 if !winner.contested && head_to_head {
@@ -449,12 +450,12 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
     /// Give the claim on `key` back, because this caller's send did not reach a
     /// subscriber. The next copy to arrive may then take it.
     ///
-    /// This is the inverse of the old `mark_delivered`, and the asymmetry matters:
-    /// marking success left every winner unclaimed for the duration of its own
-    /// send, which is exactly the window a competitor used to double-deliver.
-    /// Releasing failure keeps the recovery path — a win during a zero-receiver
-    /// window must not swallow the transaction — without ever leaving a delivered
-    /// copy unclaimed.
+    /// Claiming on the win and releasing on failure, rather than marking success
+    /// after the send, matters: marking success would leave every winner unclaimed
+    /// for the duration of its own send, exactly the window in which a competing
+    /// copy double-delivers. Releasing failure keeps the recovery path — a win
+    /// during a zero-receiver window must not swallow the transaction — without
+    /// ever leaving a delivered copy unclaimed.
     ///
     /// Returns false if the entry is gone (evicted); nothing to reopen.
     pub fn release_claim(&self, key: K) -> bool {
@@ -713,10 +714,9 @@ mod tests {
         );
     }
 
-    /// `dup_mean` used to divide the sum by `duplicate - earlier_but_lost`, two
-    /// independently loaded atomics. This pins the mean to a denominator counted
-    /// in the same arm as the sum, so a workload that is mostly inversions cannot
-    /// underflow it to zero.
+    /// Pins `dup_mean` to a denominator counted in the same arm as the sum, not
+    /// `duplicate - earlier_but_lost` (two independently loaded atomics), so a
+    /// workload that is mostly inversions cannot underflow it to zero.
     #[test]
     fn the_duplicate_mean_survives_a_workload_of_mostly_inversions() {
         let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new_tracking_leads(2, 32);

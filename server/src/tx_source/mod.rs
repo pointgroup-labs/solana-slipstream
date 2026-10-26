@@ -12,7 +12,8 @@
 //! source:
 //! - [`SRC_SLIPSTREAM`] — the aggregate shred pipeline's fixed race index 0.
 //! - [`TxSourceCtx`] — the shared handles every source needs.
-//! - [`forward`] — the "won the race → deliver" tail every source ends with.
+//! - [`TxSourceCtx::forward`] — the "won the race → deliver" tail every source
+//!   ends with.
 //! - [`unix_now_ns`] — the one clock all sources stamp arrivals with.
 //!
 //! Each concrete provider lives in its own submodule (e.g. [`shreder`]) and only
@@ -52,8 +53,8 @@ pub trait TxReadySource: Send + Sync {
     /// Stable, human-readable name for logs and the TX_RACE metrics column.
     fn name(&self) -> &str;
 
-    /// Connect, subscribe, and drain until the shared `exit` flag is set,
-    /// reconnecting on error. Returns only after exit is observed.
+    /// Connect, subscribe, and drain until `TxSourceCtx::shutdown` is cancelled,
+    /// reconnecting on error. Returns only after cancellation.
     async fn run(&self);
 }
 
@@ -61,11 +62,11 @@ pub trait TxReadySource: Send + Sync {
 /// transaction. Passed to each source at construction so providers don't each
 /// grow the same six constructor arguments.
 ///
-/// Cheap to clone: every field is an `Arc` or an `Arc`-backed broadcast sender.
+/// Cheap to clone: every field is `Arc`-backed.
 ///
 /// Generic over the sink so an embedder gets these sources verbatim — the server
-/// instantiates it with its own broadcast sink, a bot with whatever channel it
-/// already has.
+/// instantiates it with its own broadcast sink, another consumer with whatever
+/// channel it already has.
 pub struct TxSourceCtx<S: TxSink> {
     /// Filter, race and publish. The *same* seam `GrpcEmitter` publishes
     /// through, so both producers emit an identical `Transaction` by
@@ -74,7 +75,7 @@ pub struct TxSourceCtx<S: TxSink> {
     /// Shutdown signal; sources drain until it fires.
     ///
     /// A token rather than the process-wide `AtomicBool`: a flag can only be
-    /// *polled*, and polling inside a per-message `select!` both churned a
+    /// *polled*, and polling inside a per-message `select!` would churn a
     /// 100 ms timer per transaction and — behind a `biased` network arm — could
     /// never be reached on a busy stream. `cancelled()` is registered once and
     /// woken, so shutdown is observed immediately and costs nothing while idle.
@@ -96,10 +97,6 @@ impl<S: TxSink> TxSourceCtx<S> {
     /// Reduce a provider response to the common shape and hand it to the shared
     /// delivery seam. `account_keys` are the message's **static** keys (ALT keys
     /// are not resolved) — the same set the shred path emits.
-    ///
-    /// The old `bool` return is gone: its three meanings (filtered / lost the
-    /// race / no receivers) were documented, read by nobody, and impossible to
-    /// branch on correctly.
     pub fn forward<K: AccountKeys>(
         &self,
         src_id: usize,
@@ -128,13 +125,13 @@ pub fn unix_now_ns() -> u64 {
 /// Collect the enabled entries **once**.
 ///
 /// The race tracker's width is `1 + enabled.len()` and each source's `src_id` is
-/// `1 + its index here`, so both come from this one traversal. They used to come
-/// from two separate `filter(|s| s.enabled())` scans kept in step only by a
-/// comment; had they ever disagreed, `observe` would silently clamp the id and
-/// merge two sources into one stats bucket — wrong numbers, no error.
+/// `1 + its index here`, so both come from this one traversal. Two separate
+/// `filter(|s| s.enabled())` scans could disagree, and `observe` would then
+/// silently clamp the id and merge two sources into one stats bucket — wrong
+/// numbers, no error.
 ///
 /// Empty ⇒ no race: the caller leaves `tx_race = None` and the shred path
-/// delivers unraced, identical to the pre-tx-race behaviour.
+/// delivers unraced.
 pub fn enabled_tx_ready(config: &Config) -> Vec<&TxReadySourceConfig> {
     enabled_tx_ready_from(&config.tx_ready_sources)
 }
@@ -155,8 +152,9 @@ pub fn enabled_tx_ready_from(sources: &[TxReadySourceConfig]) -> Vec<&TxReadySou
 /// columns are stable across restarts: index 0 is the shred pipeline
 /// (`slipstream`), then all enabled entries in config order.
 ///
-/// `ctx` must be pre-built with the [`TxRaceTracker`](solana_slipstream_ingest::TxRaceTracker) sized to
-/// `1 + count_enabled_tx_ready(config)` — the two are created together in
+/// `ctx` must be pre-built with the
+/// [`TxRaceTracker`](solana_slipstream_ingest::TxRaceTracker) sized to
+/// `1 + enabled_tx_ready(config).len()` — the two are created together in
 /// `main`. Returns the boxed sources indexed `1..`; the shred pipeline holds
 /// index 0 separately.
 ///
@@ -226,11 +224,8 @@ pub fn build_tx_ready_sources<S: TxSink>(
 /// ordinal (`shreder-0`, `shreder-1`, …) only when several *unnamed* entries of
 /// the same kind would otherwise collide.
 ///
-/// Indexed, not pointer-identified. The previous version located the entry with
-/// `std::ptr::eq` over a rebuilt Vec and fell back to `0` on a miss — correct
-/// only while the entry was borrowed out of the very list it re-scanned, and
-/// silently collapsing every unnamed source onto `shreder-0` the moment it was
-/// not.
+/// Indexed, not pointer-identified, so names stay distinct however the slice
+/// was built.
 fn source_name(enabled: &[&TxReadySourceConfig], idx: usize) -> String {
     let entry = enabled[idx];
     if let Some(name) = entry.name() {
@@ -313,7 +308,7 @@ mod tests {
         }
     }
 
-    /// The tracker width and the assigned race indices now come from one
+    /// The tracker width and the assigned race indices come from one
     /// traversal. If they ever disagreed, `observe` would silently clamp the id
     /// and two sources would merge into one stats bucket — wrong numbers, no
     /// error. Pin them together.

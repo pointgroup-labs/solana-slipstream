@@ -4,16 +4,17 @@
 //! into the gate. That pins the arithmetic and nothing else: the two arms never
 //! contest the same transaction, and the parsers never see a mainnet body. This
 //! module closes that gap using the shred fixtures already committed under
-//! `bench/fixtures/` — the same ones `decoder/tests/plan_018_real_data_invariant.rs`
+//! `bench/fixtures/` — the same ones `decoder/tests/real_data_invariant.rs`
 //! guards the decoder with.
 //!
 //! # Why this can be done offline at all
 //!
 //! A `DecodedTransaction`'s `data` is one complete bincode-serialized
-//! `VersionedTransaction` — byte-for-byte what a tx-ready provider streams as
-//! `binary_transaction`. [`both_arms_agree_on_every_real_transaction`] asserts
-//! exactly that over the whole corpus, and it is what lets the tx-ready arm
-//! below be synthesised from the shred arm's own output rather than mocked.
+//! `VersionedTransaction` — byte-for-byte the transaction body a tx-ready
+//! provider streams (`EncodedTx.body` on the shreder wire).
+//! [`both_arms_agree_on_every_real_transaction`] asserts exactly that over the
+//! whole corpus, and it is what lets the tx-ready arm below be synthesised from
+//! the shred arm's own output rather than mocked.
 //!
 //! So the two arms here are not approximations:
 //! - **src0** is what `GrpcEmitter::emit` does — `DecodedKeys` over the decoded
@@ -200,9 +201,9 @@ fn deliver_as_tx_ready(ctx: &DeliveryCtx, r: &RealTx, at_ns: u64) -> bool {
 /// the shred path already emitted. If this fails, the two arms are racing
 /// different transactions and every number on the TX_RACE line is meaningless.
 ///
-/// This also pins the security fix: the published signature comes from the
-/// body, so a peer's separately-supplied `signatures` field cannot make
-/// `signature` and `data` disagree.
+/// It also pins that the published signature comes from the body, so a peer's
+/// separately-supplied `signatures` field cannot make `signature` and `data`
+/// disagree.
 #[test]
 fn both_arms_agree_on_every_real_transaction() {
     let corpus = real_transactions();
@@ -462,7 +463,7 @@ fn both_sources_win_some_contests_and_lose_others() {
         "the contest split degenerated: shred={expect_shred_wins} tx_ready={expect_tx_ready_wins} of {n}"
     );
 
-    // --- what the consumer actually received ---
+    // What the consumer actually received.
     let mut delivered: HashMap<Bytes, Arc<Transaction>> = HashMap::new();
     while let Ok(tx) = rx.try_recv() {
         assert!(
@@ -485,7 +486,7 @@ fn both_sources_win_some_contests_and_lose_others() {
         );
     }
 
-    // --- what the race reported ---
+    // What the race reported.
     let snap = race.snapshot();
     let shred = &snap.sources[SRC_SLIPSTREAM];
     let tx_ready = &snap.sources[SRC_TX_READY];

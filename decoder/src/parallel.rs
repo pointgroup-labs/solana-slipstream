@@ -64,7 +64,7 @@ impl Emitter for NoopEmitter {
 /// In-process emitter that forwards each `DecodeResult` to a closure — the
 /// zero-overhead delivery path for an embedded consumer. No proto encode, no
 /// broadcast, no gRPC: the worker calls the handler inline the instant a result
-/// is decoded. Drop-in alternative to a gRPC emitter when the bot shares the
+/// is decoded. Drop-in alternative to a gRPC emitter when the consumer shares the
 /// decoder's process.
 ///
 /// ```ignore
@@ -278,7 +278,7 @@ impl ParallelDecoder {
         for worker_id in 0..num_workers {
             let (work_sender, work_receiver) = bounded::<WorkerRequest>(input_buffer_size);
             let metrics_tx = metrics_sender.clone();
-            // take() so each worker owns exactly one emitter; the assert above
+            // drain(..1) so each worker owns exactly one emitter; the assert above
             // sized the vec so this never panics.
             let emitter = emitters
                 .drain(..1)
@@ -867,8 +867,8 @@ fn pin_worker_to_core(worker_id: usize) {
 /// the worst p99 1703µs→386µs.
 ///
 /// Applied per-thread rather than through systemd's process-wide
-/// `CPUSchedulingPolicy=`, because an embedding binary (the arbitrage bot) also
-/// runs dozens of async runtime threads that must not become real-time.
+/// `CPUSchedulingPolicy=`, because an embedding binary may also run dozens of
+/// async runtime threads that must not become real-time.
 ///
 /// Only safe while these threads block rather than spin — they park on
 /// `recvmmsg` and on the channel. Pair it with a busy-poll receiver and a low
@@ -964,7 +964,6 @@ mod tests {
         let batch = vec![Bytes::from(vec![0u8; 10]), Bytes::from(vec![0u8; 50])];
         decoder.dispatch(&batch);
 
-        // Give workers a moment to process
         std::thread::sleep(Duration::from_millis(50));
         decoder.shutdown();
     }
@@ -974,7 +973,6 @@ mod tests {
         let exit = Arc::new(AtomicBool::new(false));
         let mut decoder = ParallelDecoder::new_without_emit(2, 100, exit.clone());
 
-        // Send some invalid packets to generate metrics
         let batch = vec![Bytes::from(vec![0u8; 10])];
         decoder.dispatch(&batch);
         std::thread::sleep(Duration::from_millis(50));
@@ -1152,10 +1150,8 @@ mod tests {
         assert_eq!(drops, 5);
     }
 
-    /// A counting emitter so we can assert worker-direct emission works
-    /// end-to-end (packet in → DecodeResult out of the emitter).
     #[test]
-    fn test_emitter_receives_results() {
+    fn an_idle_worker_emits_nothing() {
         use std::sync::{Arc, Mutex};
 
         struct CountingEmitter {

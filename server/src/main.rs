@@ -1,4 +1,4 @@
-//! Transaction Streamer - Decodes Solana transactions from raw shreds.
+//! solana_slipstream: decodes Solana transactions from raw shreds.
 //!
 //! Receives raw shred packets via UDP from:
 //! - Bloxroute BDN gateway
@@ -10,13 +10,13 @@
 //!
 //! ```bash
 //! # Standard mode (BDN/passive UDP)
-//! slipstream --listen-addr 0.0.0.0:20000 --grpc-addr 0.0.0.0:50051
+//! solana_slipstream --listen-addr 0.0.0.0:20000 --grpc-addr 0.0.0.0:50051
 //!
 //! # With config file (supports multiple sources including Jito)
-//! slipstream -c config.toml
+//! solana_slipstream -c config.toml
 //!
 //! # Replay from pcap file
-//! slipstream --replay shreds.pcap
+//! solana_slipstream --replay shreds.pcap
 //! ```
 
 // System allocator fragments badly under the Arc<Transaction> + Bytes
@@ -37,8 +37,8 @@ mod listener {
 }
 mod listener_metrics {
     pub use solana_slipstream_ingest::listener_metrics::*;
-    // Moved down into the decoder (the emitters that record into it live
-    // there); named explicitly so the glob above still covers this path.
+    // Defined in the decoder, where the emitters that record into it live; the
+    // glob above does not reach it, so it is named explicitly.
     pub use solana_slipstream_ingest::LatencyTracker;
 }
 mod replay;
@@ -104,7 +104,7 @@ use crate::{
 };
 
 #[derive(Parser, Debug)]
-#[command(name = "slipstream")]
+#[command(name = "solana_slipstream")]
 #[command(about = "Decode Solana shreds into transaction stream")]
 struct Args {
     /// UDP address for shreds from
@@ -179,8 +179,9 @@ struct Args {
     #[arg(long, default_value = "5")]
     profile_secs: u64,
 
-    /// AF_XDP ingest: bind this interface instead of the UDP listener. Requires
-    /// an XDP program + RSS steering set up out-of-band — see docs/latency-tuning.md.
+    /// AF_XDP ingest: bind this interface instead of the UDP listener. Attaches the
+    /// embedded XDP program itself; steering the shred ports onto the bound queues
+    /// (RSS / `ethtool -N`) is still out-of-band — see docs/latency-tuning.md.
     #[cfg(all(target_os = "linux", feature = "afxdp"))]
     #[arg(long)]
     afxdp_iface: Option<String>,
@@ -379,12 +380,12 @@ fn main() -> anyhow::Result<()> {
     // same program id observable without a client attached. Held for the whole
     // process: its `RegistrationGuard` unregisters on drop, so it must outlive
     // run_main_loop (same lifetime discipline as `_jito_rt`). Empty list ⇒ no
-    // guard ⇒ the shred path is gated solely by live subscribers, as before.
+    // guard ⇒ the shred path is gated solely by live subscribers.
     //
     // Resolved ONCE here, for both racing arms: the shred path gates on the
     // decoded keys while a tx-ready source sends the base58 strings to its
-    // provider. A malformed key now fails startup instead of being dropped from
-    // one view and kept in the other.
+    // provider. A malformed key fails startup instead of being dropped from one
+    // view and kept in the other.
     let accounts = config.resolve_account_include()?;
     // Race admission is scoped to the configured set and to nothing else — see
     // `FilterRegistry::in_race_scope`. Independent of the subscriber union.
@@ -418,13 +419,13 @@ fn main() -> anyhow::Result<()> {
     // Transaction-level race across every enabled tx-ready source. The race has
     // one slot per competitor: src0 = the slipstream shred pipeline, then one
     // slot per configured source (assigned by `build_tx_ready_sources`).
-    // `slot_retention` = 64 covers cross-source slot skew so a late loser is
-    // still recognized as a duplicate, not a fresh win.
+    // Retention is `Config::race_slot_retention` (never below
+    // `decoder.slot_lookback`, floor 64), which covers cross-source slot skew so
+    // a late loser is still recognized as a duplicate, not a fresh win.
     //
     // With zero enabled tx-ready sources there is no race (`tx_race = None`) and
-    // the shred path delivers unraced — identical to the pre-tx-race behavior. A
-    // single `[[shreder]]` yields `TxRaceTracker::new(2, 64)`, byte-for-byte the
-    // previous single-shreder wiring.
+    // the shred path delivers unraced. One enabled `[[tx_ready_sources]]` entry
+    // yields a race of width 2.
     //
     // The tracker must be sized before the sources are built (they clone a ctx
     // holding it), so its width comes from the same enabled-source count the
@@ -432,11 +433,6 @@ fn main() -> anyhow::Result<()> {
     // shred pipeline.
     let enabled_sources = enabled_tx_ready(&config);
     let tx_race = (!enabled_sources.is_empty()).then(|| {
-        // Never below the decoder's emission window: a transaction recovered
-        // from a slot older than the race retention finds its entry evicted,
-        // gates as First, and is delivered a second time on top of the
-        // tx-ready arm's earlier copy. `slot_lookback` is operator-settable to
-        // 512 against what used to be a hardcoded 64 — a margin held by luck.
         let retention = config.race_slot_retention();
         Arc::new(TxRaceTracker::new(1 + enabled_sources.len(), retention))
     });
@@ -583,9 +579,9 @@ fn main() -> anyhow::Result<()> {
             );
         }
         // Two workers, not one-per-core. `Runtime::new()` spawns a worker per
-        // core for a handful of gRPC client streams; on this 47-core box that is
-        // 47 unpinned threads landing on the cores the listeners and decoder
-        // workers claimed via `sched_setaffinity`. Same pattern as
+        // core for a handful of gRPC client streams; on a 47-core production
+        // host that is 47 unpinned threads landing on the cores the listeners
+        // and decoder workers claimed via `sched_setaffinity`. Same pattern as
         // `server::spawn_grpc_server`.
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -1039,7 +1035,7 @@ fn run_loopback_bench(pcap_path: &str, rate_pps: u64, num_workers: usize) -> any
 /// no channel, no gRPC, no emit. Single-threaded. Feed to `cargo flamegraph`:
 ///
 /// ```bash
-/// cargo flamegraph --bin solana_slipstream -- --profile-decoder tmp/shreds1.pcap --profile-secs 5
+/// cargo flamegraph --bin solana_slipstream -- --profile-decoder shreds.pcap --profile-secs 5
 /// ```
 ///
 /// The decoder resets every full pcap pass so slot-lookback eviction doesn't
@@ -1112,7 +1108,7 @@ fn run_profile_decoder(pcap_path: &str, secs: u64) -> anyhow::Result<()> {
 ///
 /// Unlike `bench --pcap`, this exercises real NIC ingress — DMA, softirq,
 /// kernel UDP stack, socket buffer — which loopback removes entirely. Use it
-/// on the production Linux host (ideally with core isolation applied — see
+/// on the target Linux host (ideally with core isolation applied — see
 /// docs/latency-tuning.md) to get the real-hardware latency number.
 ///
 /// Latency is collected in two-second windows via `collect_metrics` (which
@@ -1180,8 +1176,9 @@ fn run_bench_live(bind_addr: &str, duration_secs: u64, num_workers: usize) -> an
     )?;
 
     // Run for the requested duration, draining latency every 2s so the
-    // per-worker rings (capped at 4096 samples) don't overflow on a high-tx
-    // slot. The samples accumulate into one vector for the final report.
+    // per-worker rings (65,536 samples by default, `SLIPSTREAM_LATENCY_RING`)
+    // don't overflow on a high-tx slot. The samples accumulate into one vector
+    // for the final report.
     let start = Instant::now();
     let drain_interval = Duration::from_secs(2);
     let mut all_latency: Vec<u64> = Vec::new();
@@ -1550,9 +1547,7 @@ fn report_metrics(
                 sources.push(' ');
             }
             // `mm_head`/`mm_tail`/`mm_len` bisect a mismatch into the region
-            // that actually differs. They have been collected since 139b141 and
-            // printed nowhere, which left the ~55 % duplicate-mismatch rate on
-            // this deployment permanently unexplained.
+            // that differs (head half, tail half, or length).
             let _ = write!(
                 sources,
                 "src{}({}) first={} uncontested={} dup={} mismatch={} \
@@ -1708,7 +1703,7 @@ fn print_banner() {
     println!(
         r#"
 ╔═══════════════════════════════════════════════════════════════╗
-║                    TX_STREAMER                                ║
+║                    SLIPSTREAM                                 ║
 ║              RAW Shreds → Transactions                        ║
 ╚═══════════════════════════════════════════════════════════════╝
 "#

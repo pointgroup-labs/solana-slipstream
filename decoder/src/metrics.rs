@@ -55,9 +55,8 @@ pub struct ShredMetrics {
     /// detect it and folds it into the reconstruction of every other position in
     /// the set. Agave refuses these outright. We do not, only because this
     /// crate's engine fixtures depend on the padding — so this counter is what
-    /// decides whether the refusal is free (reads 0, refuse it) or whether the
-    /// padding is load-bearing on real traffic (does not, and then this is a
-    /// silent corruption to fix ahead of any test rewrite). See
+    /// says whether refusing is free (0 on live traffic) or whether the padding
+    /// is load-bearing on real traffic and silently corrupting recovery. See
     /// `FecSet::add_data_shred`.
     pub short_shreds_padded: u64,
     pub old_slots_skipped: u64,
@@ -71,8 +70,7 @@ pub struct ShredMetrics {
     /// Per-slot decode stats retired by cleanup before the consumer drained
     /// them. Non-zero means the reporter's tick is wider than the drain window
     /// (`slot_lookback - STATS_SETTLE_SLOTS`) and its slot counts are a SAMPLE,
-    /// not a census — which is exactly how a flat ~82 % "coverage" was read as
-    /// one slot in six being lost.
+    /// not a census: a flat ~82 % "coverage" is the signature of this.
     pub slot_stats_evicted_unread: u64,
     pub slot_decode_attempts: u64,
     pub slot_decode_missing_shreds: u64,
@@ -106,20 +104,18 @@ pub struct ShredMetrics {
     /// Slot-prefix walks that stopped on an unparseable stream; everything after the point
     /// waits for the FEC-set, join or full-slot paths.
     pub prefix_walks_died: u64,
-    /// `extract_transactions_best_effort` returned early due to a parse error
+    /// `extract_transactions_with_offsets` returned early due to a parse error
     /// mid-entry-stream but had already produced ≥1 transaction. These are the
     /// FEC sets where cross-FEC-set entry joining *could* recover the tail tx.
     pub fec_set_decode_truncations: u64,
-    /// `extract_transactions_best_effort` could not even read a valid header at
+    /// `extract_transactions_with_offsets` could not even read a valid header at
     /// offset 0 (no transactions extracted). Indicates either a FEC set whose
     /// payload starts mid-stream, or a missing data shred that left a hole. Not
     /// a candidate for cross-FEC-set joining — structural.
     pub fec_set_decode_unparseable: u64,
-    /// Times the legacy full-slot decode path successfully emitted transactions.
-    /// On modern (Merkle) shreds each FEC set is its own bincode `Vec<Entry>` blob,
-    /// so the full-slot path only ever sees the first set's entries and the rest
-    /// are silently dropped. Any non-zero value in production is a red flag — the
-    /// FEC-set path should be doing all the real work.
+    /// Successful full-slot parses (`try_decode_slot`, which reads every `Vec<Entry>` chunk). The
+    /// path runs only for slots no FEC-set decode succeeded on; counted even when a faster path
+    /// already delivered every tx.
     pub legacy_full_slot_decodes: u64,
     /// Cross-FEC-set joins attempted (predecessor truncated → successor unparseable).
     pub cross_fec_joins_attempted: u64,
@@ -144,8 +140,8 @@ pub struct ShredMetrics {
     /// FEC sets decoded after Reed-Solomon filled ≥1 position (set-level view;
     /// per-tx dependence lives in txs_*_recovery).
     pub fec_sets_decoded_with_recovery: u64,
-    // Shadow hole resync (`ShredDecoder::set_resync_shadow`). Emits nothing, so none of these
-    // feeds `txs_delivered_*`: `txs_delivered_speculative` keeps meaning the ordered walks. All
+    // Hole resync (`ShredDecoder::set_resync_shadow` / `set_resync`). None of these feeds the
+    // ordered `txs_delivered_*` split; resync deliveries count only in `txs_delivered_resync`. All
     // but `resync_events_dropped` are counted on the resync thread and read through its handle.
     /// Events the worker could not hand the resync thread: its queue was full. Never waited on.
     pub resync_events_dropped: u64,

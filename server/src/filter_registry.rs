@@ -157,10 +157,10 @@ impl FilterRegistry {
     }
 
     /// Install the operator's configured account set as the race scope. Called
-    /// once from `main` with [`ResolvedAccounts::decoded`]; no subscriber can
+    /// once from `main` with [`ResolvedAccounts::race_scope`]; no subscriber can
     /// widen or narrow it.
     ///
-    /// [`ResolvedAccounts::decoded`]: crate::config::ResolvedAccounts::decoded
+    /// [`ResolvedAccounts::race_scope`]: crate::config::ResolvedAccounts::race_scope
     pub fn set_race_scope(&self, accounts: HashSet<[u8; 32]>) {
         self.race_scope.store(Arc::new(RaceScope::Set(accounts)));
     }

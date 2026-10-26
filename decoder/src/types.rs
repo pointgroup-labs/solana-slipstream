@@ -224,7 +224,7 @@ impl DecodeResult {
 /// blobs so the consumer deserializes once, avoiding a parse-and-reserialize
 /// round-trip.
 #[derive(Debug)]
-#[allow(dead_code)] // Used by bot crate through lib.rs, not by the binary
+#[allow(dead_code)] // Library API; the server binary does not use it
 pub struct RawDecodeResult {
     pub slot: Slot,
     pub entry_data: Bytes,

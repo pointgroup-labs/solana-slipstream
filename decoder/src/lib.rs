@@ -1,8 +1,8 @@
 //! solana-slipstream-decoder — shred reassembly, FEC, and transaction decoding.
 //!
 //! Invariant: this crate MUST NOT depend on solana-slipstream-proto, tonic,
-//! tonic-prost, prost, reqwest, socket2, or libc. Network I/O and proto
-//! conversion live bin-side.
+//! tonic-prost, prost, reqwest, or socket2 (libc only on Linux, for thread
+//! affinity and SCHED_FIFO). Network I/O and proto conversion live bin-side.
 
 use bytes::Bytes;
 

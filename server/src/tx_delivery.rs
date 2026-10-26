@@ -2,8 +2,7 @@
 //!
 //! Two producers reach subscribers: the shred-decode pipeline
 //! (`GrpcEmitter::emit`) and every tx-ready source (`TxSourceCtx::forward`).
-//! They used to construct the proto separately, each with a comment asserting
-//! the other matched. This module is that assertion made structural — a field
+//! Building the proto here, once, makes their agreement structural — a field
 //! added here appears on both paths or on neither.
 //!
 //! # Gate order
@@ -16,9 +15,9 @@
 //!
 //! Whichever producer wins, this field carries **the moment this server first
 //! observed the transaction** in Unix-epoch ns. On the shred path that is the
-//! kernel `SO_TIMESTAMPNS` stamp propagated through the decoder — byte-identical
-//! to the pre-race behaviour. On a tx-ready path it is the stamp taken when the
-//! provider's message was handled, because no shred was involved at all.
+//! kernel `SO_TIMESTAMPNS` stamp propagated through the decoder. On a tx-ready
+//! path it is the stamp taken when the provider's message was handled, because
+//! no shred was involved at all.
 
 use std::sync::Arc;
 
@@ -96,7 +95,7 @@ impl AccountKeys for DecodedKeys<'_> {
 /// shared rather than reimplemented per consumer.
 ///
 /// Extracting this is what makes [`TxDelivery`] and every tx-ready source
-/// reusable outside this binary. Without it a downstream consumer had to
+/// reusable outside this binary. Without it a downstream consumer would have to
 /// reimplement the provider gRPC client — reconnect, backoff, the
 /// firehose-sentinel filter, shutdown, the body-parsing rules — and every one of
 /// those is a place the two copies drift apart while both look healthy.
@@ -136,7 +135,7 @@ pub trait TxSink: Send + Sync + 'static {
 pub struct TxDelivery<S: TxSink> {
     pub sink: Arc<S>,
     /// `None` disables the race entirely (no tx-ready source configured); the
-    /// shred path then delivers every transaction, exactly as before the feature.
+    /// shred path then delivers every transaction unraced.
     pub tx_race: Option<Arc<TxRaceTracker>>,
 }
 
@@ -316,8 +315,7 @@ mod tests {
         )
     }
 
-    /// Both producers must put the same bytes in the same fields. This pins the
-    /// contract that used to live in two prose comments.
+    /// Both producers must put the same bytes in the same fields.
     #[test]
     fn both_paths_build_an_identical_transaction() {
         let race = Arc::new(TxRaceTracker::new(2, 32));
@@ -422,8 +420,8 @@ mod tests {
 
     /// An embedder's sink: no `FilterRegistry`, no broadcast channel, no
     /// `ServerMetrics`. It admits everything, races everything (the default
-    /// [`TxSink::in_race_scope`]) and pushes winners onto its own buffer — the
-    /// shape a bot embedding this crate actually has.
+    /// [`TxSink::in_race_scope`]) and pushes winners onto its own buffer, as an
+    /// embedder's would.
     ///
     /// `accept` models the one thing the claim protocol turns on: whether the
     /// publish reached anybody.
@@ -469,7 +467,7 @@ mod tests {
         }
     }
 
-    /// The point of the refactor: a sink that is **not** the server's gets the
+    /// The point of the `TxSink` seam: a sink that is **not** the server's gets the
     /// identical race and claim protocol, with no server type in sight. If this
     /// ever needs a `FilterRegistry` or a `broadcast::Sender` to compile, the
     /// seam has re-welded itself to the server and an embedder is back to

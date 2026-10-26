@@ -327,7 +327,6 @@ impl JitoHeartbeat {
         })
     }
 
-    /// Run the heartbeat loop.
     async fn heartbeat_loop(
         &self,
         client: &mut ShredstreamClient<InterceptedService<Channel, BearerInterceptor>>,
