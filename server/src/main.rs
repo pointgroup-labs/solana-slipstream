@@ -579,8 +579,8 @@ fn main() -> anyhow::Result<()> {
             );
         }
         // Two workers, not one-per-core. `Runtime::new()` spawns a worker per
-        // core for a handful of gRPC client streams; on a 47-core production
-        // host that is 47 unpinned threads landing on the cores the listeners
+        // core for a handful of gRPC client streams; on a many-core host that
+        // is dozens of unpinned threads landing on the cores the listeners
         // and decoder workers claimed via `sched_setaffinity`. Same pattern as
         // `server::spawn_grpc_server`.
         let rt = tokio::runtime::Builder::new_multi_thread()

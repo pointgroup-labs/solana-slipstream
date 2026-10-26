@@ -11,8 +11,8 @@
 //!   1. `bench/fixtures/*.bin` — vendored fixtures (always present in-tree).
 //!      `shreds_fec_complete.bin` carries complete FEC sets so the test always
 //!      has committed signal; the 100-shred fixtures exercise both loaders.
-//!   2. `tmp/shreds*.pcap` — 165K-datagram real-world captures (only present
-//!      on developer machines). Extra signal — when present.
+//!   2. `tmp/shreds*.pcap` — optional local captures, not committed. Extra
+//!      signal when present.
 //!
 //! Fails loudly if no complete FEC set is found in any committed corpus (a
 //! vendored complete-set fixture must exist), and if *any* set's parity mismatches.
@@ -48,8 +48,8 @@ fn load_len_prefixed(path: &PathBuf) -> Option<Vec<Bytes>> {
 
 /// Minimal pcap reader: walks records, parses Ethernet/SLL/SLL2 link layer,
 /// IPv4 header, UDP header, returns UDP payloads. Assumes captures are
-/// unfragmented (true for tmp/shreds1.pcap; reassembly logic lives in
-/// server::replay and isn't needed for this corpus).
+/// unfragmented (shred datagrams fit one MTU; reassembly logic lives in
+/// server::replay).
 fn load_pcap(path: &PathBuf) -> Option<Vec<Bytes>> {
     let mut cap = pcap::Capture::from_file(path).ok()?;
     let mut out = Vec::new();

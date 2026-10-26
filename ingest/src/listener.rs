@@ -811,8 +811,8 @@ fn route_batch(
 /// again at `thread_id` 0, so the head of the core list collects one thread from
 /// every listener while the tail only gets threads from the widest ones.
 ///
-/// Measured on a host racing 8 shred sources over 4 cores — thread counts
-/// 4/4/4/4/2/2/2/1 — cores held 8, 7, 4 and 4 listener threads, and their
+/// Measured with listener thread counts 4/4/4/4/2/2/2/1 over 4 cores: the
+/// cores held 8, 7, 4 and 4 listener threads, and their
 /// scheduler wait share tracked that exactly: 68.9%, 59.1%, 11.0%, 4.3%. The
 /// busiest source's first thread sits on the most contended core, so the skew
 /// lands hardest on the feed that wins the most races.
@@ -900,8 +900,7 @@ mod tests {
     #[test]
     fn listener_threads_spread_evenly_whatever_the_per_source_thread_counts() {
         let cores = [44, 45, 46, 47];
-        // A measured deployment shape: eight racing shred sources, four of them
-        // 4-wide and the rest narrower.
+        // Mixed listener widths, the shape that exposed the skew.
         let sources = [4, 4, 4, 4, 2, 2, 2, 1];
 
         // Keying on each listener's own thread_id restarts at 0 per source, so

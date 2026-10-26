@@ -11,7 +11,7 @@ Size distribution in the source files:
 - 1203 bytes — data shreds
 - 23 bytes — heartbeat/sentinel packets
 
-`shreds_100.bin` contains a mix of all three. The first ~50 packets are data shreds; coding shreds appear toward the end.
+Neither 100-packet extract contains a sentinel: `shreds_100.bin` holds 58 data and 42 coding shreds, `shreds_data_complete_100.bin` 48 data and 52 coding, interleaved in arrival order.
 
 `shreds_fec_complete.bin` is the data + coding shreds of the first 3 *complete* FEC sets (all data and all coding shreds for a `(slot, fec_set_index)`) found in a captured mainnet pcap. Unlike the 100-shred fixtures it contains complete sets, so `decoder/tests/wire_compat.rs` can verify Reed-Solomon wire-parity on a clean checkout with no external pcap. Same len-prefixed format.
 

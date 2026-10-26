@@ -191,5 +191,5 @@ broadcast_buffer_size = 10000
 # A second endpoint is another [[tx_ready_sources]] block:
 # [[tx_ready_sources]]
 # type = "shreder"
-# name = "shreder-ams"
-# endpoint = "https://ams.binary.shreder.xyz:9991"
+# name = "shreder-backup"
+# endpoint = "https://<your-second-shreder-endpoint>:9991"

@@ -195,8 +195,8 @@ fn load_real_shreds() -> Vec<Bytes> {
 }
 
 // `extract_slot` on real captured shreds rather than the synth header. Only
-// shred-sized packets (>= 88 bytes) are kept; 23-byte sentinels in the fixture
-// would all return None and skew the comparison.
+// shred-sized packets (>= 88 bytes) are kept, so a fixture carrying the source
+// files' 23-byte sentinels could not skew the comparison.
 fn bench_extract_slot_real(c: &mut Criterion) {
     let shreds: Vec<Bytes> = load_real_shreds()
         .into_iter()

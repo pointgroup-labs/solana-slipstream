@@ -674,7 +674,7 @@ mod tests {
         );
     }
 
-    // Encoded by the previous schema, which ran against the live service.
+    // Reference encodings from the client that ran against the live service.
     const FIREHOSE_SUBSCRIPTION_HEX: &str = "1a3c0a0a736c697073747265616d122e222c4a454b4e566e6b626f336a6d61356e524542424a43446f584656654b6b4435365633784b7276526d57784647";
     const SCOPED_SUBSCRIPTION_HEX: &str = "1a6a0a0a736c697073747265616d125c1a2c3637356b5058394d48546a53327a7431716672314e5948757a654c5866514d394832347746535574314d70381a2c43414d4d437a6f35594c387734564646384b5648724b323247475573703556546157376772724b677257714b";
     // Also carries a matched-filter name and a 64-byte signature list, which this

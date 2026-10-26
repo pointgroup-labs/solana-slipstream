@@ -306,9 +306,9 @@ The M2 Max numbers above are per-stage CPU cost. These were captured on a real
 deployment and are the ones to reason about.
 
 **Environment (July 2026).** AMD EPYC 9474F (48 core, `avx2` + `gfni`, so the GFNI Galois
-path — not the NEON one the M2 Max exercises), Ubuntu, 377 GB. The host also ran
-a non-voting `agave-validator` and a downstream consumer, so it is a contended host,
-not a bench rig.
+path — not the NEON one the M2 Max exercises), Ubuntu. The host was shared with a
+validator and other latency-sensitive services, so it is a contended host, not a
+bench rig.
 
 **Method.** Shreds captured with `tcpdump` straight off a live mainnet feed
 (200,000 datagrams, 0 kernel drops) — a passive `AF_PACKET` tap, which copies
@@ -331,8 +331,8 @@ speculative-emit allocation removal) are measured only on the M2 Max, and bring 
 cumulative figure to −42.5% CPU / ×1.74 there.
 
 **Delivery latency** — real NIC ingress, 3 interleaved rounds per arm, `dropped=0`
-throughout. Cores 40–47 were made exclusive with a systemd `AllowedCPUs=` cpuset
-on the co-tenant validator before pinning:
+throughout. Eight cores were made exclusive with a systemd `AllowedCPUs=` cpuset
+on the co-tenants before pinning:
 
 | | p50 | p99 | p99 worst |
 |---|---|---|---|

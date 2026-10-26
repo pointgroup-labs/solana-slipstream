@@ -108,7 +108,8 @@ in the process list.
 
 > **Exposure:** gRPC binds `0.0.0.0:50051` and authentication is off until you set
 > `auth_token`. Set `tls_cert_path` and `tls_key_path` before sending a token over an
-> untrusted network.
+> untrusted network. Shreds are not authenticated either: firewall each listener port to
+> your providers' source addresses (see [SECURITY.md](SECURITY.md#trust-model)).
 
 ## Requirements per source
 
@@ -324,6 +325,8 @@ Third-party components keep their own licenses:
   [jito-labs/shredstream-proxy](https://github.com/jito-labs/shredstream-proxy).
 - Building with `--features afxdp` links [xdpilone](https://crates.io/crates/xdpilone)
   (EUPL-1.2).
+- `proto/protos/shreder_binary.proto` is an independently written schema for
+  interoperating with the shreder.xyz service; Shreder's own proto files are not included.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for
 inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed

@@ -80,9 +80,9 @@ static PORT_TABLE: Array<u8> = Array::with_max_entries(65536, 0);
 /// Inner IPv4 destinations to divert, for tunnelled traffic only.
 ///
 /// A tunnel carries everything its peer sends, so the port alone is too blunt a
-/// key there: the DoubleZero tunnel carries three multicast groups on the same
-/// port, of which one wins 43% of the first-arrival races and the other two win
-/// under 3% between them. Diverting by port would take all three and collapse
+/// key there: the DoubleZero tunnel carries several multicast groups on the same
+/// port, and their first-arrival win rates differ by an order of magnitude.
+/// Diverting by port would take every group and collapse
 /// them into one source, losing the per-group attribution that showed which is
 /// worth taking in the first place.
 ///

@@ -918,8 +918,8 @@ mod tests {
 
             [[tx_ready_sources]]
             type = "shreder"
-            name = "shreder-ams"
-            endpoint = "http://ams.binary.shreder.xyz:9991"
+            name = "shreder-backup"
+            endpoint = "http://backup.shreder.example:9991"
             enabled = false
         "#;
 
@@ -927,7 +927,7 @@ mod tests {
         assert_eq!(config.tx_ready_sources.len(), 2);
         assert_eq!(config.tx_ready_sources[0].name(), Some("shreder-fra"));
         assert!(config.tx_ready_sources[0].enabled());
-        assert_eq!(config.tx_ready_sources[1].name(), Some("shreder-ams"));
+        assert_eq!(config.tx_ready_sources[1].name(), Some("shreder-backup"));
         assert!(!config.tx_ready_sources[1].enabled());
 
         // Only enabled entries take a race slot: here 1, so the race would be

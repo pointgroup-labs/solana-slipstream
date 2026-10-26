@@ -13,8 +13,8 @@
 //!
 //! - Coverage. An external mirror can only replay one transport. This sees every
 //!   configured source, so the validator gets whichever won each shred — on that
-//!   host the external mirror carried no Helius shreds at all, and Helius took 48%
-//!   of first arrivals.
+//!   host the external mirror missed every shred from the feed that took 48% of
+//!   first arrivals.
 //! - Volume. The race filter has already collapsed the sources, so this sends
 //!   each shred once: 4.2k pps against the external mirror's 34.8k pps of
 //!   overlapping copies, which the validator's own dedup then had to hash.

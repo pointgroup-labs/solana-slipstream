@@ -3721,7 +3721,7 @@ pub enum ParsedShredHeader {
 
 /// Allocation-free header parse and classification. Returns `None` for
 /// undersized packets, unknown variants, or sanity-check failures. Does no
-/// merkle/signature validation — that's part of the FEC recovery path.
+/// Merkle-proof or leader-signature validation: the decoder trusts its sources.
 pub fn parse_shred_header(packet: &[u8]) -> Option<ParsedShredHeader> {
     if packet.len() < SIZE_OF_DATA_SHRED_HEADERS {
         return None;
