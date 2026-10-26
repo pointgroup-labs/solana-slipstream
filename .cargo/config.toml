@@ -4,6 +4,6 @@
 # realistic deployment target. Avoiding `target-cpu=native` keeps CI artifacts
 # bit-identical across build hosts and prevents SIGILL on older deploy targets.
 # macOS aarch64 dev builds are intentionally untouched — Apple Silicon's
-# default tuning already emits NEON, which is what Sia's RS path uses.
+# default tuning already emits NEON, which the in-tree Reed-Solomon crate uses.
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "target-cpu=x86-64-v3"]

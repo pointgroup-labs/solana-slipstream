@@ -10,15 +10,15 @@
 #   A = the shreder tx-ready source ENABLED
 #   B = the identical config with `enabled = false`
 #
-# Runs A/B/A/B... INTERLEAVED, not A-then-B. This feed's latency drifts with slot
-# load and time of day, so only matched interleaved windows are trustworthy: a
-# single A-then-B on this box has produced false 30% "wins" that were pure load
-# drift. Do not trust one pair. Same discipline as ab-speculative.sh.
+# Runs A/B/A/B... INTERLEAVED, not A-then-B. Feed latency drifts with slot load
+# and time of day, so only matched interleaved windows are trustworthy: a single
+# A-then-B run has produced false 30% "wins" that were pure load drift. Do not
+# trust one pair. Same discipline as ab-speculative.sh.
 #
 # TWO DELIBERATE DIFFERENCES FROM ab-speculative.sh:
 #
 #   1. This drives the SERVER with a config file, not `bench --bind`.
-#      BENCHMARKS.md:315-317 is explicit that `bench --bind` hardcodes
+#      BENCHMARKS.md ("Production hardware") notes that `bench --bind` hardcodes
 #      batch_size: 32 and reports ~100us of pure pooling artifact. The
 #      production latency table was taken with the server, and the tx race only
 #      exists on the server path anyway — `bench` has no gRPC and no tx-ready
@@ -27,48 +27,47 @@
 #      questions (above). A p50 delta with no corresponding change in TX_RACE is
 #      not evidence about the race.
 #
-# PRECONDITIONS on the box:
-#   1. Build the current binary:  make remote-build && make remote-fetch-bin
-#      (or run this script on the build server itself).
+# Preconditions:
+#   1. Build the binary:  cargo build --release --locked
+#      (a binary from `make remote-fetch-bin` is at BIN=./target/remote/solana_slipstream).
 #   2. Shreds must be flowing to the configured bind address for the whole run.
+#      If another process owns that port, free it with STOP_CMD.
 #   3. Both configs must be IDENTICAL except for the one `enabled` line — same
 #      binary, same account_include, same bind address, same duration. Use
 #      CONFIG_A/CONFIG_B, or let the script derive B from A (default).
-#   4. The co-located agave-validator is never touched by this script.
-#
 set -euo pipefail
 
 usage() {
-  sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
   cat <<'EOF'
 
 Usage: ./scripts/ab-txrace.sh [--help]
 
 Environment:
   BIN=./target/release/solana_slipstream   binary under test
-  CONFIG_A=./tx-race.toml                  arm A: shreder enabled
+  CONFIG_A=./config.toml                   arm A: shreder enabled
   CONFIG_B=<derived from A>                arm B: same file, enabled = false
   DUR=90                                   seconds per window (>=60)
   ROUNDS=4                                 A/B pairs -> 2*ROUNDS windows
-  STOP_BOT= / START_BOT=                   commands to free/restore the port
+  STOP_CMD= / START_CMD=                   commands to free/restore the port,
+                                           e.g. "systemctl stop my-consumer"
 EOF
   exit 0
 }
 [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]] && usage
 
-# ---- config (override via env) ----
+# Override via env.
 BIN="${BIN:-./target/release/solana_slipstream}"
-CONFIG_A="${CONFIG_A:-./tx-race.toml}"
+CONFIG_A="${CONFIG_A:-./config.toml}"
 CONFIG_B="${CONFIG_B:-}"
 DUR="${DUR:-90}"                # seconds per window (>=60 for stable percentiles)
 ROUNDS="${ROUNDS:-4}"           # A/B pairs -> 2*ROUNDS windows total
-STOP_BOT="${STOP_BOT:-}"
-START_BOT="${START_BOT:-}"
-# -----------------------------------
+STOP_CMD="${STOP_CMD:-}"
+START_CMD="${START_CMD:-}"
 
 WORKDIR=$(mktemp -d)
 cleanup() {
-  [[ -n "$START_BOT" ]] && { echo "restoring bot..." >&2; eval "$START_BOT" || true; }
+  [[ -n "$START_CMD" ]] && { echo "running START_CMD..." >&2; eval "$START_CMD" || true; }
   rm -rf "$WORKDIR"
 }
 trap cleanup EXIT INT TERM
@@ -155,7 +154,7 @@ median() {
   printf '%s\n' "$@" | sort -n | awk '{a[NR]=$1} END{ if(NR%2){print a[(NR+1)/2]} else {print int((a[NR/2]+a[NR/2+1])/2)} }'
 }
 
-[[ -n "$STOP_BOT" ]] && { echo "stopping bot to free the port..." >&2; eval "$STOP_BOT"; sleep 2; }
+[[ -n "$STOP_CMD" ]] && { echo "running STOP_CMD to free the port..." >&2; eval "$STOP_CMD"; sleep 2; }
 
 echo "Interleaved A/B: A=shreder ON, B=shreder OFF; ${DUR}s x ${ROUNDS} pairs" >&2
 echo "  A: $CONFIG_A" >&2
@@ -177,12 +176,12 @@ echo ""
 cat <<'EOF'
 Pre-registered decision rule:
 
-A's p50 below B's by MORE than run-to-run noise (~+/-20us on this feed) => the
-shreder is winning real races. If they overlap, it is not beating the shred
+A's p50 below B's by MORE than run-to-run noise (measure yours; it was
+~+/-20us on one live feed) => the shreder is winning real races. If they overlap, it is not beating the shred
 path at the median here, whatever `first` says.
 
 Cross-check REQUIRED before believing either arm:
-  - TX_RACE malformed_sigs and rejected_slots must both be 0.
+  - TX_RACE malformed_sigs, rejected_slots and capacity_evictions must all be 0.
   - src1 earlier_lost near zero, or the race is awarding delivery to the
     source that was later on the wire and the p50 delta is an artifact.
   - src1 first - uncontested > 0, or the shreder never actually competed.

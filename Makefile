@@ -1,123 +1,90 @@
-# =============================================================================
-# solana-slipstream — build infrastructure
+# Developer targets. The local ones run exactly what .github/workflows/ci.yml runs.
 #
-# Everything that compiles runs ON THE BUILD SERVER. The local machine is a
-# source editor and an rsync client, nothing more.
+#   make check                               # every CI gate: fmt, clippy, test, audit, deny
+#   make build                               # release binary: target/release/solana_slipstream
 #
-#   make remote-bootstrap                   # one-off: install the build deps
-#   make remote-check                       # the full CI gate: fmt, clippy, test
-#   make remote-build                       # release binary
-#   make remote-fetch-bin                   # pull that binary back to ./target/remote/
+# remote-* run the same commands on a Linux host over ssh + rsync, e.g. from macOS:
 #
-#   make <target> SERVER=root@host          # override the build host
-#   make <target> DRY=1                     # simulate: probe for real, change nothing
+#   make remote-bootstrap SERVER=user@host   # one-off: system packages (Debian/Ubuntu, sudo)
+#   make remote-check     SERVER=user@host
+#   make remote-build     SERVER=user@host && make remote-fetch-bin SERVER=user@host
+#   make remote-check     SERVER=user@host DRY=1   # simulate: probes run, nothing changes
 #
-# WHY REMOTE AT ALL. The workspace needs three system libraries that this
-# laptop does not have and that the deploy box does: libpcap (the `pcap` crate,
-# a server dependency and a decoder dev-dependency), libclang (bindgen ←
-# librocksdb-sys ← solana-ledger ← slipstream-bench) and OpenSSL headers. A
-# local `cargo clippy --workspace --all-targets` fails in openssl-sys's build
-# script before it reaches a single line of this repo's code. It also replaces
-# the `cross build` + `scp` dance in local.md: same box, same glibc, no Docker.
-#
-# WHAT IS DELIBERATELY *NOT* COPIED FROM atomic-arbitrage'S Makefile.
-# That repo's deploy exports `RUSTFLAGS='-C target-cpu=native'`. Doing the same
-# here would be a silent regression: `.cargo/config.toml` in this repo pins
-# `-C target-cpu=x86-64-v3` and documents why — bit-identical artifacts across
-# build hosts and no SIGILL on an older deploy target. `RUSTFLAGS` in the
-# environment REPLACES the `.cargo/config.toml` rustflags rather than adding to
-# them, so setting it would drop that pin without a word. No target here sets
-# `RUSTFLAGS`; the tuning travels with the synced tree.
-# =============================================================================
+# No target sets RUSTFLAGS: an env RUSTFLAGS replaces the rustflags in .cargo/config.toml
+# instead of adding to them, which would silently drop the x86-64-v3 pin.
 
 SHELL := /bin/bash
 
-# Build host. `SERVER=` is the ergonomic override, mirroring atomic-arbitrage.
-SLIP_SERVER ?= $(if $(SERVER),$(SERVER),root@64.130.40.54)
+SERVER ?=
 
-# Source tree ON THE SERVER. MUST be non-empty and MUST NOT be a system path:
-# `remote-sync` rsyncs to it with `--delete`.
-#
-# Deliberately NOT `/root/slip-src` — that directory already exists on the box,
-# holds a half-copied Jul-28 tree complete with macOS `._Cargo.toml` resource
-# forks, and is not ours to delete.
-SLIP_SRC_DIR ?= /root/slipstream-src
+# Relative to the remote user's home. remote-sync rsyncs into it with --delete.
+REMOTE_DIR ?= slipstream-src
 
-# LOCAL source root the sync reads FROM. Default `./` — the working tree.
-#
-# The working tree is not the commit you think you are building. This rsync
-# carries uncommitted files. To build exactly HEAD:
+# The working tree, uncommitted files included. To build exactly HEAD instead:
 #
 #   rm -rf /tmp/slip-head && mkdir -p /tmp/slip-head
 #   git archive HEAD | tar -x -C /tmp/slip-head
-#   make remote-build SLIP_LOCAL_SRC=/tmp/slip-head/
+#   make remote-build SERVER=user@host LOCAL_SRC=/tmp/slip-head/
 #
-# `git archive` rather than a clean checkout because it cannot touch the
-# working tree.
-SLIP_LOCAL_SRC ?= ./
+# `git archive` rather than a clean checkout because it cannot touch the working tree.
+LOCAL_SRC ?= ./
 
 BIN_NAME := solana_slipstream
+TOOLCHAIN := $(shell sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
 
-# Workspace members, from Cargo.toml's `members`. Used by the post-sync touch
-# (see `remote-sync`) — if a member is added there and not here, that crate
-# silently keeps its stale mtime and cargo may skip rebuilding it.
+# Must match `members` in Cargo.toml: remote-sync touches these so cargo rebuilds what
+# changed. A member missing here keeps its stale mtime and may not be rebuilt.
 WORKSPACE_DIRS := proto decoder ingest reed-solomon server bench
 
-# `DRY=1` — simulate. The rsync runs as `--dry-run`; every ssh that would
-# change something is printed instead of executed. Read-only probes still run
-# for real, so the output reflects the actual server.
+# librocksdb-sys (bench dev-dependency via solana-ledger) uses PCLMUL without -mpclmul and
+# fails on x86-64-v3; NO_PCLMUL is RocksDB's own opt-out, as in ci.yml. Harmless elsewhere.
+NO_PCLMUL := CXXFLAGS=-DNO_PCLMUL
+
+FMT_CHECK := cargo fmt --all --check
+CLIPPY    := $(NO_PCLMUL) cargo clippy --workspace --all-targets --locked -- -D warnings
+TEST      := cargo test --workspace --locked
+AUDIT     := cargo audit
+DENY      := cargo deny check licenses sources
+BUILD     := cargo build --release --locked
+BENCH     := $(NO_PCLMUL) cargo bench -p slipstream-bench
+
+REMOTE_GOALS := $(filter remote-%,$(MAKECMDGOALS))
+ifneq ($(REMOTE_GOALS),)
+ifeq ($(strip $(SERVER)),)
+$(error SERVER is not set. Usage: make $(firstword $(REMOTE_GOALS)) SERVER=user@host)
+endif
+ifneq ($(words $(REMOTE_DIR)),1)
+$(error REMOTE_DIR must be one path without spaces, got '$(REMOTE_DIR)')
+endif
+UNSAFE_REMOTE_DIRS := . ./ ~ ~/ / /root /etc /usr /var /home /boot /opt /srv /tmp
+ifneq ($(filter $(UNSAFE_REMOTE_DIRS),$(REMOTE_DIR))$(findstring ..,$(REMOTE_DIR)),)
+$(error REMOTE_DIR='$(REMOTE_DIR)' is unsafe for rsync --delete and rm -rf)
+endif
+endif
+
 DRY_RSYNC := $(if $(filter 1,$(DRY)),--dry-run,)
 DRY_RUN   := $(if $(filter 1,$(DRY)),echo "  [DRY] would run:",)
 
-# Extra C++ flags for the remote build. `-mpclmul` is REQUIRED, not tuning.
-#
-# `librocksdb-sys 0.17.3+10.4.2` (rocksdb 0.24 ← solana-ledger 4.0 ←
-# slipstream-bench's dev-dependencies) compiles `rocksdb/util/crc32c.cc` with
-# `-msse4.2 -mavx2 -mbmi -mlzcnt` but NOT `-mpclmul`, while that file calls
-# `_mm_clmulepi64_si128` in `crc32c_3way`. GCC 13 — the default on Ubuntu 24.04,
-# on this build box and on the local machine alike — rejects the intrinsic:
-#
-#   wmmintrin.h:118: error: '__builtin_ia32_pclmulqdq128' needs isa option
-#                           -mpclmul -msse2
-#
-# So `cargo clippy/test --workspace --all-targets` cannot finish without it.
-# Reproduced on BOTH machines, so this is the dependency's defect and not a
-# local environment problem. cc-rs APPENDS `CXXFLAGS` to its own flag list,
-# which is exactly the missing-flag repair needed. PCLMUL is part of the
-# x86-64-v2 baseline and `.cargo/config.toml` already targets v3, so nothing is
-# widened by enabling it.
-#
-# **Deliberately here and not in `.cargo/config.toml`.** Cargo's `[env]` table
-# is not target-scoped, and that file's own comment keeps macOS aarch64 dev
-# builds untouched — where `-mpclmul` is not a valid clang flag at all and
-# would turn one broken target into two. Every target in this Makefile runs on
-# x86_64 Linux, so scoping the repair to them is exact.
-REMOTE_CXXFLAGS ?= -mpclmul
-
-# Every remote cargo call shares this prelude. `. /root/.cargo/env` because a
-# non-interactive ssh does not read .bashrc, so `cargo` is not on PATH without
-# it. `set -euo pipefail` so a failing step fails the make target rather than
-# being swallowed by the `&&` chain's last command.
+# A non-interactive ssh does not read .bashrc, so cargo is not on PATH without
+# ~/.cargo/env. `pipefail` so a failing step fails the target.
 define remote_cargo
-	$(DRY_RUN) ssh $(SLIP_SERVER) "set -euo pipefail; \
-	  . /root/.cargo/env 2>/dev/null || true; \
-	  export CXXFLAGS=$(REMOTE_CXXFLAGS); \
-	  cd $(SLIP_SRC_DIR) && $(1)"
+	$(DRY_RUN) ssh $(SERVER) "set -euo pipefail; \
+	  . ~/.cargo/env 2>/dev/null || true; \
+	  cd $(REMOTE_DIR) && $(1)"
 endef
 
 .DEFAULT_GOAL := help
 
-.PHONY: help fmt remote-bootstrap remote-sync remote-check remote-clippy \
-        remote-test remote-build remote-audit remote-bench remote-fetch-bin \
-        remote-shell remote-clean remote-info
+.PHONY: help fmt check clippy test audit deny build bench \
+        remote-bootstrap remote-sync remote-check remote-clippy remote-test \
+        remote-audit remote-build remote-bench remote-fetch-bin remote-info \
+        remote-shell remote-clean
 
 ## Show this help.
 ##
-## Only the FIRST line of each `##` block is listed — the rest is the rationale
-## and belongs in the file, not in a terminal summary.
+## Lists the first line of each `##` block; the rest stays in the file.
 help:
-	@echo "solana-slipstream — builds run on $(SLIP_SERVER)"
-	@echo
+	@echo "Targets:"
 	@awk '\
 	  /^## / { if (doc == "") doc = substr($$0, 4); next } \
 	  /^##$$/ { next } \
@@ -126,158 +93,146 @@ help:
 	    next } \
 	  { doc = "" }' $(MAKEFILE_LIST)
 	@echo
-	@echo "  Vars: SERVER=user@host  SLIP_SRC_DIR=$(SLIP_SRC_DIR)  DRY=1"
+	@echo "Vars: SERVER=user@host (required by remote-*)  REMOTE_DIR=$(REMOTE_DIR)"
+	@echo "      LOCAL_SRC=$(LOCAL_SRC)  ARGS=<appended to test/bench>  DRY=1"
 
-# -----------------------------------------------------------------------------
-# Local
-# -----------------------------------------------------------------------------
-
-## Format the workspace locally (rustfmt needs no system libraries).
+## Format the workspace in place.
 fmt:
 	cargo fmt --all
 
-# -----------------------------------------------------------------------------
-# Remote
-# -----------------------------------------------------------------------------
+## Every CI gate, in CI's order: fmt --check, clippy, test, audit, deny.
+check:
+	$(FMT_CHECK)
+	$(CLIPPY)
+	$(TEST)
+	$(AUDIT)
+	$(DENY)
 
-## One-off: install the system build dependencies on the server.
-##
-## Idempotent — apt is a no-op when the packages are already present, and
-## cargo-audit is only installed when missing. Safe to re-run.
-##
-## The rust toolchain itself is NOT installed here: the box already carries
-## 1.97.1, exactly what rust-toolchain.toml pins, and silently rustup-ing a
-## shared build box out from under other projects is not this target's call.
-## It checks the version and says so instead.
-remote-bootstrap:
-	@echo ">>> Installing build dependencies on $(SLIP_SERVER)..."
-	@# libpcap-dev  → the `pcap` crate (server dependency, decoder dev-dependency)
-	@# libclang-dev → bindgen ← librocksdb-sys ← solana-ledger ← slipstream-bench
-	@# The other four are already present on this box; listed so a fresh host
-	@# needs no second command. Mirrors .github/workflows/ci.yml's apt line.
-	$(DRY_RUN) ssh $(SLIP_SERVER) "set -euo pipefail; \
-	  export DEBIAN_FRONTEND=noninteractive; \
-	  apt-get update -qq && \
-	  apt-get install -y -qq libpcap-dev libclang-dev protobuf-compiler \
-	                         pkg-config build-essential cmake"
-	@echo ">>> Toolchain check (rust-toolchain.toml pins $$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)):"
-	@ssh $(SLIP_SERVER) '. /root/.cargo/env 2>/dev/null || true; rustc --version; cargo --version' || true
-	@echo ">>> cargo-audit:"
-	$(DRY_RUN) ssh $(SLIP_SERVER) "set -euo pipefail; \
-	  . /root/.cargo/env 2>/dev/null || true; \
-	  command -v cargo-audit >/dev/null && cargo audit --version \
-	    || cargo install cargo-audit --locked"
-	@echo ">>> Bootstrap done."
+## Clippy with warnings denied, all targets.
+clippy:
+	$(CLIPPY)
 
-## Sync the working tree to the server (rsync --delete) and fix cargo freshness.
-remote-sync:
-	@# `rsync --delete` to an empty or system path would wipe the server. Fail
-	@# closed rather than trust the variable.
-	@case "$(SLIP_SRC_DIR)" in \
-	  ""|"/"|"/root"|"/etc"|"/usr"|"/var"|"/home"|"/boot") \
-	    echo "REFUSING: SLIP_SRC_DIR='$(SLIP_SRC_DIR)' is unsafe for rsync --delete"; exit 1;; \
-	esac
-	@# The source side needs its own guard, and a different one. An empty
-	@# SLIP_LOCAL_SRC makes rsync read the current directory anyway, so an
-	@# override would silently fall back to the tree it exists to avoid. A
-	@# missing trailing slash is the other trap: `rsync src dst/` copies the
-	@# DIRECTORY into dst instead of its contents, landing the tree one level
-	@# too deep while `--delete` removes everything already there.
-	@case "$(SLIP_LOCAL_SRC)" in \
-	  "") echo "REFUSING: SLIP_LOCAL_SRC is empty"; exit 1;; \
-	  */) ;; \
-	  *) echo "REFUSING: SLIP_LOCAL_SRC='$(SLIP_LOCAL_SRC)' must end in '/'"; exit 1;; \
-	esac
-	@test -f "$(SLIP_LOCAL_SRC)Cargo.toml" || { \
-	  echo "REFUSING: no Cargo.toml under SLIP_LOCAL_SRC='$(SLIP_LOCAL_SRC)'"; exit 1; }
-	@echo ">>> Syncing $(SLIP_LOCAL_SRC) -> $(SLIP_SERVER):$(SLIP_SRC_DIR)..."
-	@# `--exclude target` keeps the server's build cache: --delete does not
-	@# touch excluded paths, so a rebuild reuses ~1.3 GB of compiled deps.
-	@#
-	@# The three operator configs are excluded because building never reads
-	@# them and two of them carry live auth tokens (`x_token`). They are also
-	@# in .gitignore; this is the second lock on the same door. To place one on
-	@# the server deliberately, scp it by name.
-	rsync -az --delete $(DRY_RSYNC) \
-	      --exclude target --exclude .git --exclude .claude \
-	      --exclude '/tx-race.toml' --exclude '/jito-standalone.toml' \
-	      --exclude '/Cross.toml' --exclude '/.env' \
-	      $(SLIP_LOCAL_SRC) $(SLIP_SERVER):$(SLIP_SRC_DIR)/
-	@# `rsync -a` preserves source mtimes and cargo decides freshness by mtime.
-	@# A file edited BEFORE the server's last build therefore arrives OLDER
-	@# than the artifact built from the previous version, and cargo skips
-	@# recompiling that crate — while crates whose sources happen to be newer
-	@# do rebuild, against stale metadata. A failed build is the lucky outcome;
-	@# the same trap silently ships a binary missing the change.
-	@#
-	@# Touching the workspace sources makes freshness depend on what was
-	@# synced, not on clock skew. Only workspace crates are touched; the
-	@# cached third-party dependencies are left alone.
-	$(DRY_RUN) ssh $(SLIP_SERVER) "find $(addprefix $(SLIP_SRC_DIR)/,$(WORKSPACE_DIRS)) \
-	  $(SLIP_SRC_DIR)/Cargo.toml $(SLIP_SRC_DIR)/Cargo.lock -type f -exec touch {} +"
+## Tests. `ARGS=` is appended, e.g. ARGS=race_core.
+test:
+	$(TEST) $(ARGS)
 
-## The full CI gate on the server: fmt --check, clippy -D warnings, test.
-##
-## Same four commands as .github/workflows/ci.yml, minus audit (own target,
-## it is slow and network-bound). Run this before every commit.
-remote-check: remote-sync
-	@echo ">>> cargo fmt --all --check"
-	$(call remote_cargo,cargo fmt --all --check)
-	@echo ">>> cargo clippy --workspace --all-targets --locked -- -D warnings"
-	$(call remote_cargo,cargo clippy --workspace --all-targets --locked -- -D warnings)
-	@echo ">>> cargo test --workspace --locked"
-	$(call remote_cargo,cargo test --workspace --locked)
-	@echo ">>> Gate green on $(SLIP_SERVER)."
+## cargo audit (ignores in .cargo/audit.toml).
+audit:
+	$(AUDIT)
 
-## Clippy only (fastest signal while iterating).
-remote-clippy: remote-sync
-	$(call remote_cargo,cargo clippy --workspace --all-targets --locked -- -D warnings)
+## cargo deny: licenses and sources (deny.toml).
+deny:
+	$(DENY)
 
-## Tests only. `ARGS=` is appended, e.g. ARGS='-p solana-slipstream-ingest race_core'.
-remote-test: remote-sync
-	$(call remote_cargo,cargo test --workspace --locked $(ARGS))
-
-## Release build of the server binary (fat LTO, x86-64-v3 from .cargo/config.toml).
-remote-build: remote-sync
-	@echo ">>> Building release on $(SLIP_SERVER)..."
-	$(call remote_cargo,cargo build --release --locked --bin $(BIN_NAME))
-	@ssh $(SLIP_SERVER) "ls -la $(SLIP_SRC_DIR)/target/release/$(BIN_NAME)" || true
-
-## `cargo audit` on the server.
-remote-audit: remote-sync
-	$(call remote_cargo,cargo audit)
+## Release build (fat LTO; x86-64-v3 on x86_64 Linux via .cargo/config.toml).
+build:
+	$(BUILD)
 
 ## Criterion benchmarks. `ARGS=` is appended, e.g. ARGS='--bench race -- --quick'.
-##
-## Numbers from this box are NOT comparable to BENCHMARKS.md's table unless the
-## environment block there names this host — record the hardware with any
-## result you keep.
-remote-bench: remote-sync
-	$(call remote_cargo,cargo bench -p slipstream-bench $(ARGS))
+bench:
+	$(BENCH) $(ARGS)
 
-## Copy the release binary back to ./target/remote/.
+## One-off: install build dependencies on SERVER (Debian/Ubuntu, uses sudo).
+##
+## Needs rustup on SERVER already (https://rustup.rs). Adds the toolchain pinned in
+## rust-toolchain.toml without changing the remote default, then cargo-audit and cargo-deny.
+remote-bootstrap:
+	@echo ">>> Installing build dependencies on $(SERVER)..."
+	@# protobuf-compiler: proto/build.rs. libpcap-dev: the `pcap` crate.
+	@# libclang-dev, libssl-dev, pkg-config: bench dev-dependencies (bindgen, openssl-sys).
+	$(DRY_RUN) ssh -t $(SERVER) "set -euo pipefail; \
+	  sudo apt-get update -qq && \
+	  sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+	    protobuf-compiler libpcap-dev libclang-dev libssl-dev pkg-config build-essential rsync"
+	@echo ">>> Rust $(TOOLCHAIN), cargo-audit, cargo-deny:"
+	$(DRY_RUN) ssh $(SERVER) "set -euo pipefail; \
+	  . ~/.cargo/env 2>/dev/null || true; \
+	  rustup toolchain install $(TOOLCHAIN) --profile minimal --component rustfmt,clippy; \
+	  command -v cargo-audit >/dev/null || cargo install cargo-audit --locked; \
+	  command -v cargo-deny >/dev/null || cargo install cargo-deny --locked"
+	@echo ">>> Bootstrap done."
+
+## Sync LOCAL_SRC to SERVER:REMOTE_DIR (rsync --delete, honours .gitignore).
+remote-sync:
+	@# --delete into a directory that is not ours would wipe it. Fail closed.
+	@ssh $(SERVER) 'test ! -e $(REMOTE_DIR) || test -f $(REMOTE_DIR)/Cargo.toml' || { \
+	  echo "REFUSING: $(SERVER):$(REMOTE_DIR) exists and holds no Cargo.toml"; exit 1; }
+	@# An empty LOCAL_SRC makes rsync read the current directory anyway. Without the
+	@# trailing slash rsync copies the directory itself one level too deep, while
+	@# --delete removes everything already there.
+	@case "$(LOCAL_SRC)" in \
+	  "") echo "REFUSING: LOCAL_SRC is empty"; exit 1;; \
+	  */) ;; \
+	  *) echo "REFUSING: LOCAL_SRC='$(LOCAL_SRC)' must end in '/'"; exit 1;; \
+	esac
+	@test -f "$(LOCAL_SRC)Cargo.toml" || { \
+	  echo "REFUSING: no Cargo.toml under LOCAL_SRC='$(LOCAL_SRC)'"; exit 1; }
+	@echo ">>> Syncing $(LOCAL_SRC) -> $(SERVER):$(REMOTE_DIR)..."
+	@# Excluded paths survive --delete, so the remote target/ build cache is reused.
+	@# The .gitignore filter keeps ignored files (operator configs, .env, captures) local.
+	rsync -az --delete $(DRY_RSYNC) \
+	      --exclude target --exclude .git --filter=':- .gitignore' \
+	      $(LOCAL_SRC) $(SERVER):$(REMOTE_DIR)/
+	@# `rsync -a` keeps source mtimes and cargo decides freshness by mtime, so a file
+	@# edited before the remote's last build arrives older than its artifact and is
+	@# skipped. Touching the workspace sources makes freshness follow the sync.
+	$(DRY_RUN) ssh $(SERVER) "find $(addprefix $(REMOTE_DIR)/,$(WORKSPACE_DIRS)) \
+	  $(REMOTE_DIR)/Cargo.toml $(REMOTE_DIR)/Cargo.lock -type f -exec touch {} +"
+
+## `check` on SERVER.
+remote-check: remote-sync
+	$(call remote_cargo,$(FMT_CHECK))
+	$(call remote_cargo,$(CLIPPY))
+	$(call remote_cargo,$(TEST))
+	$(call remote_cargo,$(AUDIT))
+	$(call remote_cargo,$(DENY))
+
+## `clippy` on SERVER.
+remote-clippy: remote-sync
+	$(call remote_cargo,$(CLIPPY))
+
+## `test` on SERVER. `ARGS=` is appended.
+remote-test: remote-sync
+	$(call remote_cargo,$(TEST) $(ARGS))
+
+## `audit` on SERVER.
+remote-audit: remote-sync
+	$(call remote_cargo,$(AUDIT))
+
+## `build` on SERVER.
+remote-build: remote-sync
+	$(call remote_cargo,$(BUILD))
+	@ssh $(SERVER) "ls -la $(REMOTE_DIR)/target/release/$(BIN_NAME)" || true
+
+## `bench` on SERVER. `ARGS=` is appended.
+##
+## Record the hardware with any number you keep.
+remote-bench: remote-sync
+	$(call remote_cargo,$(BENCH) $(ARGS))
+
+## Copy SERVER's release binary to ./target/remote/.
 remote-fetch-bin:
 	@mkdir -p target/remote
-	scp -O $(SLIP_SERVER):$(SLIP_SRC_DIR)/target/release/$(BIN_NAME) target/remote/$(BIN_NAME)
+	scp -O $(SERVER):$(REMOTE_DIR)/target/release/$(BIN_NAME) target/remote/$(BIN_NAME)
 	@ls -la target/remote/$(BIN_NAME)
 
-## What the server currently holds: toolchain, deps, last build.
+## What SERVER holds: OS, cores, toolchain, build cache, last binary.
 remote-info:
-	@ssh $(SLIP_SERVER) 'set -e; \
-	  . /root/.cargo/env 2>/dev/null || true; \
+	@ssh $(SERVER) 'set -e; \
+	  . ~/.cargo/env 2>/dev/null || true; \
 	  echo "host:    $$(hostname) $$(. /etc/os-release && echo $$PRETTY_NAME)"; \
 	  echo "cpus:    $$(nproc)"; \
 	  echo "rustc:   $$(rustc --version 2>/dev/null || echo MISSING)"; \
-	  echo "src:     $(SLIP_SRC_DIR)"; \
-	  echo "cache:   $$(du -sh $(SLIP_SRC_DIR)/target 2>/dev/null | cut -f1 || echo none)"; \
-	  echo "binary:  $$(ls -la $(SLIP_SRC_DIR)/target/release/$(BIN_NAME) 2>/dev/null || echo none)"'
+	  echo "src:     $(REMOTE_DIR)"; \
+	  echo "cache:   $$(du -sh $(REMOTE_DIR)/target 2>/dev/null | cut -f1 || echo none)"; \
+	  echo "binary:  $$(ls -la $(REMOTE_DIR)/target/release/$(BIN_NAME) 2>/dev/null || echo none)"'
 
 ## Interactive shell in the remote source tree.
 remote-shell:
-	@ssh -t $(SLIP_SERVER) "cd $(SLIP_SRC_DIR) && exec bash -l"
+	@ssh -t $(SERVER) "cd $(REMOTE_DIR) && exec bash -l"
 
-## Drop the server's build cache. Costs a full cold rebuild — ask first.
+## Delete SERVER's build cache (REMOTE_DIR/target). The next build is a cold one.
 remote-clean:
-	@echo "This deletes $(SLIP_SRC_DIR)/target on $(SLIP_SERVER) (full rebuild next time)."
+	@echo "This deletes $(REMOTE_DIR)/target on $(SERVER) (full rebuild next time)."
 	@read -p "Type 'yes' to continue: " a && [ "$$a" = "yes" ] || { echo "aborted"; exit 1; }
-	ssh $(SLIP_SERVER) "rm -rf $(SLIP_SRC_DIR)/target"
+	ssh $(SERVER) "rm -rf $(REMOTE_DIR)/target"
