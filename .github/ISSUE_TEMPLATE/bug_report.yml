@@ -1,0 +1,36 @@
+name: Bug report
+description: Something decodes wrong, crashes, or misbehaves.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: Commands, config (redact tokens and keypair paths), and a pcap if you can share one — `--replay` reproduces most decoder issues offline.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The relevant `METRICS` / `SLOT_TXS` lines or panic output.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Commit
+      description: Output of `git rev-parse --short HEAD`.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, CPU, shred sources (Jito, BDN, DoubleZero, validator UDP), features (`afxdp`, `jemalloc`).

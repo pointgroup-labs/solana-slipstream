@@ -3,9 +3,10 @@
 Reusable high-performance shred ingest for embedded Solana bots.
 
 This crate owns packet intake only: UDP listeners, optional AF_XDP receive,
-listener metrics, and opt-in first-arrival dedup for racing multiple shred
-sources. It intentionally does not contain gRPC, protobuf conversion, Jito
-heartbeat auth, or strategy code.
+listener metrics, opt-in first-arrival dedup for racing multiple shred sources
+(and decoded-transaction sources), and an optional mirror of the deduplicated
+stream to a validator's TVU. It intentionally does not contain gRPC, protobuf
+conversion, Jito heartbeat auth, or strategy code.
 
 Use it with `solana-slipstream-decoder` when your bot should consume shreds in
 process instead of through the Slipstream gRPC server.
@@ -47,10 +48,28 @@ extra dispatcher thread in the ingest crate.
   Linux `recvmmsg`, multicast support, and direct worker routing.
 - `ListenerConfig`: bind address, thread count, batching, multicast,
   `SO_BINDTODEVICE`, and optional source-racing fields.
-- `ListenerMetrics`: received, forwarded, dropped, and batch-age counters.
-- `LatencyTracker`: small ring buffer for in-process latency percentiles.
-- `ShredRaceTracker`: opt-in first-arrival dedup across duplicate sources.
-- `AfXdpReceiver`: Linux-only AF_XDP receiver behind the `afxdp` feature.
+- `ListenerMetrics`: `packets_received`, `packets_forwarded`, `channel_full_drops`
+  and batch-age counters; `snapshot()` returns a `ListenerSnapshot`.
+- `LatencyTracker`: ring buffer for in-process latency percentiles (re-exported
+  from `solana-slipstream-decoder`).
+- `ShredRaceTracker`: opt-in first-arrival dedup across duplicate shred sources;
+  `snapshot()` returns a `RaceSnapshot`.
+- `TxRaceTracker`: the same race keyed on transaction signature, for sources that
+  deliver decoded transactions (`gate()` returns a `TxRaceVerdict`).
+- `ShredRetransmitter`: mirrors the deduplicated shred stream to one or more
+  validator TVU addresses from one `sendmmsg` thread (`ShredRetransmitter::new(&dests,
+  exit)`). Share one through `ListenerConfig::retransmit`; it only makes sense
+  together with `race`. `SLIPSTREAM_RETRANSMIT_CORES` pins its thread.
+- `AfXdpReceiver`, `AfXdpConfig`, `QueueStats`, `XdpShredRedirect`: Linux-only
+  AF_XDP receive behind the `afxdp` feature (see [AF_XDP](#af_xdp)).
+
+The crates are not on crates.io; depend on them by git:
+
+```toml
+[dependencies]
+solana-slipstream-decoder = { git = "https://github.com/pointgroup-labs/solana-slipstream" }
+solana-slipstream-ingest = { git = "https://github.com/pointgroup-labs/solana-slipstream" }
+```
 
 ## Minimal Embedded Example
 
@@ -81,7 +100,8 @@ fn run() -> anyhow::Result<()> {
                 Box::new(CallbackEmitter::new(|result: DecodeResult| {
                     for tx in result.transactions {
                         // Hot path: call your strategy here.
-                        // tx.data, tx.signature, and tx.account_keys are Bytes.
+                        // tx.data and tx.signature are Bytes; tx.account_keys()
+                        // yields the static account keys as 32-byte &[u8] slices.
                     }
                 })) as Box<dyn Emitter>
             })
@@ -213,17 +233,22 @@ fn start_raced_sources(
 }
 ```
 
-Keep the returned `RacedIngest` alive for as long as the bot is running. Dropping
-or shutting down its listeners stops packet intake.
+Packet intake runs until `exit` is set. `ShredListener::shutdown()` sets that
+shared flag and joins the listener's threads, so it stops every listener built with
+the same `exit`. Dropping a `ShredListener` does neither: its threads keep running.
 
 Race metrics:
 
 - `first`: this source won first arrival for that many shreds.
 - `duplicate`: this source delivered a shred already seen from another source.
-- `mismatch`: same `(slot, kind, index)` arrived with different bytes. This
-  should stay zero. In the default low-latency mode this is edge-fingerprint
-  based; enable full fingerprinting for deep mismatch audits.
+- `mismatch`: the same shred key `(slot, kind, index, position)` arrived with
+  different bytes. This should stay zero. In the default low-latency mode this is
+  edge-fingerprint based; enable full fingerprinting for deep mismatch audits.
 - `dup_mean` / `dup_max`: how late duplicate copies arrived versus the winner.
+
+The snapshot carries more (`uncontested`, `earlier_but_lost`, the `mismatch_*`
+split); [docs/tx-race-measurement.md](../docs/tx-race-measurement.md) explains how
+to read them.
 
 In the server binary, racing is enabled only when both conditions are true:
 
@@ -264,23 +289,62 @@ let cfg = ListenerConfig {
 };
 ```
 
-`bind_device` uses `SO_BINDTODEVICE` and requires `CAP_NET_RAW` or root on Linux.
+`bind_device` uses `SO_BINDTODEVICE` and requires `CAP_NET_RAW` or root on Linux;
+without it `ShredListener::new` returns an error. It is ignored on other platforms.
 
 ## AF_XDP
 
-AF_XDP support is optional and Linux-only:
+Optional and Linux-only:
 
 ```toml
-solana-slipstream-ingest = { path = "../ingest", features = ["afxdp"] }
+solana-slipstream-ingest = { git = "https://github.com/pointgroup-labs/solana-slipstream", features = ["afxdp"] }
 ```
 
 ```rust
 #[cfg(all(target_os = "linux", feature = "afxdp"))]
-use solana_slipstream_ingest::AfXdpReceiver;
+use solana_slipstream_ingest::{AfXdpConfig, AfXdpReceiver};
+
+let receiver = AfXdpReceiver::new(
+    AfXdpConfig {
+        iface: "eth0".to_string(),  // a physical device; on a bond, one receiver per member
+        queues: vec![2],            // the RX queues your `ethtool -N` rule steers the port to
+        divert_ports: vec![20000],
+        tunnel_dsts: Vec::new(),    // inner IPv4 destinations to divert inside GRE
+        source_id_base: 0,          // port i gets race source id base + i
+        race: None,
+        retransmit: None,
+    },
+    decoder.worker_senders().to_vec(),
+    workers,
+    exit.clone(),
+    metrics.clone(),
+)?;
 ```
 
-This crate owns the UMEM/XSK receive loop only. Loading the XDP program and RSS
-queue steering are still operator setup.
+`AfXdpReceiver::new` attaches the XDP program embedded in the crate
+(`bpf/prebuilt/xdp_shred_redirect`) in driver mode, binds one XSK socket per queue,
+each read by a thread pinned to the core with that queue's number, and diverts
+`divert_ports` only after every queue is bound. The program is loaded in-process
+with `aya`; `ip` and `bpftool` cannot load it. Dropping the receiver detaches it;
+`shutdown()` sets `exit` and joins the queue threads.
+
+- RSS / `ethtool -N` queue steering is still operator setup.
+- No SKB fallback, and zero-copy only unless `SLIPSTREAM_AFXDP_ALLOW_COPY` is set.
+- Idle readers spin `SLIPSTREAM_AFXDP_SPIN_US` (default 50) before blocking in `poll()`.
+- `stats()` returns per-queue `redirected` / `drained` / `unparseable` counts.
+- Needs root, a native-XDP driver, and AF_XDP zero-copy support.
+
+`examples/` holds three XDP checks: `xdp_smoke` (SKB mode on a throwaway
+interface), `xdp_live_noop` (driver mode on a real NIC with an empty port table,
+so nothing is diverted) and `afxdp_order` (on a dummy interface, a failed queue
+setup leaves the interface clean).
+
+To rebuild the program: install `bpf-linker`, run `cargo build --release` inside
+`bpf/` (nightly, pinned by `bpf/rust-toolchain.toml`), and copy
+`bpf/target/bpfel-unknown-none/release/xdp_shred_redirect` over
+`bpf/prebuilt/xdp_shred_redirect`.
+
+[docs/latency-tuning.md](../docs/latency-tuning.md) covers the host-side setup.
 
 ## Performance Defaults
 
@@ -289,7 +353,8 @@ queue steering are still operator setup.
 - Source racing uses 64 sharded maps to avoid one global lock, but it is still
   extra work per shred. Enable only for duplicate feeds.
 - Non-shred gateway batch packets are forwarded unchanged and are not race-deduped.
-- Full worker channels drop sub-batches and increment `ListenerMetrics::dropped`.
+- Full worker channels drop sub-batches and increment
+  `ListenerMetrics::channel_full_drops` (reported as `ListenerSnapshot::dropped`).
 - Transaction-level speculative emit is handled by the decoder, on by default
   (disable with `SLIPSTREAM_NO_SPECULATIVE=1`).
 
@@ -303,3 +368,5 @@ queue steering are still operator setup.
 5. Set `raw_shreds_only=true` only for feeds that never send gateway transaction
    batches; this skips batch-format detection in routing and decode.
 6. Watch `ListenerMetrics` for drops and `RaceSnapshot` for source quality.
+7. To stop: set `exit` (or call `shutdown()` on each listener), then
+   `decoder.shutdown()`.

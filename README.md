@@ -1,197 +1,236 @@
 # Solana Slipstream
 
-**Pre-confirmation Solana transactions from raw shreds.** Slipstream reconstructs transactions from the wire format that validators gossip *before* a block is voted on. Use the server binary to stream them over gRPC, or embed the ingest + decoder crates directly in a bot to skip gRPC entirely.
+[![CI](https://github.com/pointgroup-labs/solana-slipstream/actions/workflows/ci.yml/badge.svg)](https://github.com/pointgroup-labs/solana-slipstream/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-Built for trading bots, MEV searchers, and indexers that can't wait for RPC confirmation.
+**Pre-confirmation Solana transactions from raw shreds.** Slipstream rebuilds transactions
+from the shreds validators propagate while a block is still being produced, before it is
+voted on. Run the server binary to stream them over gRPC, or embed the ingest and decoder
+crates in your own process and skip the network hop entirely.
 
-## What it gives you
+It is built for trading systems, MEV searchers, and indexers that cannot wait for RPC
+confirmation.
 
-- **Earlier than RPC.** You see transactions while they're still being assembled into a block, not after the block lands.
-- **Source-agnostic.** Jito Block Engine (authenticated ShredStream), Bloxroute / Helius BDN (passive UDP), DoubleZero multicast — or any mix in parallel. All sources feed one slot-partitioned decoder.
-- **Optional source racing.** Set `SLIPSTREAM_RACE_SOURCES=1` to first-arrival dedup duplicate shreds across equivalent sources and log per-source win/duplicate/mismatch stats.
-- **Recovery built in.** Reed-Solomon erasure recovery fills missing data shreds from coding shreds; cross-FEC-set joining recovers transactions that span FEC boundaries.
-- **Two decode paths in parallel.** A low-latency path emits transactions as soon as a single FEC set completes; a full-slot fallback catches stragglers. You don't have to choose.
-- **Low-copy hot path.** Shreds are compacted out of reusable receive slabs once, then retained as `Bytes`; transaction payloads, signatures, and account keys stay `Bytes` through decode and gRPC fan-out.
+> **Status:** pre-1.0. The gRPC contract and the crate APIs may still change between
+> commits. Linux x86_64 is the production target; macOS works for development.
 
-## How it actually works
+## Features
+
+- **Earlier than RPC.** Transactions arrive while their block is still being assembled.
+- **Any shred source, or several at once.** Jito ShredStream (authenticated), passive UDP
+  feeds (bloXroute, Helius, validator fan-in), DoubleZero multicast. All feed one
+  slot-partitioned decoder; optional first-arrival racing dedups equivalent sources.
+- **Recovery built in.** Reed-Solomon erasure recovery rebuilds missing data shreds, and
+  cross-FEC-set joining recovers transactions that straddle FEC boundaries.
+- **Emit as early as the bytes allow.** A transaction is emitted speculatively as soon as
+  its bytes are contiguous, again when its FEC set completes, and a full-slot pass catches
+  stragglers. A per-slot signature set keeps every transaction to one delivery.
+- **Low-copy hot path.** Packets are copied out of receive slabs once and then shared as
+  `Bytes` through decode and gRPC fan-out.
+- **tx-ready sources.** A gRPC transaction feed (shreder.xyz) can race the shred path, with
+  per-source lead statistics.
+
+## How it works
 
 ```
   shred sources               ingress              decode                egress
  ─────────────────         ──────────────       ──────────────       ─────────────
  Jito  (auth + HB)  ─┐
  BDN   (passive)    ─┼─▶  UDP listeners  ──▶  per-slot workers  ──▶  gRPC stream
- DoubleZero (mcast) ─┘    (one per src)      ├─ FEC recovery        (broadcast)
-                                             ├─ fast-path (FEC set)
-                                             └─ fallback (full slot)
+ DoubleZero (mcast) ─┘    (per source)       ├─ FEC recovery        (broadcast)
+                                             ├─ speculative emit
+                                             ├─ FEC-set decode
+                                             └─ full-slot fallback
 ```
 
-Listeners are independent (one socket each, one thread pool each) and route packets directly into bounded decoder-worker channels. The decoder partitions packets by slot across workers, so a slot stays on one worker while independent slots can progress in parallel.
+Each source gets its own listener: one `SO_REUSEPORT` socket per receive thread, feeding
+bounded channels into the decoder workers. Packets are partitioned by slot, so a slot stays
+on one worker while independent slots progress in parallel.
 
 ## Crates
 
-| Crate                       | Purpose                                                |
-|-----------------------------|--------------------------------------------------------|
-| `solana-slipstream-proto`   | gRPC contract + Jito auth/shredstream proto definitions |
-| `solana-slipstream-decoder` | Pure shred → transaction pipeline. No I/O, no network. |
-| `solana-slipstream-ingest`  | Reusable UDP/AF_XDP shred ingest + source racing for embedded bots. See [`ingest/README.md`](ingest/README.md). |
-| `solana-slipstream`         | Binary: decoder runtime, gRPC server, Jito heartbeat, pcap replay (ingest via `solana-slipstream-ingest`) |
+| Crate | Purpose |
+|---|---|
+| [`solana-slipstream-decoder`](decoder/) | Shred → transaction pipeline: parsing, FEC recovery, parallel slot workers. No sockets, no gRPC. |
+| [`solana-slipstream-ingest`](ingest/) | UDP and AF_XDP shred listeners and source racing, for embedding. See [`ingest/README.md`](ingest/README.md). |
+| [`solana-slipstream-proto`](proto/) | gRPC contract ([`slipstream.proto`](proto/protos/slipstream.proto)) plus the Jito and shreder client stubs. |
+| [`solana-slipstream`](server/) | The `solana_slipstream` binary: config, Jito heartbeat, gRPC server, pcap replay. |
+| [`solana-slipstream-reed-solomon`](reed-solomon/) | Reed-Solomon over GF(2^8) with SIMD kernels, wire-compatible with Solana's shred encoding. |
 
-For embedded bots, use `solana-slipstream-ingest` with `solana-slipstream-decoder`: packets go `listener -> decoder worker -> CallbackEmitter` in-process, with no protobuf encode, broadcast fan-out, or gRPC hop. The decoder is also consumable by itself; it has no dependency on `tonic`, `prost`, `reqwest`, or any socket type.
+`bench/` holds the criterion benchmarks and `bpf/` the eBPF program behind AF_XDP ingest.
+The crates are not on crates.io yet; depend on them by git (see
+[Consuming the stream](#consuming-the-stream)).
 
-## Requirements
+## Install
 
-- Rust 1.97+ (edition 2024; the pinned toolchain lives in `rust-toolchain.toml`)
-- Linux for `bind_device` / DoubleZero multicast (needs `CAP_NET_RAW` or root); macOS works for plain UDP sources
-- For Jito ShredStream: a Solana keypair allowlisted by Jito. Generate one with `solana-keygen new -o jito_auth_keypair.json`, then request allowlisting via Jito's onboarding.
-- For DoubleZero: the GRE tunnel (`doublezero1`) configured and up.
+Slipstream builds from source with the toolchain pinned in `rust-toolchain.toml`
+(`rustup` installs it on first use). The build needs `protoc` and the libpcap headers:
+
+```bash
+# Ubuntu / Debian
+sudo apt-get install -y protobuf-compiler libpcap-dev
+# macOS
+brew install protobuf
+
+git clone https://github.com/pointgroup-labs/solana-slipstream
+cd solana-slipstream
+cargo build --release --locked
+```
+
+The binary lands at `target/release/solana_slipstream`. On x86_64 Linux the build targets
+`x86-64-v3` (any server CPU since 2013) via `.cargo/config.toml`, and the Reed-Solomon
+kernels pick AVX2, GFNI, or NEON at runtime. See [BENCHMARKS.md](BENCHMARKS.md#production-build)
+for the release profile and allocator choices.
+
+Platform notes: `bind_device`, DoubleZero multicast, core pinning, and `SCHED_FIFO` are
+Linux-only; `bind_device` needs `CAP_NET_RAW`.
 
 ## Quickstart
 
 ```bash
-cargo build --release --locked
-
 ./target/release/solana_slipstream --generate-config > config.toml
-$EDITOR config.toml
-
+$EDITOR config.toml          # keep the sources you have, set paths and auth
 ./target/release/solana_slipstream -c config.toml
 ```
 
-The committed `.cargo/config.toml` pins `x86-64-v3` (Haswell-2013 baseline: AVX2 + BMI2 + FMA) for Linux release builds — no extra flags required, and the resulting binary still runs on any modern server CPU. The Reed-Solomon backend (`solana-slipstream-reed-solomon`) does its own runtime CPUID/HWCAP dispatch into AVX2/GFNI/NEON, so the RS hot path is at SIMD ceiling regardless. The binary defaults to jemalloc — see [`BENCHMARKS.md`](BENCHMARKS.md#production-build) for the full reasoning and opt-out flag.
+The server logs `Ready - waiting for shreds...`, then a `METRICS |` line every
+`metrics_interval_secs` (10 s by default) with slot, FEC-set, listener, and decode counters.
 
-You'll know it's alive when log lines like this start scrolling:
-
-```
-[INFO] Ready - waiting for shreds...
-[INFO] METRICS | slots=12 fec_sets=843 highest=298451712 | received=42180 forwarded=42180 dropped=0 batch_age_mean=3μs max=41μs | shreds=39817 data=29612 coding=10205 ...
-```
-
-For the simple passive-UDP case, skip the config file:
+For a single passive UDP feed, skip the config file:
 
 ```bash
-./target/release/solana_slipstream \
-  --listen-addr 0.0.0.0:20000 \
-  --grpc-addr   0.0.0.0:50051 \
-  --auth-token  "$TX_STREAMER_AUTH_TOKEN"
+export TX_STREAMER_AUTH_TOKEN="$(openssl rand -hex 32)"
+./target/release/solana_slipstream --listen-addr 0.0.0.0:20000 --grpc-addr 0.0.0.0:50051
 ```
+
+Pass the token through the environment rather than `--auth-token`, which would expose it
+in the process list.
+
+> **Exposure:** gRPC binds `0.0.0.0:50051` and authentication is off until you set
+> `auth_token`. Set `tls_cert_path` and `tls_key_path` before sending a token over an
+> untrusted network.
+
+## Requirements per source
+
+- **Jito ShredStream:** a Solana keypair allowlisted by Jito
+  (`solana-keygen new -o jito_auth_keypair.json`, then request access through Jito). The
+  server runs the auth and heartbeat loop itself; `public_ip` is auto-detected if omitted.
+- **Passive UDP** (bloXroute, Helius, validators): point the feed at the listener's
+  `bind_addr`. Set `raw_shreds_only = true` for feeds that send only raw shreds.
+- **DoubleZero:** the `doublezero1` GRE tunnel up, `multicast_groups` set, and usually
+  `bind_device = "doublezero1"`.
 
 ## Configuration
 
-One TOML file, one or more sources. Each source becomes its own UDP listener; all listeners feed the same decoder.
+One TOML file; each `[[shred_sources]]` entry becomes its own listener and all of them
+feed the same decoder.
 
 ```toml
-# Jito Block Engine — authenticated ShredStream
+subscribe_all = true                  # or: account_include = ["<base58 program id>", ...]
+
 [[shred_sources]]
-name      = "jito"
-bind_addr = "0.0.0.0:20000"
+name        = "jito"
+bind_addr   = "0.0.0.0:20000"
 num_threads = 4
 
 [shred_sources.jito]
 block_engine_url = "https://mainnet.block-engine.jito.wtf"
 auth_keypair     = "/path/to/jito_auth_keypair.json"
 regions          = ["amsterdam", "frankfurt"]
-# public_ip      = "1.2.3.4"          # auto-detected via ipv4.icanhazip.com if omitted
 
-# Bloxroute / Helius BDN — passive UDP, no auth
 [[shred_sources]]
-name      = "bloxroute"
-bind_addr = "0.0.0.0:20001"
-num_threads = 2
-
-# Validator fan-in — passive raw UDP shreds from one or more validators.
-# Do not use this block for QUIC-encrypted traffic; the listener expects each
-# UDP payload to already be a shred.
-[[shred_sources]]
-name      = "validators-7733"
-bind_addr = "0.0.0.0:7733"
-num_threads = 2
-raw_shreds_only = true
-
-# DoubleZero edge multicast. Use a separate port unless this is the only
-# listener bound to 7733 on the host.
-[[shred_sources]]
-name             = "doublezero-leader"
+name             = "doublezero"
 bind_addr        = "0.0.0.0:7734"
 raw_shreds_only  = true
 multicast_groups = ["233.84.178.1"]
-bind_device      = "doublezero1"      # SO_BINDTODEVICE — pins the socket to the DZ tunnel
+bind_device      = "doublezero1"
 
 [server]
-bind_addr             = "0.0.0.0:50051"
-broadcast_buffer_size = 10000
-# auth_token = "..."                  # also via TX_STREAMER_AUTH_TOKEN env var
+bind_addr = "0.0.0.0:50051"
+# auth_token = "..."                  # or TX_STREAMER_AUTH_TOKEN
 ```
 
-See [`config.example.toml`](config.example.toml) for the annotated full surface, or run `solana_slipstream --generate-config` to print a minimal scaffold.
+**What gets forwarded.** Every connected client receives the transactions that touch any
+account in its request's `accounts` list, or every transaction if the list is empty.
+`subscribe_all = true` or a top-level `account_include` list additionally keeps a standing
+filter, so matching transactions are forwarded (and raced) even with no client connected.
+The two keys are mutually exclusive.
 
-## Performance knobs
-
-Defaults favor correctness and predictable latency:
-
-- `batch_size = 1` flushes each receive burst to decoder workers immediately. Raise it only if syscall/channel overhead is more important than microsecond delivery.
-- `metrics_interval_secs = 0` or `SLIPSTREAM_DISABLE_METRICS=1` disables periodic metrics collection entirely, so decoder workers do not receive metrics requests during lowest-latency production runs.
-- `decoder.slot_lookback` and `decoder.cleanup_batch_interval` control how long live decode retains slot/FEC state for late shreds. If replay of the same capture extracts more txs than live, increase retention first. Valid ranges are `1..=512` slots and `1..=10000` batches. Env overrides: `DECODER_SLOT_LOOKBACK`, `DECODER_CLEANUP_BATCH_INTERVAL`.
-- `SLOT_TXS` diagnostic lines include `slot_prefix_results` and `speculative_results`; those counters identify the pre-FEC fast paths that emitted txs before a complete/recovered FEC set was available.
-- Speculative per-transaction emit (before a FEC set completes) is **on by default**; the prefix parser is resumable/O(N) over newly contiguous shred bytes. Replay proved `dup_sigs=0` and zero loss vs the completion paths. `SLIPSTREAM_NO_SPECULATIVE=1` is the hard kill switch.
-- `SLIPSTREAM_RACE_SOURCES=1` enables first-arrival dedup across multiple equivalent shred sources. Leave it off for a single source or non-duplicate feeds; racing adds header parse, sharded-map lookup, and packet fingerprint work per shred.
-- `SLIPSTREAM_RACE_FULL_FINGERPRINT=1` makes race mismatch diagnostics hash the full packet. Leave it off for lowest latency; the default hashes packet edges and length, which is enough to catch common source disagreement with less CPU.
-- `raw_shreds_only = true` per source, or `RAW_SHREDS_ONLY=1` globally, skips gateway batch-format detection in routing/decode. Use only for raw-shred feeds such as Jito ShredStream, passive validator UDP, or DoubleZero; leave it off for feeds that may send pre-extracted transaction batches or QUIC frames.
-- `--features afxdp` builds Linux AF_XDP ingest. Treat it as a tail/backlog tool until measurement proves the kernel socket path is your bottleneck; it does not remove FEC byte-arrival wait.
-- `SLIPSTREAM_LISTENER_CORES=6,7` pins listener receiver thread `i` to the `i`-th listed core (Linux only). A p99/tail lever, meaningful only under Tier-1 core isolation; unset leaves listener threads unpinned. Use cores distinct from the decoder workers' `SLIPSTREAM_WORKER_CORES` unless measurement says otherwise.
-- Pinning pays only on cores nothing else can schedule onto. Against merely-idle shared cores it has measured **worse p99** than no pinning at all, because a pinned thread cannot migrate away when a co-tenant lands on its core. Reserve the range first — a systemd `AllowedCPUs=` cpuset on the co-tenant is enough, and needs no reboot.
-- `SLIPSTREAM_RT_PRIORITY=1` raises decode workers and listener threads to `SCHED_FIFO` at that priority (Linux only; needs `CAP_SYS_NICE` or an `RLIMIT_RTPRIO` allowance). It buys no median — what it buys is a bounded tail. Applied per-thread rather than via systemd's process-wide `CPUSchedulingPolicy=`, so an embedding binary's async runtime threads stay ordinary. Safe only because these threads block (`recvmmsg`, channel park); do not combine it with a busy-polling receiver or you will starve the core.
-
-The standalone server is convenient for remote subscribers. For the fastest bot integration, embed `solana-slipstream-ingest` + `solana-slipstream-decoder` and emit directly through `CallbackEmitter`; see [`ingest/README.md`](ingest/README.md).
+- [`config.example.toml`](config.example.toml): every key, annotated.
+- [docs/configuration.md](docs/configuration.md): config keys, CLI flags, environment
+  variables, precedence, and tuning knobs.
 
 ## Consuming the stream
-
-The gRPC service:
 
 ```proto
 service SlipstreamService {
   rpc StreamTransactions(StreamTransactionsRequest) returns (stream Transaction);
 }
 
-message Transaction {
-  bytes  signature        = 1;   // 64-byte raw signature
-  bytes  data             = 2;   // serialized tx (legacy or v0)
-  uint64 slot             = 3;
-  bool   unverified_match = 4;
-  uint64 received_at_ns   = 5;   // when the first shred for this tx arrived
-  repeated bytes account_keys = 6;  // raw 32-byte pubkeys, pre-extracted
+message StreamTransactionsRequest {
+  repeated string accounts = 1;        // base58; empty = every transaction
 }
 
-message StreamTransactionsRequest {
-  repeated string accounts = 1;  // empty = no filter; base58 pubkey strings
+message Transaction {
+  bytes  signature        = 1;         // first signature, 64 raw bytes
+  bytes  data             = 2;         // wire bytes: legacy, v0, or v1
+  uint64 slot             = 3;
+  bool   unverified_match = 4;         // reserved, always false
+  uint64 received_at_ns   = 5;         // when this server first saw the transaction
+  repeated bytes account_keys = 6;     // static account keys, 32 raw bytes each
 }
 ```
 
-A minimal Rust client:
+The full contract with field semantics is [`proto/protos/slipstream.proto`](proto/protos/slipstream.proto);
+generate clients for other languages from it. Signatures and keys are raw bytes, so
+base58-encode them for display. When the server has an `auth_token`, send it as the raw
+value of the `authorization` request header.
+
+A Rust client, from [`server/examples/subscribe.rs`](server/examples/subscribe.rs):
+
+```toml
+[dependencies]
+solana-slipstream-proto = { git = "https://github.com/pointgroup-labs/solana-slipstream" }
+tonic = { version = "0.14", features = ["transport"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+bs58 = "0.5"
+```
 
 ```rust
-use slipstream_proto::slipstream_service_client::SlipstreamServiceClient;
-use slipstream_proto::StreamTransactionsRequest;
+use solana_slipstream_proto::slipstream::StreamTransactionsRequest;
+use solana_slipstream_proto::slipstream::slipstream_service_client::SlipstreamServiceClient;
 
 let mut client = SlipstreamServiceClient::connect("http://127.0.0.1:50051").await?;
-let mut stream = client
-    .stream_transactions(StreamTransactionsRequest { accounts: vec![] })
-    .await?
-    .into_inner();
 
+let mut request = tonic::Request::new(StreamTransactionsRequest { accounts: vec![] });
+if let Ok(token) = std::env::var("TX_STREAMER_AUTH_TOKEN") {
+    request.metadata_mut().insert("authorization", token.parse()?);
+}
+
+let mut stream = client.stream_transactions(request).await?.into_inner();
 while let Some(tx) = stream.message().await? {
-    println!("slot={} sig={} keys={}",
-        tx.slot,
-        bs58::encode(&tx.signature).into_string(),
-        tx.account_keys.len());
+    println!("slot={} sig={}", tx.slot, bs58::encode(&tx.signature).into_string());
 }
 ```
 
-Bytes are raw on the wire — base58-encode client-side for display. `account_keys` is pre-extracted so you can filter without deserializing the transaction body.
+Run it against a local server with
+`cargo run -p solana-slipstream --example subscribe -- http://127.0.0.1:50051`. The proto
+crate compiles the `.proto` files at build time, so consumers need `protoc` too. A client
+that falls behind the broadcast buffer (`broadcast_buffer_size`) skips the transactions it
+missed and keeps streaming; the server logs how many.
 
-When `auth_token` is set on the server, clients must send it in the `authorization` request header. Connections without it are rejected at the gRPC layer.
+## Embedding
 
-## Replay & diagnostics
+For the lowest latency, run the listeners and decoder inside your own process: packets go
+`listener → decoder worker → your callback` with no protobuf encode, broadcast, or network
+hop. The decoder does no I/O and does not depend on tonic or prost. See
+[`ingest/README.md`](ingest/README.md) for a complete example, source racing, multicast,
+and AF_XDP.
 
-Decode a pcap offline. This is the primary tool for understanding capture coverage, latency budget, and whether the FEC-set fast path is helping or hurting in your environment.
+## Replay and diagnostics
+
+Decode a capture offline. This is the main tool for judging capture coverage, the latency
+budget, and whether the fast paths help in your environment:
 
 ```bash
 sudo timeout 30 tcpdump -i eth0 udp port 20000 -w shreds.pcap
@@ -200,54 +239,92 @@ sudo timeout 30 tcpdump -i eth0 udp port 20000 -w shreds.pcap
 ./target/release/solana_slipstream --replay shreds.pcap --full-slot-only   # A/B
 ```
 
-Replay prints a slot-by-slot transaction count, FEC-set census, and the full metrics summary at the end. The batch transaction format some gateways send (instead of raw shreds) is detected automatically.
+Replay prints per-slot transaction counts, an FEC-set census, and the metrics summary.
+Gateway batch frames (pre-extracted transactions instead of raw shreds) are detected
+automatically.
 
-### Common failure modes
+| Symptom | Likely cause |
+|---|---|
+| 0 transactions from a batch pcap | IP-fragmented datagrams whose continuation fragments `tcpdump` dropped. The kernel reassembles live traffic, so live runs are unaffected. |
+| Partial slot coverage | Capture too short or one-sided. Capture ≥30 s and confirm both data and coding shreds arrived. |
+| Jito heartbeat 401s | Keypair not allowlisted, or `public_ip` is not the address Jito can reach (NAT, asymmetric routes). |
+| Startup fails with `SO_BINDTODEVICE(...) failed` | `bind_device` needs `CAP_NET_RAW`. |
+| DoubleZero socket binds but no shreds arrive | Multicast group not joined or the `doublezero1` tunnel is down. |
 
-| Symptom                               | Likely cause                                                                 |
-|---------------------------------------|------------------------------------------------------------------------------|
-| 0 transactions from a batch pcap      | IP-fragmented datagrams; continuation fragments dropped by `tcpdump`. Production OS reassembles before delivery, so live capture is fine. |
-| Partial slot coverage, low tx count   | Capture window too short or one-sided (data-only / coding-only). Capture ≥30s and confirm both data and coding shreds arrived. |
-| Jito heartbeat 401s                   | Keypair not allowlisted, or `public_ip` doesn't match the socket the source can actually reach (NAT, asymmetric routes). |
-| DoubleZero socket binds but no shreds | `bind_device` requires `CAP_NET_RAW`; missing multicast group join; tunnel `doublezero1` down. |
+Operating guides:
+
+- [docs/latency-tuning.md](docs/latency-tuning.md): core isolation, IRQ steering, NIC
+  settings, and AF_XDP, in the order worth trying.
+- [docs/benchmarking-and-testing.md](docs/benchmarking-and-testing.md): correctness gate,
+  latency measurement, per-slot diagnostics.
+- [docs/tx-race-measurement.md](docs/tx-race-measurement.md): reading the shred vs tx-ready
+  race output.
 
 ## Benchmarks
 
-Microbenchmarks for the decoder hot paths live under `bench/benches/decode.rs` (workspace member `slipstream-bench`). Run with `cargo bench -p slipstream-bench`. Includes a head-to-head against `solana_ledger::shred::layout::get_slot`. See [`BENCHMARKS.md`](BENCHMARKS.md) for what's measured, what isn't, and reference numbers.
-
-Absolute latency numbers off a real deployment (EPYC 9474F, live mainnet feed, reserved cores) are in [`BENCHMARKS.md`](BENCHMARKS.md#production-hardware) and summarised under [Roadmap](#roadmap). They are this decoder's own numbers, not a comparison: a wall-clock figure against the reference implementation needs both running in parallel on the same upstream, which `BENCHMARKS.md` still lists under "Tier 2 — what's still missing". Treat any single sub-100µs figure quoted without its hardware, source and capture method as marketing rather than measurement.
+`cargo bench -p slipstream-bench` runs the decoder microbenchmarks, including a
+head-to-head against `solana_ledger::shred::layout`. [BENCHMARKS.md](BENCHMARKS.md) covers
+what is and is not measured, reference numbers from a production host, and the optimisation
+history, including the approaches that were measured and rejected.
 
 ## Roadmap
 
-Ordered by measured value, not by appeal. Anything claiming a number here was A/B'd; anything without one is a hypothesis.
+Ordered by expected value. Each item needs an A/B measurement before it ships.
 
-**Shipped.** Measured on an AMD EPYC 9474F against real mainnet shreds, with decoded output byte-identical throughout:
+1. **PGO / BOLT.** Untried. This is a branch-heavy parser, the shape profile-guided
+   optimisation usually rewards.
+2. **Does eager FEC recovery pay?** About 98 % of sets complete through Reed-Solomon, and
+   nearly every synthesized shred is later confirmed by a real arrival, so recovery may be
+   racing shreds that were about to land on the same thread that must drain the burst.
+3. **Reception over decoding.** Extraction is already at the maximum of what arrives; more
+   transactions come from more and better sources, not a faster decoder.
 
-- Decode throughput **+35.1%** (−26.0% CPU) on that hardware. The largest single win was Reed-Solomon: solving the m-by-m system for the `m` missing shards instead of inverting the full k-by-k decode matrix (`Matrix::invert` 22.8% → 5.8% of decode CPU), plus a borrowed-shard entry point that stopped copying every present shard in and every rebuilt shard back out. Later work (account-key spans, allocation removal in the speculative path) is laptop-measured only and takes the cumulative figure to −42.5% CPU there.
-- Delivery latency **p50 45.5 → 33 µs, p99 694 → 235 µs, p99-worst 1571 → 386 µs**, via `SLIPSTREAM_WORKER_CORES` + `SLIPSTREAM_LISTENER_CORES` + `SLIPSTREAM_RT_PRIORITY` — but only after making the cores genuinely exclusive with a cpuset carve-out. Pinning to merely-idle shared cores measured *worse* p99 than no pinning.
-
-**Open, in the order worth attempting:**
-
-1. **PGO / BOLT.** Untried. This is a branch-heavy parser, the shape that profile-guided optimisation usually rewards; it is the largest remaining code-side lever.
-2. **Does eager FEC recovery pay?** ~98% of sets complete via Reed-Solomon, and nearly all synthesized shreds are later confirmed by a real wire arrival — so recovery may be racing shreds that were about to land anyway, on the same thread that must drain the burst. Needs a live A/B, not an argument.
-3. **Reception, not decoding.** Extraction is at the practical maximum for what arrives; what is missing is unrecoverable from the packets. More transactions come from more/better sources, not a faster decoder.
-
-**Ruled out, with the reason** — so they are not re-attempted:
-
-| | why not |
-|---|---|
-| Consolidating the per-slot maps | Built and measured: **slower**. Those lookups hit small L1-resident maps; merging fattened the hot `SlotData` and the cache cost exceeded the saving. |
-| Reed-Solomon inversion caching | 0% hit rate. Erasure patterns don't recur — with ~14 of 32 shards missing the pattern space is `C(32,14)`. |
-| Run-to-completion (no worker channel) | Measured worse: one thread cannot `recvmmsg` and decode at once, so it falls behind during bursts. |
-| AF_XDP on a shared NIC | Intercepts validator consensus traffic; upside is bounded by the ~5 µs kernel wait, which is not the bottleneck. |
-
-## Layout
+## Repository layout
 
 ```
-proto/      protobuf definitions (slipstream + Jito services)
-decoder/    shred parsing, FEC recovery, transaction extraction
-ingest/     reusable UDP/AF_XDP listeners and source racing
-server/     binary: decoder runtime, gRPC server, Jito heartbeat, pcap replay (ingest via the ingest crate)
-bench/      microbenchmarks + vendored shred fixtures
-docs/       design and tuning notes
+decoder/       shred parsing, FEC recovery, transaction extraction
+ingest/        UDP / AF_XDP listeners, source racing, retransmit
+proto/         protobuf definitions (slipstream, Jito, shreder)
+reed-solomon/  erasure coding (fork of Sia's reed_solomon_rs)
+server/        the solana_slipstream binary
+bench/         criterion benchmarks and mainnet shred fixtures
+bpf/           eBPF XDP program (prebuilt object in bpf/prebuilt/)
+docs/          configuration, tuning, and measurement guides
+scripts/       A/B measurement scripts
 ```
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the build environment, the CI gates
+(`make check` runs them), and commit conventions. This project follows the
+[Contributor Covenant](CODE_OF_CONDUCT.md).
+
+## Security
+
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Third-party components keep their own licenses:
+
+- `reed-solomon/` is MIT ([reed-solomon/LICENSE](reed-solomon/LICENSE)): a fork of the Sia
+  Foundation's [reed_solomon_rs](https://github.com/SiaFoundation/reed_solomon_rs), itself a
+  port of [klauspost/reedsolomon](https://github.com/klauspost/reedsolomon).
+- `proto/protos/jito/` is Apache-2.0 ([LICENSE](proto/protos/jito/LICENSE)), from
+  [jito-labs/mev-protos](https://github.com/jito-labs/mev-protos).
+- `bench/fixtures/shreds_100.bin` and `shreds_data_complete_100.bin` are Apache-2.0
+  ([LICENSE-APACHE](bench/fixtures/LICENSE-APACHE)), from
+  [jito-labs/shredstream-proxy](https://github.com/jito-labs/shredstream-proxy).
+- Building with `--features afxdp` links [xdpilone](https://crates.io/crates/xdpilone)
+  (EUPL-1.2).
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for
+inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed
+as above, without any additional terms or conditions.
