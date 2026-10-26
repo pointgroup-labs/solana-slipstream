@@ -1,30 +1,37 @@
 syntax = "proto3";
 package slipstream;
 
-// Transaction message containing the raw transaction data and metadata.
+// One delivered transaction: its serialized body plus the metadata slipstream attaches.
 // Signature and account keys are raw bytes (not base58) for zero-copy performance.
 // Clients should base58-encode on their side if needed for display.
 message Transaction {
+  // The transaction's first signature, 64 raw bytes.
   bytes signature = 1;
+  // The transaction exactly as it appeared on the wire: legacy, v0, or v1
+  // (SIMD-0385). A decoder that predates v1 rejects those.
   bytes data = 2;
   uint64 slot = 3;
+  // Reserved; always false.
   bool unverified_match = 4;
-  // Timestamp when the first shred for this TX was received (nanoseconds since Unix epoch).
-  // Used for precise latency measurement: received_at_ns -> slot_confirmed.
+  // When this server first observed the transaction, in nanoseconds since the
+  // Unix epoch: the kernel receive stamp of its shred bytes, or, for a tx-ready
+  // source, when the provider's message was handled.
   uint64 received_at_ns = 5;
-  // Account keys involved in this transaction (raw 32-byte public keys).
-  // Pre-extracted to allow server-side filtering without deserializing the transaction.
+  // The message's static account keys (raw 32-byte public keys), pre-extracted so
+  // clients can filter without deserializing `data`. Addresses loaded through
+  // address lookup tables are not included.
   repeated bytes account_keys = 6;
 }
 
-// Service for streaming transactions reconstructed from shreds.
+// Live feed of Solana transactions decoded from shreds.
 service SlipstreamService {
-  // Stream transactions as they are reconstructed from shreds
+  // Server-streams every transaction that passes the request's account filter.
   rpc StreamTransactions(StreamTransactionsRequest) returns (stream Transaction) {}
 }
 
-// Transaction streaming request.
+// Subscription parameters for StreamTransactions.
 message StreamTransactionsRequest {
-  // Filter by account (empty denotes no filtering).
+  // Base58 account keys; a transaction passes when its account keys include any
+  // of them. Leave empty to receive every transaction.
   repeated string accounts = 1;
 }
