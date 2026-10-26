@@ -62,3 +62,26 @@ fn a_mainnet_alpenglow_slot_walks_whole_on_the_prefix_path() {
     assert_eq!(sigs.len(), SLOT_TXS);
     assert_eq!(via_prefix, SLOT_TXS);
 }
+
+#[test]
+fn a_footer_rebuilt_by_reed_solomon_is_sampled_once() {
+    // The 32 coding shreds of slot 461817150's footer set, then the footer's own data shred.
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../bench/fixtures/alpenglow_footer_set.bin");
+    let shreds = load_len_prefixed(&path);
+    let (coding, footer) = shreds.split_at(shreds.len() - 1);
+
+    let mut decoder = ShredDecoder::new();
+    decoder.process_packets_arrival(coding, 1_000);
+    assert_eq!(
+        decoder.drain_block_end_latency().len(),
+        1,
+        "rebuilt from coding alone"
+    );
+
+    decoder.process_packets_arrival(footer, 2_000);
+    assert!(
+        decoder.drain_block_end_latency().is_empty(),
+        "its own copy arrives as a duplicate"
+    );
+}

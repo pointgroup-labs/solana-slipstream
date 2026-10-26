@@ -17,4 +17,6 @@ Neither 100-packet extract contains a sentinel: `shreds_100.bin` holds 58 data a
 
 `alpenglow_slot_data.bin` is every data shred (320, index order, no coding shreds) of mainnet slot 461817150, captured from a validator's retransmit feed after Alpenglow went live. Shred 0 opens the slot with a `BlockHeader` block marker and the slot carries a `BlockFooter` before its closing tick batch; `decoder/tests/alpenglow_block_markers.rs` walks it. Same len-prefixed format.
 
-`shreds_fec_complete.bin` and `alpenglow_slot_data.bin` are captured mainnet wire bytes contributed under the project license (MIT OR Apache-2.0).
+`alpenglow_footer_set.bin` is the 32 coding shreds of slot 461817150's footer FEC set (index 256), followed by that set's first data shred — the one carrying the `BlockFooter` marker. `alpenglow_block_markers.rs` rebuilds the footer from the coding shreds alone. Same len-prefixed format.
+
+`shreds_fec_complete.bin`, `alpenglow_slot_data.bin` and `alpenglow_footer_set.bin` are captured mainnet wire bytes contributed under the project license (MIT OR Apache-2.0).
