@@ -50,10 +50,15 @@ fn a_mainnet_alpenglow_slot_walks_whole_on_the_prefix_path() {
         }
     }
 
-    let m = decoder.metrics();
+    let m = decoder.metrics().clone();
     assert_eq!(m.prefix_walks_died, 0);
     assert_eq!(m.prefix_markers_skipped, 2, "the header and the footer");
     assert_eq!(m.deserialize_errors, 0);
+    assert_eq!(
+        decoder.drain_block_end_latency().len(),
+        1,
+        "one footer, one sample"
+    );
     assert_eq!(sigs.len(), SLOT_TXS);
     assert_eq!(via_prefix, SLOT_TXS);
 }

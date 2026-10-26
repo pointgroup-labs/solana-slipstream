@@ -133,6 +133,7 @@ struct WorkerMetricsSnapshot {
     pub latency_us: Vec<u64>,
     /// Per-slot decode output drained since the previous metrics request.
     pub slot_decode_stats: Vec<SlotDecodeStats>,
+    pub block_end_latency_us: Vec<i64>,
 }
 
 pub enum WorkerRequest {
@@ -207,6 +208,8 @@ pub struct CollectedMetrics {
     pub resync_avail_lead_us: Vec<i64>,
     /// Readiness: the ordered emission's `Instant` minus resync's, `CLOCK_MONOTONIC`.
     pub resync_ready_lead_us: Vec<i64>,
+    /// See `ShredDecoder::drain_block_end_latency`.
+    pub block_end_latency_us: Vec<i64>,
 }
 
 /// Distributes shred packets across N workers by `slot % num_workers`, so each
@@ -435,6 +438,7 @@ impl ParallelDecoder {
         let mut total_tracked_fec_sets = 0usize;
         let mut max_highest_slot = 0u64;
         let mut merged_latency: Vec<u64> = Vec::new();
+        let mut block_end_latency_us: Vec<i64> = Vec::new();
         let mut slot_decode_stats: AHashMap<Slot, SlotDecodeStats> = AHashMap::new();
 
         let deadline = std::time::Instant::now() + Duration::from_millis(100);
@@ -454,6 +458,7 @@ impl ParallelDecoder {
                     total_tracked_fec_sets += snapshot.tracked_fec_sets;
                     max_highest_slot = max_highest_slot.max(snapshot.highest_slot);
                     merged_latency.extend_from_slice(&snapshot.latency_us);
+                    block_end_latency_us.extend_from_slice(&snapshot.block_end_latency_us);
                     for slot_stat in snapshot.slot_decode_stats {
                         let entry =
                             slot_decode_stats
@@ -495,6 +500,7 @@ impl ParallelDecoder {
             slot_decode_stats,
             resync_avail_lead_us,
             resync_ready_lead_us,
+            block_end_latency_us,
         }
     }
 
@@ -806,6 +812,7 @@ fn worker_loop(
                     highest_slot: decoder.highest_slot(),
                     latency_us: emitter.drain_latency(),
                     slot_decode_stats: decoder.drain_slot_decode_stats(),
+                    block_end_latency_us: decoder.drain_block_end_latency(),
                 };
                 let _ = metrics_tx.try_send(WorkerMessage::Metrics(Box::new(snapshot)));
             }

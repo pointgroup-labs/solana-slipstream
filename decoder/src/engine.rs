@@ -745,6 +745,9 @@ pub struct ShredDecoder {
     disable_speculative: bool,
     /// Shadow hole resync's channel to its own thread — see `crate::resync`. `None` while off.
     resync: Option<ResyncShadow>,
+    /// Arrival minus the leader's `BlockFooter` clock, µs, one per slot; drained by the
+    /// metrics round-trip. Capped so a decoder nobody drains cannot grow it without bound.
+    block_end_latency_us: Vec<i64>,
 }
 
 impl ShredDecoder {
@@ -809,6 +812,7 @@ impl ShredDecoder {
             slot_fec_sets_seen: AHashMap::with_capacity(slot_capacity),
             disable_speculative: std::env::var("SLIPSTREAM_NO_SPECULATIVE").is_ok(),
             resync: None,
+            block_end_latency_us: Vec::new(),
         }
     }
 
@@ -976,6 +980,13 @@ impl ShredDecoder {
         {
             self.metrics.resync_events_dropped += 1;
         }
+    }
+
+    /// Samples since the last drain: kernel arrival of a slot's footer shred minus the leader's own
+    /// `block_producer_time_nanos`, the one leader-side wall clock Alpenglow puts on the wire.
+    /// Signed: the two clocks are only NTP-aligned.
+    pub fn drain_block_end_latency(&mut self) -> Vec<i64> {
+        std::mem::take(&mut self.block_end_latency_us)
     }
 
     pub fn metrics(&self) -> &ShredMetrics {
@@ -1552,6 +1563,11 @@ impl ShredDecoder {
             }
         }
 
+        // A block component starts its own FEC set, so only a set's first shred can open a footer.
+        let footer_producer_ns = (index == fec_set_index)
+            .then(|| block_footer_producer_ns(&shred_info.payload))
+            .flatten();
+
         let raw_data_for_fec = if self.fec_enabled && index >= fec_set_index {
             Some(shred_info.raw_data.clone())
         } else {
@@ -1630,6 +1646,12 @@ impl ShredDecoder {
             }
         }
         self.metrics.shreds_added += 1;
+        if let Some(producer_ns) = footer_producer_ns
+            && self.block_end_latency_us.len() < MAX_BLOCK_END_SAMPLES
+        {
+            self.block_end_latency_us
+                .push(now_ns.wrapping_sub(producer_ns) as i64 / 1_000);
+        }
 
         self.updated_slots.insert(slot);
 
@@ -3297,6 +3319,9 @@ fn read_short_vec_len_partial(data: &[u8], pos: &mut usize) -> PartialParse<usiz
 /// body length (agave `entry/src/block_component.rs`).
 const BLOCK_MARKER_HEAD_LEN: usize = 13;
 
+/// ~14 minutes of slots: far beyond one metrics interval, small enough to bound an undrained decoder.
+const MAX_BLOCK_END_SAMPLES: usize = 4096;
+
 /// Bytes taken by the block marker whose zero entry count starts `rest`. A zero body is not a
 /// marker but an empty batch before a one-entry batch, which spells exactly that; every real
 /// marker body carries at least its version tag. Unknown variants are refused, so the walk fails
@@ -3322,6 +3347,20 @@ fn block_marker_len(rest: &[u8]) -> PartialParse<usize> {
     } else {
         PartialParse::Complete(len)
     }
+}
+
+/// `block_producer_time_nanos` of the V1 `BlockFooter` marker opening `payload`: variant 0, version
+/// tag 1, then `bank_hash` (32 B) before the u64 (agave `entry/src/block_component.rs`). Mid-set
+/// shreds can start with the same bytes, which is why the caller also demands a FEC-set start.
+fn block_footer_producer_ns(payload: &[u8]) -> Option<u64> {
+    const PRODUCER_TIME: usize = BLOCK_MARKER_HEAD_LEN + 1 + 32;
+    let head = payload.get(..PRODUCER_TIME + 8)?;
+    let body = u16::from_le_bytes([head[11], head[12]]) as usize;
+    (head[..8] == [0; 8]
+        && head[8..11] == [1, 0, 0]
+        && body > 1 + 32 + 8
+        && head[BLOCK_MARKER_HEAD_LEN] == 1)
+        .then(|| u64::from_le_bytes(head[PRODUCER_TIME..].try_into().unwrap()))
 }
 
 #[inline(always)]
@@ -4353,6 +4392,41 @@ mod tests {
 
         assert_eq!(decoder.metrics().deserialize_errors, 0);
         assert!(decoder.decoded_slots.contains(&800));
+    }
+
+    fn block_footer_at(producer_ns: u64) -> Vec<u8> {
+        let mut marker = block_footer();
+        marker[BLOCK_MARKER_HEAD_LEN + 1 + 32..][..8].copy_from_slice(&producer_ns.to_le_bytes());
+        marker
+    }
+
+    #[test]
+    fn a_footer_opening_its_fec_set_reports_block_end_latency_once() {
+        let footer = legacy_data_shred(900, 0, true, &block_footer_at(4_990_000_000));
+        let mut decoder = ShredDecoder::new();
+        decoder.process_packets_arrival(std::slice::from_ref(&footer), 5_000_000_000);
+        decoder.process_packets_arrival(std::slice::from_ref(&footer), 5_002_000_000);
+
+        assert_eq!(decoder.drain_block_end_latency(), vec![10_000]);
+        assert!(decoder.drain_block_end_latency().is_empty());
+    }
+
+    #[test]
+    fn footer_bytes_inside_a_fec_set_are_not_a_block_end() {
+        let shred = legacy_data_shred(901, 3, true, &block_footer_at(4_990_000_000));
+        let mut decoder = ShredDecoder::new();
+        decoder.process_packets_arrival(std::slice::from_ref(&shred), 5_000_000_000);
+
+        assert!(decoder.drain_block_end_latency().is_empty());
+    }
+
+    #[test]
+    fn a_leader_clock_ahead_of_ours_reads_negative() {
+        let footer = legacy_data_shred(902, 0, true, &block_footer_at(5_001_000_000));
+        let mut decoder = ShredDecoder::new();
+        decoder.process_packets_arrival(std::slice::from_ref(&footer), 5_000_000_000);
+
+        assert_eq!(decoder.drain_block_end_latency(), vec![-1_000]);
     }
 
     #[test]
