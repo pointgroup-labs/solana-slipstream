@@ -14,14 +14,16 @@ use serde::{Deserialize, Serialize};
 pub struct ShrederConfig {
     /// Human-readable label for logs and the TX_RACE metrics column. When unset,
     /// the source factory defaults it to `shreder` (or `shreder-N` when several
-    /// `[[shreder]]` entries are configured) so columns stay distinguishable.
+    /// `[[tx_ready_sources]]` entries with `type = "shreder"` are configured) so
+    /// columns stay distinguishable.
     #[serde(default)]
     pub name: Option<String>,
 
     /// Master switch. When `false` this source is skipped: it takes no race slot
     /// and constructs no client. With no tx-ready source enabled at all, the
     /// shred path delivers unraced (slipstream behaves as before). Defaults to
-    /// `true` so a present `[[shreder]]` entry is active without extra keys.
+    /// `true` so a present `[[tx_ready_sources]]` entry with `type = "shreder"`
+    /// is active without extra keys.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 
@@ -51,13 +53,13 @@ pub struct ShrederConfig {
     /// entirely in config.
     ///
     /// Under top-level `subscribe_all` this must be unset: the source then
-    /// subscribes to everything via a single `account_exclude` sentinel (see
+    /// subscribes to everything via a single excluded sentinel account (see
     /// `firehose_exclude_account`), and a per-source list here would leave it
     /// narrower than the shred arm. Config validation rejects the combination.
     #[serde(default)]
     pub account_include: Option<Vec<String>>,
 
-    /// Sole `account_exclude` entry sent when this source subscribes to every
+    /// Sole excluded account sent when this source subscribes to every
     /// transaction (i.e. when its resolved `account_include` is empty under
     /// top-level `subscribe_all`).
     ///
@@ -65,8 +67,8 @@ pub struct ShrederConfig {
     /// serve an all-empty filter — verified against the live endpoint. Excluding
     /// an address that never appears leaves everything matching.
     ///
-    /// Overridable because the default is public in this repository and
-    /// `account_exclude` is enforced server-side: anyone who reads it can add the
+    /// Overridable because the default is public in this repository and the
+    /// exclusion is enforced server-side: anyone who reads it can add the
     /// sentinel to their own transactions' account keys and disappear from this
     /// arm while the shred arm still sees them. Rotate to a private 32-byte
     /// base58 address to close that.

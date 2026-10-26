@@ -14,7 +14,8 @@
 //!
 //! Everything arriving here is attacker-influenced — the endpoint scheme may be
 //! plaintext `http://`. The **body** is the authority for both the signature and
-//! the account keys, never the separately-supplied `signatures` field.
+//! the account keys, never the separate signature list the service also sends,
+//! which the schema does not decode at all.
 //!
 //! # Clock
 //!
@@ -40,9 +41,7 @@ use tonic::{Request, metadata::MetadataValue, transport::Endpoint};
 use crate::tx_delivery::{SpanKeys, TxSink};
 
 use solana_slipstream_proto::shreder_binary::{
-    SubscribeBinaryTransactionsRequest, SubscribeBinaryTransactionsResponse,
-    SubscribeRequestFilterBinaryTransactions,
-    shreder_binary_service_client::ShrederBinaryServiceClient,
+    AccountFilter, Subscription, TxEvent, shreder_binary_service_client::ShrederBinaryServiceClient,
 };
 
 pub use config::ShrederConfig;
@@ -50,10 +49,10 @@ pub use config::ShrederConfig;
 use super::{TxReadySource, TxSourceCtx, unix_now_ns};
 
 /// The single filter key we register with the server. The server unions all
-/// filters in the map; one keyed entry carrying `account_include` is enough.
+/// filters in the map; one keyed entry is enough.
 const FILTER_KEY: &str = "slipstream";
 
-/// Default sole `account_exclude` entry used to subscribe to EVERY transaction.
+/// Default sole `none_of_accounts` entry used to subscribe to EVERY transaction.
 ///
 /// The all-`0xFF` pubkey: off the ed25519 curve, so no private key exists, and
 /// not reachable as a PDA except by inverting sha256. Nothing legitimately holds
@@ -109,9 +108,10 @@ impl<S: TxSink> ShrederSource<S> {
         }
     }
 
-    /// Connect, subscribe, and stream until `exit` is set, reconnecting with
-    /// exponential backoff on any transport/stream error. Returns only after the
-    /// exit flag is observed. Driven by the [`TxReadySource::run`] impl below.
+    /// Connect, subscribe, and stream until `ctx.shutdown` is cancelled,
+    /// reconnecting with exponential backoff on any transport/stream error.
+    /// Returns only after cancellation is observed. Driven by the
+    /// [`TxReadySource::run`] impl below.
     async fn run_loop(&self) {
         // `programs=0` would read as "streams nothing", which is the opposite of
         // what the firehose subscription asks for — see `subscribe_filter`.
@@ -168,45 +168,49 @@ impl<S: TxSink> ShrederSource<S> {
     /// # Why the firehose is an *exclusion*, not an empty filter
     ///
     /// An all-empty filter looks like it should mean "match everything": the
-    /// field numbers in `shreder_binary.proto` are a verbatim copy of
-    /// Yellowstone's, whose matcher short-circuits every list when it is empty.
-    /// That reading is **wrong for this server** — verified against the live
-    /// endpoint, an all-empty filter does not stream. The proto's own comment
-    /// agrees and we did not believe it: "at least one of these account keys must
-    /// be present" makes an empty include list unsatisfiable, not universal.
+    /// service numbers its filter fields like Yellowstone's transaction filter,
+    /// whose matcher short-circuits every list when it is empty. That reading is
+    /// **wrong for this server** — verified against the live endpoint, an
+    /// all-empty filter does not stream. Read as "touch at least one of these
+    /// accounts", an empty include list is unsatisfiable, not universal.
     ///
     /// What the server does honour is a filter whose only constraint is an
     /// exclusion. Excluding one account that never appears leaves every
-    /// transaction matching, so a single throwaway address in `account_exclude`
+    /// transaction matching, so a single throwaway address in `none_of_accounts`
     /// is the firehose. That is what this sends.
     ///
     /// # The address is a knob, not a constant, on purpose
     ///
     /// Whatever address ships here is public to anyone reading this repository,
-    /// and `account_exclude` is honoured server-side: a competitor who adds the
-    /// sentinel to its own transactions' account keys makes them invisible to
-    /// this arm while the shred arm still sees them. That is a cheap, targeted
-    /// way to win every race against us on the transactions that matter most.
+    /// and the exclusion is honoured server-side: anyone who adds the sentinel to
+    /// their own transactions' account keys hides them from this arm while the
+    /// shred arm still sees them, which skews the race.
     /// `firehose_exclude_account` exists so an operator can rotate to a private
     /// value; the default is only a default.
-    fn subscribe_filter(&self) -> SubscribeRequestFilterBinaryTransactions {
+    fn subscribe_filter(&self) -> AccountFilter {
         if self.account_include.is_empty() {
-            return SubscribeRequestFilterBinaryTransactions {
-                account_include: Vec::new(),
-                account_exclude: vec![
+            return AccountFilter {
+                any_of_accounts: Vec::new(),
+                none_of_accounts: vec![
                     self.config
                         .firehose_exclude_account
                         .clone()
                         .unwrap_or_else(|| DEFAULT_FIREHOSE_EXCLUDE.to_string()),
                 ],
-                account_required: Vec::new(),
             };
         }
-        SubscribeRequestFilterBinaryTransactions {
-            account_include: self.account_include.clone(),
-            account_exclude: Vec::new(),
-            account_required: Vec::new(),
+        AccountFilter {
+            any_of_accounts: self.account_include.clone(),
+            none_of_accounts: Vec::new(),
         }
+    }
+
+    fn subscribe_request(&self) -> Subscription {
+        // Always ONE keyed entry: an empty `filters` map registers no filter at
+        // all and yields nothing.
+        let mut filters = HashMap::new();
+        filters.insert(FILTER_KEY.to_string(), self.subscribe_filter());
+        Subscription { filters }
     }
 
     /// One connect → subscribe → drain cycle, bumping `received` per message.
@@ -240,17 +244,10 @@ impl<S: TxSink> ShrederSource<S> {
 
         // Request half: an unbounded channel whose sender we hold for the whole
         // session. Dropping it half-closes the stream and the server ends the
-        // subscription, so `_req_tx` must outlive the drain loop below.
-        let (req_tx, req_rx) =
-            tokio::sync::mpsc::unbounded_channel::<SubscribeBinaryTransactionsRequest>();
-        // Always ONE keyed entry: an empty `transactions` map registers no filter
-        // at all and yields nothing.
-        let mut filters = HashMap::new();
-        filters.insert(FILTER_KEY.to_string(), self.subscribe_filter());
+        // subscription, so `req_tx` must outlive the drain loop below.
+        let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel::<Subscription>();
         req_tx
-            .send(SubscribeBinaryTransactionsRequest {
-                transactions: filters,
-            })
+            .send(self.subscribe_request())
             .map_err(|_| anyhow::anyhow!("failed to send shreder subscribe request"))?;
 
         let mut request = Request::new(UnboundedReceiverStream::new(req_rx));
@@ -271,9 +268,9 @@ impl<S: TxSink> ShrederSource<S> {
             self.config.endpoint
         );
 
-        // Registered ONCE for the whole session and pinned across iterations.
-        // The old code built a fresh `exit_wait()` inside the loop, so every
-        // single transaction registered and cancelled a 100 ms timer.
+        // Registered ONCE for the whole session and pinned across iterations, so
+        // a firehose-rate stream does not register and drop a waiter per
+        // transaction.
         let cancelled = self.ctx.shutdown.cancelled();
         tokio::pin!(cancelled);
 
@@ -281,11 +278,11 @@ impl<S: TxSink> ShrederSource<S> {
             tokio::select! {
                 // Cancellation is checked FIRST, deliberately. With `biased` the
                 // arms are polled in order and a completed arm ends the
-                // iteration — so putting the stream first (as this loop used to)
-                // means a saturated stream never polls the shutdown arm at all,
-                // and the source keeps running after the process asked it to
-                // stop. Polling a registered `CancellationToken` is an atomic
-                // load; it costs nothing to put it ahead of the network read.
+                // iteration — so putting the stream first means a saturated
+                // stream never polls the shutdown arm at all, and the source
+                // keeps running after the process asked it to stop. Polling a
+                // registered `CancellationToken` is an atomic load; it costs
+                // nothing to put it ahead of the network read.
                 biased;
                 _ = &mut cancelled => return Ok(()),
                 msg = stream.message() => {
@@ -303,14 +300,14 @@ impl<S: TxSink> ShrederSource<S> {
     }
 
     /// Decode one response and hand it to the shared delivery seam.
-    fn handle_response(&self, resp: SubscribeBinaryTransactionsResponse) {
-        let Some(update) = resp.transaction else {
+    fn handle_response(&self, event: TxEvent) {
+        let Some(tx_in_slot) = event.tx_in_slot else {
             return;
         };
-        let Some(bt) = update.transaction else {
+        let Some(tx) = tx_in_slot.tx else {
             return;
         };
-        if bt.binary_transaction.is_empty() {
+        if tx.body.is_empty() {
             return;
         }
 
@@ -322,18 +319,19 @@ impl<S: TxSink> ShrederSource<S> {
         // The body is the authority for BOTH the signature and the account keys,
         // so the `signature` we publish always matches the `data` we publish —
         // the invariant the shred path holds by construction, where `signature`
-        // is literally a slice of the same buffer as `data`. `bt.signatures` is
-        // ignored: it is a second, independently-supplied copy that a buggy or
-        // hostile peer can make disagree with the body.
-        let Some((signature, account_keys)) = parse_body(&bt.binary_transaction) else {
+        // is literally a slice of the same buffer as `data`. The service's
+        // separate signature list is left out of the schema: it is a second,
+        // independently-supplied copy that a buggy or hostile peer can make
+        // disagree with the body.
+        let Some((signature, account_keys)) = parse_body(&tx.body) else {
             // Neither gate has run yet, but nothing has been allocated either:
             // the parse is a walk over the buffer, not a decode into SDK types.
-            // Counted AND surfaced. The counter alone had no reader anywhere in
-            // the tree, so a vendor wire-format change looked identical to "this
-            // source simply loses every race": a healthy stream, a rising message
-            // count, zero deliveries, and no signal. Logged on the first failure
-            // and every 10_000th after, which names the fault immediately without
-            // one `warn!` per message at firehose rate.
+            // Counted AND surfaced: the counter has no reader outside tests, so
+            // on its own a vendor wire-format change would look identical to
+            // "this source simply loses every race": a healthy stream, a rising
+            // message count, zero deliveries, and no signal. Logged on the first
+            // failure and every 10_000th after, which names the fault immediately
+            // without one `warn!` per message at firehose rate.
             let n = self.decode_failures.fetch_add(1, Ordering::Relaxed) + 1;
             if n == 1 || n.is_multiple_of(10_000) {
                 warn!(
@@ -352,7 +350,7 @@ impl<S: TxSink> ShrederSource<S> {
         // 64, so the shred arm's copy re-gates as First and is delivered twice)
         // and publish `slot = 0` to every subscriber. Drop instead: a copy we
         // cannot place in a slot is worse than no copy.
-        if update.slot == 0 {
+        if tx_in_slot.slot == 0 {
             let n = self.decode_failures.fetch_add(1, Ordering::Relaxed) + 1;
             if n == 1 || n.is_multiple_of(10_000) {
                 warn!(
@@ -367,10 +365,10 @@ impl<S: TxSink> ShrederSource<S> {
         self.ctx.forward(
             self.src_id,
             &signature,
-            update.slot,
+            tx_in_slot.slot,
             observed_ns,
             account_keys,
-            bt.binary_transaction,
+            tx.body,
         );
     }
 
@@ -516,9 +514,7 @@ mod tests {
     use crate::filter_registry::FilterRegistry;
     use crate::server_metrics::ServerMetrics;
     use crate::tx_delivery::{DeliveryCtx, ServerSink};
-    use solana_slipstream_proto::shreder_binary::{
-        BinaryTransaction, SubscribeUpdateBinaryTransaction,
-    };
+    use solana_slipstream_proto::shreder_binary::{EncodedTx, TxInSlot};
 
     /// A source wired to a real delivery seam, plus the receiver a subscriber
     /// would hold. `register(None)` stands in for "somebody wants everything", so
@@ -557,14 +553,10 @@ mod tests {
         (source, rx, guard)
     }
 
-    fn response(body: Bytes, slot: u64) -> SubscribeBinaryTransactionsResponse {
-        SubscribeBinaryTransactionsResponse {
-            filters: vec!["slipstream".to_string()],
-            transaction: Some(SubscribeUpdateBinaryTransaction {
-                transaction: Some(BinaryTransaction {
-                    signatures: vec![],
-                    binary_transaction: body,
-                }),
+    fn response(body: Bytes, slot: u64) -> TxEvent {
+        TxEvent {
+            tx_in_slot: Some(TxInSlot {
+                tx: Some(EncodedTx { body }),
                 slot,
             }),
         }
@@ -621,10 +613,7 @@ mod tests {
     #[test]
     fn an_empty_response_is_ignored_without_counting_a_decode_failure() {
         let (source, mut rx, _guard) = source_with_receiver();
-        source.handle_response(SubscribeBinaryTransactionsResponse {
-            filters: vec![],
-            transaction: None,
-        });
+        source.handle_response(TxEvent { tx_in_slot: None });
         source.handle_response(response(Bytes::new(), 300_000_000));
 
         assert!(rx.try_recv().is_err());
@@ -640,11 +629,11 @@ mod tests {
         let f = source.subscribe_filter();
 
         assert!(
-            f.account_include.is_empty() && f.account_required.is_empty(),
+            f.any_of_accounts.is_empty(),
             "nothing may constrain which transactions match"
         );
         assert_eq!(
-            f.account_exclude,
+            f.none_of_accounts,
             vec![DEFAULT_FIREHOSE_EXCLUDE.to_string()],
             "exactly one exclusion — an all-empty filter is not served"
         );
@@ -660,13 +649,13 @@ mod tests {
     }
 
     /// An operator rotating to a private sentinel is the documented defence
-    /// against a competitor tagging its transactions with the public default.
+    /// against anyone tagging their transactions with the public default.
     #[test]
     fn a_configured_sentinel_overrides_the_public_default() {
         let (mut source, _rx, _guard) = source_with_receiver();
         let mine = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK".to_string();
         source.config.firehose_exclude_account = Some(mine.clone());
-        assert_eq!(source.subscribe_filter().account_exclude, vec![mine]);
+        assert_eq!(source.subscribe_filter().none_of_accounts, vec![mine]);
     }
 
     /// A scoped run must not carry the exclusion: `account_include` already
@@ -678,10 +667,55 @@ mod tests {
         source.account_include = vec!["675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8".to_string()];
         let f = source.subscribe_filter();
 
-        assert_eq!(f.account_include.len(), 1);
+        assert_eq!(f.any_of_accounts.len(), 1);
         assert!(
-            f.account_exclude.is_empty(),
+            f.none_of_accounts.is_empty(),
             "the sentinel belongs to the firehose path only"
+        );
+    }
+
+    // Encoded by the previous schema, which ran against the live service.
+    const FIREHOSE_SUBSCRIPTION_HEX: &str = "1a3c0a0a736c697073747265616d122e222c4a454b4e566e6b626f336a6d61356e524542424a43446f584656654b6b4435365633784b7276526d57784647";
+    const SCOPED_SUBSCRIPTION_HEX: &str = "1a6a0a0a736c697073747265616d125c1a2c3637356b5058394d48546a53327a7431716672314e5948757a654c5866514d394832347746535574314d70381a2c43414d4d437a6f35594c387734564646384b5648724b323247475573703556546157376772724b677257714b";
+    // Also carries a matched-filter name and a 64-byte signature list, which this
+    // schema leaves out and must skip.
+    const TX_EVENT_HEX: &str = "0a0a736c697073747265616d22540a4c0a40090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909091a08deadbeef010203041080c6868f01";
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    #[test]
+    fn schema_is_wire_identical_to_the_service() {
+        use solana_slipstream_proto::prost::Message;
+
+        let (mut source, _rx, _guard) = source_with_receiver();
+        assert_eq!(
+            hex(&source.subscribe_request().encode_to_vec()),
+            FIREHOSE_SUBSCRIPTION_HEX
+        );
+        source.account_include = vec![
+            "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8".to_string(),
+            "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK".to_string(),
+        ];
+        assert_eq!(
+            hex(&source.subscribe_request().encode_to_vec()),
+            SCOPED_SUBSCRIPTION_HEX
+        );
+
+        let event = TxEvent::decode(unhex(TX_EVENT_HEX).as_slice()).expect("decode");
+        let tx_in_slot = event.tx_in_slot.expect("tx_in_slot");
+        assert_eq!(tx_in_slot.slot, 300_000_000);
+        assert_eq!(
+            tx_in_slot.tx.expect("tx").body.as_ref(),
+            &[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04]
         );
     }
 }

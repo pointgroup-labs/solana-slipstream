@@ -4,6 +4,10 @@
 //! downstream consumers (e.g. a bot crate) can depend on the wire types
 //! without pulling in the decoder or listener.
 
+/// The prost these types were generated against, so a consumer can encode and
+/// decode them without pinning a matching version.
+pub use prost;
+
 pub mod slipstream {
     tonic::include_proto!("slipstream");
 }
