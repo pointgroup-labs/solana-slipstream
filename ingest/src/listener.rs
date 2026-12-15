@@ -48,9 +48,10 @@ const MIN_PACKET_SIZE: usize = 64;
 /// `SLIPSTREAM_LISTENER_CORES`. See `pin_listener_thread` for why this cannot be
 /// the per-listener `thread_id`.
 ///
-/// Only the Linux `pin_listener_thread` reads this, so it is dead code against
-/// the stub on other targets — same situation as `parse_core_spec` below.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+/// Advanced by the SPAWNING thread, in `ShredListener::new`. Read inside each
+/// new thread it dealt cores in scheduler order instead, so every restart
+/// re-rolled placement: one put both busy readers of a source on one core,
+/// at 54-58 µs run-queue wait per wake against ~0.
 static LISTENER_PIN_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// Kernel receive buffer (16MB) to absorb bursts without drops. Linux silently
@@ -206,10 +207,11 @@ impl ShredListener {
                 retransmit: config.retransmit.clone(),
             };
 
+            let pin_seq = LISTENER_PIN_SEQ.fetch_add(1, Ordering::Relaxed);
             let handle = thread::Builder::new()
                 .name(format!("shred-recv-{}", thread_id))
                 .spawn(move || {
-                    pin_listener_thread(thread_id);
+                    pin_listener_thread(thread_id, pin_seq);
                     receiver_loop(socket, worker_senders, num_workers, exit, metrics, settings);
                 })?;
 
@@ -822,7 +824,7 @@ fn route_batch(
 /// other services, and Tier-1 isolated-core deployments opt in explicitly via
 /// the env var.
 #[cfg(target_os = "linux")]
-fn pin_listener_thread(thread_id: usize) {
+fn pin_listener_thread(thread_id: usize, seq: usize) {
     use std::mem;
 
     // Independent of the core map: an operator may want real-time receive
@@ -836,7 +838,6 @@ fn pin_listener_thread(thread_id: usize) {
     if cores.is_empty() {
         return;
     }
-    let seq = LISTENER_PIN_SEQ.fetch_add(1, Ordering::Relaxed);
     let core = pinned_core_for(&cores, seq);
 
     let cpuset_bytes = std::mem::size_of::<libc::cpu_set_t>();
@@ -860,7 +861,7 @@ fn pin_listener_thread(thread_id: usize) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn pin_listener_thread(_thread_id: usize) {}
+fn pin_listener_thread(_thread_id: usize, _seq: usize) {}
 
 /// Core for the `seq`-th listener thread spawned in this process.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
