@@ -118,8 +118,8 @@ Startup waits up to 30 s per Jito source for the first heartbeat, then continues
 | `auth_token` | unset (auth off) | none | Every request must carry `authorization: <token>`. The comparison is byte-for-byte and constant-time, with no `Bearer ` prefix. Without TLS the token crosses the wire in cleartext. |
 | `tls_cert_path`, `tls_key_path` | unset | Set both or neither: with only one, startup fails. | PEM certificate chain and private key. Unset means plaintext. |
 
-If the gRPC server cannot start (unreadable TLS file, port in use), it logs `gRPC server error: …`
-and the process **keeps running without gRPC**. Check for that line after any `[server]` change.
+If the gRPC server cannot start (unreadable TLS file, port in use), the process exits with an error
+that names the file or address.
 
 ### `[[tx_ready_sources]]`
 
@@ -164,8 +164,7 @@ loaded through lookup tables are never matched, and they are not in `account_key
 |---|---|
 | `[]` | Every transaction. |
 | `[A, …]` | Transactions touching `A, …`, whether or not those keys appear in `account_include`. |
-| Some entries invalid (not base58, not 32 bytes) | The invalid entries are dropped silently, with no error. The rest apply. |
-| Non-empty, every entry invalid | Not an error. The client's filter ends up empty, so it receives whatever the other registrations admit: everything if any of them is unfiltered, their union otherwise, and nothing if it is the only one. |
+| Any entry invalid (not base58, not 32 bytes) | Rejected with `INVALID_ARGUMENT`, naming the entry's index. |
 | More than 10,000 entries | Rejected with `INVALID_ARGUMENT`. |
 
 So `account_include` never narrows or widens what a client receives. It decides what flows when

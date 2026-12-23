@@ -443,7 +443,7 @@ fn main() -> anyhow::Result<()> {
         tx_sender.clone(),
         server_metrics.clone(),
         filter_registry.clone(),
-    );
+    )?;
 
     // Worker-direct emit: each decoder worker owns a GrpcEmitter and broadcasts
     // transactions straight to gRPC subscribers. The packet path is a single hop
