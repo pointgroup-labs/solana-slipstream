@@ -740,6 +740,9 @@ pub struct ShredDecoder {
     /// cross-FEC join, full-slot) skips these, so a speculatively-emitted tx is never
     /// re-emitted no matter which path later decodes the set. Evicted with the slot.
     emitted_sigs: AHashMap<Slot, AHashSet<Bytes>>,
+    /// What the slot walk found, awaiting its place in `emitted_sigs`: hashing it in there first
+    /// would hold those very transactions back. `settle_walked` runs before anything can ask.
+    walked_sigs: Vec<(Slot, Vec<Bytes>)>,
     /// Signatures hole resync delivered, per slot (`drain_resync`). Kept apart from
     /// `emitted_sigs` on purpose: the ordered paths must still deliver these.
     resync_emitted: AHashMap<Slot, AHashSet<Bytes>>,
@@ -821,6 +824,7 @@ impl ShredDecoder {
             slot_prefix_emitted: AHashMap::with_capacity(slot_capacity),
             prefix_retry_slots: AHashSet::with_capacity(slot_capacity),
             emitted_sigs: AHashMap::with_capacity(slot_capacity),
+            walked_sigs: Vec::new(),
             resync_emitted: AHashMap::new(),
             slot_decode_stats: AHashMap::with_capacity(slot_capacity),
             slot_fec_sets_seen: AHashMap::with_capacity(slot_capacity),
@@ -1307,6 +1311,7 @@ impl ShredDecoder {
         // Before the sets decode: a set not ending on a chunk boundary is re-parsed whole (p90
         // 4 µs), which what the prefix walk already found need not wait for.
         results.drain(..).for_each(&mut *emit);
+        self.settle_walked();
         let mut completed = std::mem::take(&mut self.completed_fec_sets);
         for fec_id in completed.drain(..) {
             if !self.disable_fec_set_path {
@@ -1441,6 +1446,7 @@ impl ShredDecoder {
                                 .checked_add(prev_fec_prefix_len)
                                 .is_some_and(|next_index| index == next_index)
                             {
+                                self.settle_walked();
                                 self.try_speculative_emit(
                                     fec_id,
                                     prev_fec_prefix_len,
@@ -2353,6 +2359,19 @@ impl ShredDecoder {
         for tx in txs {
             seen.insert(tx.signature.clone());
         }
+        self.offer_emitted(slot, txs, emit_ns);
+    }
+
+    fn settle_walked(&mut self) {
+        for (slot, signatures) in self.walked_sigs.drain(..) {
+            self.emitted_sigs
+                .entry(slot)
+                .or_default()
+                .extend(signatures);
+        }
+    }
+
+    fn offer_emitted(&mut self, slot: Slot, txs: &[DecodedTransaction], emit_ns: u64) {
         if self.resync.as_ref().is_some_and(|r| r.live()) {
             let txs = txs
                 .iter()
@@ -2378,6 +2397,7 @@ impl ShredDecoder {
         slot: Slot,
         mut txs: Vec<DecodedTransaction>,
     ) -> Vec<DecodedTransaction> {
+        debug_assert!(self.walked_sigs.iter().all(|&(walked, _)| walked != slot));
         // `retain` in place: the overwhelmingly common outcome is that nothing is
         // filtered, and collecting into a fresh Vec would allocate and move every
         // survivor for that no-op.
@@ -2536,7 +2556,9 @@ impl ShredDecoder {
         if new_txs.is_empty() {
             return prefix_len;
         }
-        self.record_emitted(slot, &new_txs, arrival_ns);
+        let signatures = new_txs.iter().map(|tx| tx.signature.clone()).collect();
+        self.walked_sigs.push((slot, signatures));
+        self.offer_emitted(slot, &new_txs, arrival_ns);
         self.slot_stats_mut(slot).slot_prefix_results += 1;
         self.metrics.txs_delivered_speculative += new_txs.len() as u64;
         self.record_decode_result(slot, new_txs.len());
