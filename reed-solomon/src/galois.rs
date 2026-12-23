@@ -99,18 +99,36 @@ mod simd {
     }
 
     /// Calls `one(p_in, p_out)` per VEC-byte chunk, unrolled UNROLL times,
-    /// then once for any remaining whole VEC, then hands the byte tail to
-    /// `tail`. `#[inline(always)]` so the closure inherits the caller's
-    /// target_feature context.
+    /// then once for any remaining whole VEC. A remainder is covered by one
+    /// vector overlapping the last whole chunk; `short` runs only when the
+    /// slice is shorter than a vector. `#[inline(always)]` so the closure
+    /// inherits the caller's target_feature context.
+    ///
+    /// Merkle shards are 987 bytes, 27 past a 32-byte boundary: a byte-wise
+    /// remainder was modelled at ~45 % of each GFNI multiply.
     #[inline(always)]
     pub(super) fn slice_loop<const VEC: usize, const UNROLL: usize>(
         input: &[u8],
         out: &mut [u8],
         mut one: impl FnMut(*const u8, *mut u8),
-        tail: impl FnOnce(&[u8], &mut [u8]),
+        short: impl FnOnce(&[u8], &mut [u8]),
     ) {
         debug_assert_eq!(input.len(), out.len());
         let stride = VEC * UNROLL;
+        if input.len() < VEC {
+            return short(input, out);
+        }
+
+        // Computed before the loop touches `out`, stored after it: the bytes it
+        // shares with the last whole chunk come out the same either way, so an
+        // accumulating `one` never applies twice.
+        let last_at = input.len() - VEC;
+        let last = (!input.len().is_multiple_of(VEC)).then(|| {
+            let mut last = [0u8; VEC];
+            last.copy_from_slice(&out[last_at..]);
+            one(input[last_at..].as_ptr(), last.as_mut_ptr());
+            last
+        });
 
         let mut in_u = input.chunks_exact(stride);
         let mut out_u = out.chunks_exact_mut(stride);
@@ -124,13 +142,15 @@ mod simd {
             }
         }
 
-        let mut in_s = in_u.remainder().chunks_exact(VEC);
-        let mut out_s = out_u.into_remainder().chunks_exact_mut(VEC);
-        for (in_block, out_block) in (&mut in_s).zip(&mut out_s) {
+        let in_s = in_u.remainder().chunks_exact(VEC);
+        let out_s = out_u.into_remainder().chunks_exact_mut(VEC);
+        for (in_block, out_block) in in_s.zip(out_s) {
             one(in_block.as_ptr(), out_block.as_mut_ptr());
         }
 
-        tail(in_s.remainder(), out_s.into_remainder());
+        if let Some(last) = last {
+            out[last_at..].copy_from_slice(&last);
+        }
     }
 
     #[cfg(test)]
@@ -313,7 +333,9 @@ mod tests {
 
     #[test]
     fn dispatch_matches_scalar_all_coeffs() {
-        let lengths = [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 100, 257, 1024];
+        let lengths = [
+            0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 100, 257, 923, 987, 1024,
+        ];
         let input: Vec<u8> = (0..1024u32).map(|x| (x ^ (x >> 3)) as u8).collect();
         for &n in &lengths {
             for coeff in [0u8, 1, 2, 3, 5, 7, 13, 17, 31, 100, 128, 200, 254, 255] {

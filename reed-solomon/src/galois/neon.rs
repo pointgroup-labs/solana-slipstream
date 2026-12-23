@@ -91,7 +91,8 @@ mod tests {
     #[test]
     fn matches_scalar_exhaustive() {
         let lengths = [
-            0usize, 1, 7, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 100, 127, 128, 255, 256, 1024,
+            0usize, 1, 7, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 100, 127, 128, 255, 256, 923,
+            987, 1024,
         ];
         let input: Vec<u8> = (0..1024).map(|i| (i & 0xFF) as u8).collect();
 
