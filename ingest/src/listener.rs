@@ -24,6 +24,8 @@ use socket2::{Domain, Protocol, Socket, Type};
 use crate::{
     listener_metrics::ListenerMetrics, race::ShredRaceTracker, retransmit::ShredRetransmitter,
 };
+#[cfg(target_os = "linux")]
+use solana_slipstream_decoder::affinity;
 use solana_slipstream_decoder::parallel::{WorkerRequest, WorkerRouting, route_to_workers};
 
 /// Receive buffer per datagram: 65536 bytes (max UDP payload + 1).
@@ -150,6 +152,18 @@ impl Default for ListenerConfig {
     }
 }
 
+impl ListenerConfig {
+    /// The kernel copies a multicast datagram to every matching socket: SO_REUSEPORT shares out
+    /// unicast only, so each extra thread would receive the whole feed again.
+    fn receive_threads(&self) -> usize {
+        if self.multicast_groups.is_empty() {
+            self.num_threads
+        } else {
+            self.num_threads.min(1)
+        }
+    }
+}
+
 pub struct ShredListener {
     handles: Vec<JoinHandle<()>>,
     exit: Arc<AtomicBool>,
@@ -177,18 +191,28 @@ impl ShredListener {
         exit: Arc<AtomicBool>,
         metrics: Arc<ListenerMetrics>,
     ) -> io::Result<Self> {
+        let num_threads = config.receive_threads();
+        if num_threads < config.num_threads {
+            log::warn!(
+                "{}: running 1 receive thread instead of {}: every socket of a multicast listener \
+                 receives the full feed",
+                config.bind_addr,
+                config.num_threads,
+            );
+        }
+
         info!(
             "Listener binding to {} ({} threads, SO_REUSEPORT, mcast_groups={:?}, mcast_iface={:?}, device={:?})",
             config.bind_addr,
-            config.num_threads,
+            num_threads,
             config.multicast_groups,
             config.multicast_iface,
             config.bind_device,
         );
 
-        let mut handles = Vec::with_capacity(config.num_threads);
+        let mut handles = Vec::with_capacity(num_threads);
 
-        for thread_id in 0..config.num_threads {
+        for thread_id in 0..num_threads {
             let socket = create_reuseport_socket(
                 config.bind_addr,
                 &config.multicast_groups,
@@ -300,9 +324,13 @@ fn create_reuseport_socket(
 
     socket.bind(&addr.into())?;
 
-    // Multicast group memberships. For multicast reception with SO_REUSEPORT,
-    // every per-thread socket must join the group so the kernel fans deliveries out.
     if !multicast_groups.is_empty() {
+        // Linux by default also delivers groups joined by OTHER sockets on the host, which would
+        // book another source's feed on the same port to this one.
+        #[cfg(target_os = "linux")]
+        if let Err(e) = socket.set_multicast_all_v4(false) {
+            log::warn!("IP_MULTICAST_ALL=0 failed ({e}); groups joined elsewhere may leak in");
+        }
         let iface = multicast_iface.unwrap_or(Ipv4Addr::UNSPECIFIED);
         for group in multicast_groups {
             if !group.is_multicast() {
@@ -395,12 +423,6 @@ fn receiver_loop_single(
                     continue;
                 }
                 let packet = packet_from_filled_buffer(&mut recv_buffer);
-                // Past the race filter this packet is a first arrival, which is
-                // exactly what a co-located validator wants: one copy, at the
-                // earliest time any source delivered it.
-                if let Some(rt) = &settings.retransmit {
-                    rt.offer(&packet);
-                }
                 // Stamped after the race filter — see the mmsg loop for why.
                 if batch_start.is_none() {
                     batch_start = Some(std::time::Instant::now());
@@ -421,7 +443,7 @@ fn receiver_loop_single(
                         &mut drops,
                         &metrics,
                         &mut batch_start,
-                        settings.raw_shreds_only,
+                        &settings,
                     );
                     last_send = std::time::Instant::now();
                 }
@@ -440,7 +462,7 @@ fn receiver_loop_single(
                         &mut drops,
                         &metrics,
                         &mut batch_start,
-                        settings.raw_shreds_only,
+                        &settings,
                     );
                     last_send = std::time::Instant::now();
                 }
@@ -464,7 +486,7 @@ fn receiver_loop_single(
             &mut drops,
             &metrics,
             &mut batch_start,
-            settings.raw_shreds_only,
+            &settings,
         );
     }
 
@@ -549,8 +571,6 @@ fn receiver_loop_mmsg(
         })
         .collect();
 
-    let mut addrs: Vec<libc::sockaddr_storage> = vec![unsafe { std::mem::zeroed() }; mmsg_batch];
-
     // Per-message control buffer for the SCM_TIMESTAMPNS cmsg. Sized for one
     // timespec; the kernel never grows it, but it does overwrite msg_controllen
     // with the bytes actually written, so we reset it before each recvmmsg below.
@@ -564,10 +584,6 @@ fn receiver_loop_mmsg(
             let mut hdr: libc::mmsghdr = unsafe { std::mem::zeroed() };
             hdr.msg_hdr.msg_iov = &mut iovecs[i] as *mut libc::iovec;
             hdr.msg_hdr.msg_iovlen = 1;
-            hdr.msg_hdr.msg_name =
-                &mut addrs[i] as *mut libc::sockaddr_storage as *mut libc::c_void;
-            hdr.msg_hdr.msg_namelen =
-                std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
             if timestamping {
                 hdr.msg_hdr.msg_control = control_bufs[i].as_mut_ptr() as *mut libc::c_void;
                 hdr.msg_hdr.msg_controllen = cmsg_space as _;
@@ -637,7 +653,7 @@ fn receiver_loop_mmsg(
                             &mut drops,
                             &metrics,
                             &mut batch_start,
-                            settings.raw_shreds_only,
+                            &settings,
                         );
                         last_send = std::time::Instant::now();
                     }
@@ -692,10 +708,6 @@ fn receiver_loop_mmsg(
             // Re-point this slot's iovec after packet handoff; large datagrams
             // replace the slot allocation, while small shreds reuse it.
             iovecs[i].iov_base = slots[i].chunk_mut().as_mut_ptr() as *mut libc::c_void;
-            // See the single-recv loop: first arrivals only, one copy each.
-            if let Some(rt) = &settings.retransmit {
-                rt.offer(&packet);
-            }
             // Stamped only for packets that actually enter the batch. Stamping
             // before the race filter leaks across drains: a drain of pure
             // duplicates leaves `batch` empty, so the flush below is skipped and
@@ -721,7 +733,7 @@ fn receiver_loop_mmsg(
                 &mut drops,
                 &metrics,
                 &mut batch_start,
-                settings.raw_shreds_only,
+                &settings,
             );
             last_send = std::time::Instant::now();
         }
@@ -738,7 +750,7 @@ fn receiver_loop_mmsg(
             &mut drops,
             &metrics,
             &mut batch_start,
-            settings.raw_shreds_only,
+            &settings,
         );
     }
 
@@ -760,7 +772,7 @@ fn route_batch(
     drops: &mut u64,
     metrics: &ListenerMetrics,
     batch_start: &mut Option<std::time::Instant>,
-    raw_shreds_only: bool,
+    settings: &ReceiverSettings,
 ) {
     if batch.is_empty() {
         *batch_start = None;
@@ -786,9 +798,14 @@ fn route_batch(
             worker_senders,
             full_drops: drops,
             compact: true,
-            shred_only: raw_shreds_only,
+            shred_only: settings.raw_shreds_only,
         },
     );
+    // Past the race filter these are first arrivals, which is exactly what a co-located validator
+    // wants. After routing: waking the mirror's thread is a syscall the decoders need not wait on.
+    if let Some(rt) = &settings.retransmit {
+        batch.iter().for_each(|packet| rt.offer(packet));
+    }
     batch.clear();
     arrivals.clear();
 
@@ -797,6 +814,13 @@ fn route_batch(
     } else {
         // Some sub-batches were dropped. Forwarded = total − newly dropped.
         let newly_dropped = *drops - drops_before;
+        // `route_to_workers` leaves exactly the shed packets in the routing buffers.
+        if let Some(race) = &settings.race {
+            routing_buffers
+                .iter()
+                .flatten()
+                .for_each(|packet| race.forget(packet));
+        }
         metrics.add_dropped(newly_dropped);
         metrics.add_forwarded(count.saturating_sub(newly_dropped));
     }
@@ -825,38 +849,14 @@ fn route_batch(
 /// the env var.
 #[cfg(target_os = "linux")]
 fn pin_listener_thread(thread_id: usize, seq: usize) {
-    use std::mem;
-
     // Independent of the core map: an operator may want real-time receive
     // threads without dictating placement.
     solana_slipstream_decoder::parallel::apply_rt_priority("listener", thread_id);
 
-    let Ok(spec) = std::env::var("SLIPSTREAM_LISTENER_CORES") else {
-        return;
-    };
-    let cores = parse_core_spec(&spec);
-    if cores.is_empty() {
-        return;
-    }
-    let core = pinned_core_for(&cores, seq);
-
-    let cpuset_bytes = std::mem::size_of::<libc::cpu_set_t>();
-    let mut cpuset: libc::cpu_set_t = unsafe { mem::zeroed() };
-    unsafe {
-        libc::CPU_ZERO(&mut cpuset);
-        libc::CPU_SET(core, &mut cpuset);
-    }
-
-    let pid = 0; // 0 = calling thread
-    let rc = unsafe { libc::sched_setaffinity(pid, cpuset_bytes, &cpuset) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        log::warn!(
-            "listener thread {}: sched_setaffinity(core {}) failed ({}), running unpinned",
-            thread_id,
-            core,
-            err
-        );
+    let cores = affinity::cores_from_env("SLIPSTREAM_LISTENER_CORES");
+    if !cores.is_empty() {
+        let core = pinned_core_for(&cores, seq);
+        affinity::pin_current_thread(&format!("listener {thread_id}"), &[core]);
     }
 }
 
@@ -867,15 +867,6 @@ fn pin_listener_thread(_thread_id: usize, _seq: usize) {}
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn pinned_core_for(cores: &[usize], seq: usize) -> usize {
     cores[seq % cores.len()]
-}
-
-// Only `pin_listener_thread`'s Linux path calls this outside tests, so it
-// reads as dead code on the non-Linux `pin_listener_thread` stub above.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_core_spec(spec: &str) -> Vec<usize> {
-    spec.split(',')
-        .filter_map(|t| t.trim().parse().ok())
-        .collect()
 }
 
 #[cfg(test)]
@@ -914,6 +905,17 @@ mod tests {
         assert_eq!(spread(&cores, &sources, true), vec![6, 6, 6, 5]);
     }
 
+    fn settings(race: Option<Arc<ShredRaceTracker>>) -> ReceiverSettings {
+        ReceiverSettings {
+            batch_size: 1,
+            batch_timeout: Duration::from_millis(1),
+            source_id: 0,
+            raw_shreds_only: true,
+            race,
+            retransmit: None,
+        }
+    }
+
     #[test]
     fn channel_full_drops_are_visible_in_metrics_immediately() {
         use crossbeam_channel::bounded;
@@ -939,7 +941,7 @@ mod tests {
             &mut drops,
             &metrics,
             &mut batch_start,
-            false,
+            &settings(None),
         );
 
         assert_eq!(drops, 1);
@@ -1027,13 +1029,50 @@ mod tests {
     }
 
     #[test]
-    fn parse_core_spec_parses_and_trims() {
-        assert_eq!(parse_core_spec("6, 7"), vec![6, 7]);
+    fn a_multicast_listener_runs_one_receive_thread() {
+        let unicast = ListenerConfig {
+            num_threads: 4,
+            ..ListenerConfig::default()
+        };
+        assert_eq!(unicast.receive_threads(), 4);
+        let multicast = ListenerConfig {
+            multicast_groups: vec![Ipv4Addr::new(233, 84, 178, 1)],
+            ..unicast
+        };
+        assert_eq!(multicast.receive_threads(), 1);
     }
 
     #[test]
-    fn parse_core_spec_rejects_empty_and_garbage() {
-        assert_eq!(parse_core_spec(""), Vec::<usize>::new());
-        assert_eq!(parse_core_spec("a,b"), Vec::<usize>::new());
+    fn a_packet_shed_by_a_full_worker_can_still_be_won_by_another_source() {
+        let race = Arc::new(ShredRaceTracker::new(2, 32));
+        let shred = |slot: u64| {
+            let mut p = vec![0u8; 88];
+            p[64] = 0xA5;
+            p[65..73].copy_from_slice(&slot.to_le_bytes());
+            Bytes::from(p)
+        };
+        let (shed, routed) = (shred(100), shred(101));
+        assert!(race.should_forward(0, &shed, 1));
+        assert!(race.should_forward(0, &routed, 1));
+
+        // Zero capacity and nobody receiving: worker 0 is full. Worker 1 has room.
+        let (full_tx, _full_rx) = crossbeam_channel::bounded(0);
+        let (free_tx, _free_rx) = crossbeam_channel::bounded(1);
+        let metrics = ListenerMetrics::default();
+        route_batch(
+            &[full_tx, free_tx],
+            2,
+            &mut vec![shed.clone(), routed.clone()],
+            &mut vec![1, 1],
+            &mut [Vec::new(), Vec::new()],
+            &mut [Vec::new(), Vec::new()],
+            &mut 0,
+            &metrics,
+            &mut None,
+            &settings(Some(race.clone())),
+        );
+
+        assert!(race.should_forward(1, &shed, 2));
+        assert!(!race.should_forward(1, &routed, 2));
     }
 }

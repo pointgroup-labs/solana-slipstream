@@ -106,6 +106,7 @@ impl PacketFingerprint {
 /// A shred is immutable, so two honest copies cannot differ at all. When they
 /// do, these say which half to look at.
 #[derive(Debug, Default)]
+#[repr(align(128))]
 struct MismatchStats {
     total: AtomicU64,
     head: AtomicU64,
@@ -178,6 +179,13 @@ impl ShredRaceTracker {
                 }
                 false
             }
+        }
+    }
+
+    /// The winning copy was shed before it reached a decoder; let another source's copy through.
+    pub fn forget(&self, packet: &[u8]) {
+        if let Some(key) = ShredRaceKey::from_packet(packet) {
+            self.race.forget(key);
         }
     }
 
@@ -389,5 +397,15 @@ mod tests {
     fn non_shred_packets_are_forwarded() {
         let race = ShredRaceTracker::new(1, 32);
         assert!(race.should_forward(0, &[1, 2, 3], 1_000));
+    }
+
+    #[test]
+    fn a_shed_winner_lets_the_next_copy_through() {
+        let race = ShredRaceTracker::new(2, 32);
+        let p = packet(10, 7);
+        assert!(race.should_forward(0, &p, 1_000));
+        race.forget(&p);
+        assert!(race.should_forward(1, &p, 6_000));
+        assert!(!race.should_forward(0, &p, 7_000));
     }
 }

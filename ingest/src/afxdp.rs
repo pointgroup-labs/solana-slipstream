@@ -30,7 +30,10 @@ use crate::listener_metrics::ListenerMetrics;
 use crate::race::ShredRaceTracker;
 use crate::retransmit::ShredRetransmitter;
 use crate::xdp_loader::XdpShredRedirect;
-use solana_slipstream_decoder::parallel::{WorkerRequest, WorkerRouting, route_to_workers};
+use solana_slipstream_decoder::{
+    affinity,
+    parallel::{WorkerRequest, WorkerRouting, route_to_workers},
+};
 
 /// Minimum accepted frame size, matching the UDP path's `MIN_PACKET_SIZE`.
 const MIN_FRAME_SIZE: usize = 64;
@@ -300,7 +303,7 @@ impl AfXdpReceiver {
                         // that fills it — the frame is still in L1 when it is
                         // read. Steering a port to a queue therefore also
                         // chooses the core that will process it.
-                        pin_thread_to_core(queue_id as usize);
+                        affinity::pin_current_thread("afxdp-rx", &[queue_id as usize]);
                         receiver_loop(ReceiverLoop {
                             queue,
                             worker_senders,
@@ -702,13 +705,6 @@ fn receiver_loop(loop_state: ReceiverLoop) {
                 // The memcpy is ~1.2KB, tens of nanoseconds, against a target
                 // measured in tens of microseconds.
                 let packet = Bytes::copy_from_slice(payload);
-
-                // Only a first arrival is worth mirroring to the validator, and
-                // past the race filter above this is one.
-                if let Some(rt) = &retransmit {
-                    rt.offer(&packet);
-                }
-
                 batch.push(packet);
             }
             reader.release();
@@ -757,9 +753,19 @@ fn receiver_loop(loop_state: ReceiverLoop) {
                     shred_only: true,
                 },
             );
+            // After routing, as in the UDP listener's `route_batch`.
+            if let Some(rt) = &retransmit {
+                batch.iter().for_each(|packet| rt.offer(packet));
+            }
             let newly_dropped = drops - drops_before;
             if newly_dropped > 0 {
                 metrics.add_dropped(newly_dropped);
+                if let Some(race) = &race {
+                    routing_buffers
+                        .iter()
+                        .flatten()
+                        .for_each(|packet| race.forget(packet));
+                }
             }
             metrics.add_forwarded(count.saturating_sub(newly_dropped));
         }
@@ -908,28 +914,6 @@ fn frame_slice(umem: &Umem, desc: XdpDesc, frame_size: u64) -> &[u8] {
     unsafe {
         let base = chunk.addr.cast::<u8>().as_ptr().add(within);
         std::slice::from_raw_parts(base, desc.len as usize)
-    }
-}
-
-/// Pin the receiver thread to a single core so the kernel can't migrate it
-/// (cache thrash / NUMA latency). Mirrors `pin_worker_to_core` in the decoder.
-/// Logs a warning on failure (e.g. container without CAP_SYS_NICE) but continues.
-fn pin_thread_to_core(core_id: usize) {
-    use std::mem;
-
-    let cpuset_bytes = mem::size_of::<libc::cpu_set_t>();
-    let mut cpuset: libc::cpu_set_t = unsafe { mem::zeroed() };
-    unsafe {
-        libc::CPU_ZERO(&mut cpuset);
-        libc::CPU_SET(core_id, &mut cpuset);
-    }
-
-    let rc = unsafe { libc::sched_setaffinity(0, cpuset_bytes, &cpuset) };
-    if rc != 0 {
-        warn!(
-            "afxdp-rx: sched_setaffinity(core {core_id}) failed ({}), running unpinned",
-            io::Error::last_os_error()
-        );
     }
 }
 
