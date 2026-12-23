@@ -21,7 +21,7 @@
 use bytes::Bytes;
 use log::{debug, trace, warn};
 use lru::LruCache;
-use slipstream_reed_solomon::ReedSolomon;
+use slipstream_reed_solomon::{PreparedData, ReedSolomon};
 
 /// Coding shred header offsets (from Solana protocol).
 const SIZE_OF_CODING_SHRED_HEADERS: usize = 89;
@@ -308,6 +308,8 @@ pub struct FecSet {
     data_count: u16,
     coding_count: u16,
     recovered: bool,
+    /// Set while the set is one shard short, with the positions present then (data, then coding).
+    prepared: Option<(u128, PreparedData)>,
     /// Bitmask of positions filled by Reed-Solomon rather than wire arrival.
     /// Drives the race-vs-loss split: a later real shred on one of these
     /// positions means the race was won; a position never confirmed means the
@@ -335,6 +337,7 @@ impl FecSet {
             data_count: 0,
             coding_count: 0,
             recovered: false,
+            prepared: None,
             synthesized: 0,
         }
     }
@@ -487,7 +490,11 @@ impl FecSet {
             present.extend(self.coding_shreds.iter().map(|s| s.as_deref()));
 
             let rs = rs_cache.get_or_create(data_count, coding_count, metrics)?;
-            match rs.reconstruct_data_borrowed(&present) {
+            let prepared = self.prepared.take().and_then(|(before, prepared)| {
+                let last = (present_mask(&present) & !before).trailing_zeros() as usize;
+                rs.finish_data(prepared, &present, last).ok()
+            });
+            match prepared.map_or_else(|| rs.reconstruct_data_borrowed(&present), Ok) {
                 Ok(rebuilt) => rebuilt,
                 Err(e) => {
                     debug!(
@@ -523,6 +530,32 @@ impl FecSet {
         Some(recovered)
     }
 
+    /// One shard short of recoverable, with parity in hand: the rest of the recovery is worth
+    /// doing before that shard arrives.
+    pub fn can_prepare(&self) -> bool {
+        self.prepared.is_none()
+            && self.coding_count > 0
+            && !self.recovered
+            && self.data_count + self.coding_count + 1 == self.num_data_shreds
+    }
+
+    pub fn prepare_recovery(&mut self, rs_cache: &mut ReedSolomonCache, metrics: &mut FecMetrics) {
+        let (data_count, coding_count) = (self.data_shreds.len(), self.coding_shreds.len());
+        let Some(rs) = rs_cache.get_or_create(data_count, coding_count, metrics) else {
+            return;
+        };
+        let present: Vec<Option<&[u8]>> = self
+            .data_shreds
+            .iter()
+            .chain(&self.coding_shreds)
+            .map(|s| s.as_deref())
+            .collect();
+        self.prepared = rs
+            .prepare_data(&present)
+            .ok()
+            .map(|prepared| (present_mask(&present), prepared));
+    }
+
     #[allow(dead_code)]
     pub fn get_data_payloads(&self) -> Option<Vec<Bytes>> {
         if !self.is_complete() {
@@ -535,6 +568,15 @@ impl FecSet {
         }
         Some(payloads)
     }
+}
+
+/// At most 64 data and 64 coding positions (`parse_coding_shred`), so the mask is exact.
+fn present_mask(present: &[Option<&[u8]>]) -> u128 {
+    present
+        .iter()
+        .enumerate()
+        .filter(|(_, shard)| shard.is_some())
+        .fold(0, |mask, (i, _)| mask | 1 << i)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -626,6 +668,51 @@ impl Default for ReedSolomonCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prepared_set_recovers_the_original_shards() {
+        const SIZE: usize = 100;
+        let mut shards: Vec<Vec<u8>> = (0..8u8)
+            .map(|i| (0..SIZE).map(|b| i.wrapping_mul(37) ^ b as u8).collect())
+            .collect();
+        ReedSolomon::new(4, 4).unwrap().encode(&mut shards).unwrap();
+        let id = FecSetId {
+            slot: 1,
+            fec_set_index: 0,
+        };
+        let coding = |position: u16| CodingShredInfo {
+            slot: 1,
+            index: u32::from(position),
+            fec_set_index: 0,
+            num_data_shreds: 4,
+            num_coding_shreds: 4,
+            position,
+            payload: Bytes::from(shards[4 + usize::from(position)].clone()),
+            erasure_slice_size: SIZE,
+            data_shred_erasure_offset: 0,
+        };
+        let (mut cache, mut metrics) = (ReedSolomonCache::new(), FecMetrics::default());
+
+        let mut set = FecSet::new(id, 4, 4, SIZE, 0);
+        set.add_data_shred(2, Bytes::from(shards[2].clone()));
+        set.add_coding_shred(&coding(0));
+        assert!(!set.can_prepare());
+        set.add_coding_shred(&coding(3));
+        assert!(set.can_prepare());
+        set.prepare_recovery(&mut cache, &mut metrics);
+        assert!(set.prepared.is_some());
+        assert!(!set.can_prepare());
+
+        set.add_coding_shred(&coding(1));
+        let recovered = set
+            .try_recover_with_cache(&mut cache, &mut metrics)
+            .unwrap();
+        assert!(set.prepared.is_none());
+        assert_eq!(recovered.len(), 3);
+        for (position, shard) in recovered {
+            assert_eq!(shard, shards[usize::from(position)]);
+        }
+    }
 
     #[test]
     fn test_fec_set_creation() {

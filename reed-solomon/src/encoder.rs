@@ -5,7 +5,7 @@
 //! synchronous, in-memory codec.
 
 use crate::error::{Error, Result};
-use crate::galois::dot_slices;
+use crate::galois::{dot_slices, inv, mul, mul_slice_xor};
 use crate::matrix::Matrix;
 
 /// Reed-Solomon encoder.
@@ -327,6 +327,191 @@ impl ReedSolomon {
 
         self.solve_missing_data(present, shard_size)
     }
+
+    /// Does all but the last step of a recovery that is exactly one shard short.
+    ///
+    /// With `k - 1` shards the missing data has one degree of freedom left, so every missing
+    /// shard but one is `base + factor · free`. [`finish_data`](Self::finish_data) then needs
+    /// about `k + m` slice multiplies once the last shard is in, where solving from scratch needs
+    /// `m · k` and a matrix reduction.
+    pub fn prepare_data(&self, present: &[Option<&[u8]>]) -> Result<PreparedData> {
+        self.check_count(present)?;
+        let shard_size = common_size(present)?;
+        let k = self.data_shards;
+        let (known, mut missing): (Vec<usize>, Vec<usize>) =
+            (0..k).partition(|&i| present[i].is_some());
+        let parity_rows: Vec<usize> = (k..self.total_shards())
+            .filter(|&i| present[i].is_some())
+            .collect();
+        if known.len() + parity_rows.len() + 1 != k {
+            return Err(Error::WrongShardCount {
+                expected: k - 1,
+                actual: known.len() + parity_rows.len(),
+            });
+        }
+        let free = missing.pop().ok_or(Error::EmptyShard)?;
+        let m = missing.len();
+        if m == 0 {
+            return Ok(PreparedData {
+                free,
+                shard_size,
+                rows: Vec::new(),
+            });
+        }
+
+        let mut system = Matrix::zero_padded(m, m + k);
+        for (r, &j) in parity_rows.iter().enumerate() {
+            let row = self.matrix.row(j);
+            let columns = missing.iter().chain(&known).chain([&free]);
+            for (c, &i) in columns.enumerate() {
+                system.set(r, c, row[i]);
+            }
+            system.set(r, k + r, 1);
+        }
+        // Columns: missing (m) | known | free | identity (m), and m + known + 1 == k.
+        system.reduce()?;
+
+        let inputs: Vec<&[u8]> = known
+            .iter()
+            .chain(&parity_rows)
+            .filter_map(|&i| present[i])
+            .collect();
+        let free_column = m + known.len();
+        let coeffs: Vec<Vec<u8>> = (0..m)
+            .map(|r| {
+                let row = system.row(r);
+                [&row[m..free_column], &row[k..k + m]].concat()
+            })
+            .collect();
+        let coeff_rows: Vec<&[u8]> = coeffs.iter().map(Vec::as_slice).collect();
+        let mut bases: Vec<Vec<u8>> = (0..m).map(|_| vec![0u8; shard_size]).collect();
+        let out_refs: Vec<&mut [u8]> = bases.iter_mut().map(Vec::as_mut_slice).collect();
+        code_some_shards(&coeff_rows, &inputs, out_refs);
+
+        let rows = missing
+            .into_iter()
+            .zip(bases)
+            .enumerate()
+            .map(|(r, (index, base))| PreparedRow {
+                index,
+                factor: system.get(r, free_column),
+                base,
+            })
+            .collect();
+        Ok(PreparedData {
+            free,
+            shard_size,
+            rows,
+        })
+    }
+
+    /// Completes [`prepare_data`](Self::prepare_data) with shard `last`, which was absent then.
+    /// `present` is the same set plus `last`; the result is what
+    /// [`reconstruct_data_borrowed`](Self::reconstruct_data_borrowed) returns for it.
+    pub fn finish_data(
+        &self,
+        prepared: PreparedData,
+        present: &[Option<&[u8]>],
+        last: usize,
+    ) -> Result<Vec<(usize, Vec<u8>)>> {
+        self.check_count(present)?;
+        let PreparedData {
+            free,
+            shard_size,
+            mut rows,
+        } = prepared;
+        if common_size(present)? != shard_size {
+            return Err(Error::ShardSizeMismatch);
+        }
+        let value = present[last].ok_or(Error::EmptyShard)?;
+
+        let mut free_shard = vec![0u8; shard_size];
+        if last == free {
+            free_shard.copy_from_slice(value);
+        } else if let Some(row) = rows.iter().find(|row| row.index == last) {
+            let scale = inverse(row.factor)?;
+            dot_slices(&[scale, scale], &[value, &row.base], &mut free_shard);
+        } else if last >= self.data_shards {
+            let parity = self.matrix.row(last);
+            let factor = rows.iter().fold(parity[free], |sum, row| {
+                sum ^ mul(parity[row.index], row.factor)
+            });
+            let scale = inverse(factor)?;
+            let mut coeffs = vec![scale];
+            let mut inputs = vec![value];
+            for row in &rows {
+                coeffs.push(mul(scale, parity[row.index]));
+                inputs.push(&row.base);
+            }
+            for (i, shard) in present[..self.data_shards].iter().enumerate() {
+                if let Some(shard) = shard
+                    && i != free
+                    && rows.iter().all(|row| row.index != i)
+                {
+                    coeffs.push(mul(scale, parity[i]));
+                    inputs.push(shard);
+                }
+            }
+            dot_slices(&coeffs, &inputs, &mut free_shard);
+        } else {
+            return Err(Error::SingularMatrix);
+        }
+
+        rows.retain(|row| present[row.index].is_none());
+        for row in &mut rows {
+            mul_slice_xor(row.factor, &free_shard, &mut row.base);
+        }
+        let mut recovered: Vec<_> = rows.into_iter().map(|row| (row.index, row.base)).collect();
+        if present[free].is_none() {
+            recovered.push((free, free_shard));
+        }
+        Ok(recovered)
+    }
+
+    fn check_count(&self, present: &[Option<&[u8]>]) -> Result<()> {
+        if present.len() != self.total_shards() {
+            return Err(Error::WrongShardCount {
+                expected: self.total_shards(),
+                actual: present.len(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A recovery one shard short of solvable — see [`ReedSolomon::prepare_data`].
+#[derive(Debug, Clone)]
+pub struct PreparedData {
+    free: usize,
+    shard_size: usize,
+    rows: Vec<PreparedRow>,
+}
+
+/// Missing data shard `index` is `base + factor · free`.
+#[derive(Debug, Clone)]
+struct PreparedRow {
+    index: usize,
+    factor: u8,
+    base: Vec<u8>,
+}
+
+fn inverse(a: u8) -> Result<u8> {
+    match inv(a) {
+        0 => Err(Error::SingularMatrix),
+        inverse => Ok(inverse),
+    }
+}
+
+fn common_size(present: &[Option<&[u8]>]) -> Result<usize> {
+    let mut sizes = present.iter().flatten().map(|s| s.len());
+    let size = sizes.next().ok_or(Error::EmptyShard)?;
+    if size == 0 {
+        return Err(Error::EmptyShard);
+    }
+    if sizes.any(|s| s != size) {
+        return Err(Error::ShardSizeMismatch);
+    }
+    Ok(size)
 }
 
 /// Working-set block. Sized to fit one block per shard plus MUL_TABLE in L2;
@@ -539,6 +724,67 @@ mod tests {
             .collect();
         rs.encode(&mut shards).unwrap();
         assert!(rs.verify(&shards).unwrap());
+    }
+
+    #[test]
+    fn a_prepared_recovery_matches_the_full_solve_for_every_last_shard() {
+        for (k, parity) in [(32, 32), (5, 3), (1, 1)] {
+            let rs = ReedSolomon::new(k, parity).unwrap();
+            let total = k + parity;
+            let mut state = 1u64;
+            let mut next = || {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                state >> 33
+            };
+            let mut shards: Vec<Vec<u8>> = (0..total)
+                .map(|_| (0..987).map(|_| next() as u8).collect())
+                .collect();
+            rs.encode(&mut shards).unwrap();
+
+            for _ in 0..8 {
+                let mut order: Vec<usize> = (0..total).collect();
+                for i in (1..total).rev() {
+                    order.swap(i, next() as usize % (i + 1));
+                }
+                let mut present: Vec<Option<&[u8]>> = vec![None; total];
+                for &i in &order[..k - 1] {
+                    present[i] = Some(&shards[i]);
+                }
+                if present.iter().all(Option::is_none) {
+                    continue;
+                }
+                for &last in &order[k - 1..] {
+                    let prepared = rs.prepare_data(&present).unwrap();
+                    let mut with_last = present.clone();
+                    with_last[last] = Some(&shards[last]);
+                    // Another shard may land in the same batch as the last one needed.
+                    let extra = order[k - 1..].iter().copied().find(|&i| i != last);
+                    for also in [None, extra] {
+                        let mut now = with_last.clone();
+                        if let Some(also) = also {
+                            now[also] = Some(&shards[also]);
+                        }
+                        let got = rs.finish_data(prepared.clone(), &now, last).unwrap();
+                        let missing: Vec<usize> = (0..k).filter(|&i| now[i].is_none()).collect();
+                        assert_eq!(got.iter().map(|r| r.0).collect::<Vec<_>>(), missing);
+                        assert!(got.iter().all(|(i, shard)| *shard == shards[*i]));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preparing_needs_exactly_one_shard_short() {
+        let rs = ReedSolomon::new(4, 2).unwrap();
+        let shard = [1u8; 8];
+        for held in [2, 4] {
+            let present: Vec<Option<&[u8]>> =
+                (0..6).map(|i| (i < held).then_some(&shard[..])).collect();
+            assert!(rs.prepare_data(&present).is_err());
+        }
     }
 
     #[test]

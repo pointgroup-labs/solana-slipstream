@@ -39,5 +39,5 @@ mod error;
 mod galois;
 mod matrix;
 
-pub use encoder::ReedSolomon;
+pub use encoder::{PreparedData, ReedSolomon};
 pub use error::{Error, Result};

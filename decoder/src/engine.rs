@@ -96,6 +96,9 @@ const FEC_SETS_PER_SLOT: usize = 80;
 /// inner shred map so it doesn't rehash as shreds accumulate.
 const SHREDS_PER_SLOT: usize = 128;
 
+/// Two FEC sets: what one filled hole usually releases.
+const MAX_PREPARED_SHREDS: usize = 64;
+
 /// A slot further than this from `highest_slot_seen` is refused, so one bogus packet cannot move
 /// the retention window off the live chain.
 const MAX_SLOT_JUMP: Slot = 1000;
@@ -381,6 +384,7 @@ impl PrefixParser {
             let chunk: Bytes = self.buffer.split_to(consumed).freeze();
             let (mut run, mut first) = (0, 0);
             let positions = track_starts && self.exact;
+            out.reserve_exact(self.pending.len());
             for (tx_start, tx_end, spans) in self.pending.drain(..) {
                 out.push(DecodedTransaction {
                     data: chunk.slice(tx_start..tx_end),
@@ -1300,6 +1304,9 @@ impl ShredDecoder {
     /// Decode every set in `completed_fec_sets` and hand all pending results to `emit`.
     fn flush_completed(&mut self, arrival_ns: u64, emit: &mut dyn FnMut(DecodeResult)) {
         let mut results = std::mem::take(&mut self.batch_results);
+        // Before the sets decode: a set not ending on a chunk boundary is re-parsed whole (p90
+        // 4 µs), which what the prefix walk already found need not wait for.
+        results.drain(..).for_each(&mut *emit);
         let mut completed = std::mem::take(&mut self.completed_fec_sets);
         for fec_id in completed.drain(..) {
             if !self.disable_fec_set_path {
@@ -1487,7 +1494,7 @@ impl ShredDecoder {
             // gets: the batch that made it decodable, not the slot head.
             let batch_arrival = arrivals.iter().copied().max().unwrap_or(0);
             let mut fec_set_ids = std::mem::take(&mut self.updated_fec_sets);
-            for fec_set_id in fec_set_ids.drain() {
+            for &fec_set_id in &fec_set_ids {
                 self.try_fec_recovery(fec_set_id, batch_arrival);
                 // Per set, so one recovery's transactions never wait on the next one's.
                 if decode_inline {
@@ -1497,10 +1504,38 @@ impl ShredDecoder {
                     self.flush_completed(batch_arrival, emit);
                 }
             }
+            // Only once everything is emitted: this work serves a later packet.
+            for fec_set_id in fec_set_ids.drain() {
+                if let Some(fec_set) = self.fec_sets.get_mut(&fec_set_id)
+                    && fec_set.can_prepare()
+                {
+                    fec_set.prepare_recovery(&mut self.rs_cache, &mut self.fec_metrics);
+                    if speculate {
+                        self.prepare_walk(fec_set_id.slot);
+                    }
+                }
+            }
             self.updated_fec_sets = fec_set_ids;
             // `try_fec_recovery` fills it whether or not speculation is on, and an ungated path
             // would grow it forever.
             self.prefix_retry_slots.clear();
+        }
+    }
+
+    /// Grows the slot parser's buffer for the walk a coming recovery unblocks. The pages are
+    /// touched here because faulting them in costs that walk more than copying the shreds does.
+    fn prepare_walk(&mut self, slot: Slot) {
+        let (Some(slot_data), Some(progress)) = (
+            self.slots.get(&slot),
+            self.slot_prefix_emitted.get_mut(&slot),
+        ) else {
+            return;
+        };
+        let held = (slot_data.max_index + 1).saturating_sub(progress.shreds) as usize;
+        let buffer = &mut progress.parser.buffer;
+        buffer.reserve(held.min(MAX_PREPARED_SHREDS) * AVG_PAYLOAD_SIZE);
+        for page in buffer.spare_capacity_mut().iter_mut().step_by(4096) {
+            page.write(0);
         }
     }
 
@@ -2468,6 +2503,13 @@ impl ShredDecoder {
         let complete_index = slot_data.complete_index;
 
         let progress = slot_prefix_emitted.entry(slot).or_default();
+        // One growth for the run: a filled hole appends tens of shreds, and doubling the buffer
+        // on the way copies them again.
+        let run = (prev_len..)
+            .map_while(|index| slot_data.shreds.get(&index))
+            .map(|shred| shred.payload.len())
+            .sum();
+        progress.parser.buffer.reserve(run);
         let mut prefix_len = prev_len;
         while let Some(shred) = slot_data.shreds.get(&prefix_len) {
             progress.parser.append_at(
