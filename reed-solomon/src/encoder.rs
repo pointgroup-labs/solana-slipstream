@@ -5,7 +5,7 @@
 //! synchronous, in-memory codec.
 
 use crate::error::{Error, Result};
-use crate::galois::{mul_slice, mul_slice_xor};
+use crate::galois::dot_slices;
 use crate::matrix::Matrix;
 
 /// Reed-Solomon encoder.
@@ -455,24 +455,8 @@ fn process_block<'a, O: AsMut<[&'a mut [u8]]>>(
     inputs: &[&[u8]],
     mut outputs: O,
 ) {
-    for (r, out_chunk) in outputs.as_mut().iter_mut().enumerate() {
-        let coeffs = &matrix_rows[r];
-        let mut wrote = false;
-        for (c, &in_chunk) in inputs.iter().enumerate() {
-            let coeff = coeffs[c];
-            if coeff == 0 {
-                continue;
-            }
-            if !wrote {
-                mul_slice(coeff, in_chunk, out_chunk);
-                wrote = true;
-            } else {
-                mul_slice_xor(coeff, in_chunk, out_chunk);
-            }
-        }
-        if !wrote {
-            out_chunk.fill(0);
-        }
+    for (coeffs, out_chunk) in matrix_rows.iter().zip(outputs.as_mut()) {
+        dot_slices(&coeffs[..inputs.len()], inputs, out_chunk);
     }
 }
 
