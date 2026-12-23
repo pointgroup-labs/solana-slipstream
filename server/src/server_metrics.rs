@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) struct ServerMetrics {
     pub clients_connected: AtomicU64,
     pub clients_disconnected: AtomicU64,
+    /// Deliveries to clients: one transaction matched by two of them counts twice.
     pub transactions_sent: AtomicU64,
 }
 

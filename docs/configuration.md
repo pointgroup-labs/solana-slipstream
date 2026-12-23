@@ -69,7 +69,7 @@ feed the same decoder pool.
 |---|---|---|---|---|
 | `name` | string | unset | none | Label in logs and race columns. Unset shows as `source-<index>`. |
 | `bind_addr` | `ip:port` | required | none | UDP bind address. For a Jito source, its port is also the one advertised to the Block Engine. |
-| `num_threads` | integer | `listener.num_threads` | Not validated. `0` starts no receive thread and binds nothing. | Receive threads (one socket each). |
+| `num_threads` | integer | `listener.num_threads` | Not validated. `0` starts no receive thread and binds nothing. | Receive threads (one socket each). A source with `multicast_groups` runs at most one, because Linux copies a multicast datagram to every matching socket. |
 | `raw_shreds_only` | bool | `listener.raw_shreds_only` | none | Skips gateway batch-format detection. Use it only for feeds that never send transaction batches, because batch datagrams on such a source are not decoded. |
 | `multicast_groups` | array of IPv4 | `[]` | Each entry must be a multicast address. A failed join fails startup. | Groups joined after bind, e.g. DoubleZero edge groups. |
 | `multicast_iface` | IPv4 | unset (`0.0.0.0`: the kernel picks by route) | none | Local interface address used for the joins. |
@@ -114,9 +114,9 @@ Startup waits up to 30 s per Jito source for the first heartbeat, then continues
 | Key | Default | Validation | Meaning |
 |---|---|---|---|
 | `bind_addr` | `0.0.0.0:50051` | none | gRPC listen address. |
-| `broadcast_buffer_size` | `10000` | Must be `> 0`. `0` panics at startup, and validation doesn't catch it. | Broadcast channel capacity, in transactions. A subscriber that falls this far behind skips the overflow (logged as `Client … lagged, skipped N txs`). |
+| `broadcast_buffer_size` | `10000` | Must be `> 0`. | Broadcast channel capacity, in transactions. A subscriber that falls this far behind skips the overflow (logged as `Client … lagged, skipped N txs`). |
 | `auth_token` | unset (auth off) | none | Every request must carry `authorization: <token>`. The comparison is byte-for-byte and constant-time, with no `Bearer ` prefix. Without TLS the token crosses the wire in cleartext. |
-| `tls_cert_path`, `tls_key_path` | unset | none | PEM certificate chain and private key. TLS turns on only when **both** are set. With just one, the server binds plaintext and doesn't warn. |
+| `tls_cert_path`, `tls_key_path` | unset | Set both or neither: with only one, startup fails. | PEM certificate chain and private key. Unset means plaintext. |
 
 If the gRPC server cannot start (unreadable TLS file, port in use), it logs `gRPC server error: …`
 and the process **keeps running without gRPC**. Check for that line after any `[server]` change.
@@ -212,7 +212,7 @@ no client is connected:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--generate-config` | none | Prints an example TOML to stdout and exits. |
-| `--replay <pcap>` | none | Decodes a capture on one thread and logs every transaction signature, then per-slot counts and an FEC-set census. Switches to the gateway batch decoder if any packet is a batch. |
+| `--replay <pcap>` | none | Decodes a capture on one thread and logs every transaction signature, then per-slot counts and an FEC-set census. Gateway batches and shreds may be mixed in one capture. |
 | `--replay-delay-ms <ms>` | `0` | Sleeps after every packet. Shred replay then feeds one packet at a time instead of 64. |
 | `--full-slot-only` | off | Shred replay only: disables the FEC-set fast path, so every transaction comes from the full-slot decoder. |
 | `--profile-decoder <pcap>` | none | A tight single-threaded decode loop for profilers, using a fresh decoder per pass. Prints `profiled: … per_pass=… dup_sigs=…`. |
@@ -249,9 +249,8 @@ Parsing rules used in the tables below:
 - **presence**: on whenever the variable is set, to any value, including `0` and the empty
   string.
 - **core list**: comma-separated CPU indices, with optional whitespace around each one. Entries
-  that don't parse as integers are skipped silently, so ranges like `2-5` don't work. A list with
-  no valid entry behaves as if unset. Indices must be below 1024: a larger one panics the thread
-  being pinned, except in `SLIPSTREAM_RESYNC_CORES`, which drops them.
+  that aren't an integer below 1024 are skipped with a warning, so ranges like `2-5` don't work.
+  A list with no valid entry behaves as if unset.
 
 The CLI-backed variables (`LISTEN_ADDR` … `RUST_LOG`) are listed under [CLI](#cli) and parse
 exactly like their flags.
@@ -320,7 +319,7 @@ The shadow hole-resync is off by default and the server binary never turns it on
 
 | Variable | Parsing | Default | Effect |
 |---|---|---|---|
-| `SLIPSTREAM_RESYNC_CORES` | core list (indices of 1024 or more are dropped) | inherits the spawning thread's mask | **Linux.** Confines each resync thread to the listed set. |
+| `SLIPSTREAM_RESYNC_CORES` | core list | inherits the spawning thread's mask | **Linux.** Confines each resync thread to the listed set. |
 
 `SLIPSTREAM_BENCH_PCAP` belongs to the criterion benches in `bench/`; see
 [BENCHMARKS.md](../BENCHMARKS.md).
