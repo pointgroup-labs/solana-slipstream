@@ -70,6 +70,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
         env:
           CXXFLAGS: -DNO_PCLMUL
+      # Off by default and Linux-only, so nothing above compiles it.
+      - run: cargo clippy -p solana-slipstream -p solana-slipstream-ingest --all-targets --features afxdp --locked -- -D warnings
 
   test:
     runs-on: ubuntu-latest

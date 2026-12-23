@@ -193,10 +193,10 @@ socket buffer → `recvmmsg` copy). Treat it as a p99/backlog lever: it can remo
 kernel socket wait, but it cannot deliver a tx before the required shred bytes
 arrive.
 
-It is an API of the `solana-slipstream-ingest` crate behind its `afxdp` feature
-(Linux only): `AfXdpReceiver` + `AfXdpConfig`, documented in
-[ingest/README.md](../ingest/README.md#af_xdp). CI neither builds nor runs that
-feature; the code comments in `ingest/src/afxdp.rs` record its runs on mlx5 NICs.
+Build the server with `--features afxdp` (Linux only) and pass `--afxdp-iface`, or
+embed `AfXdpReceiver` + `AfXdpConfig` from the `solana-slipstream-ingest` crate, documented in
+[ingest/README.md](../ingest/README.md#af_xdp). CI builds the feature but cannot run
+it; the code comments in `ingest/src/afxdp.rs` record its runs on mlx5 NICs.
 
 ### Prerequisites
 

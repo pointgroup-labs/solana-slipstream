@@ -237,7 +237,7 @@ latency with no gRPC and no config file, and prints percentiles. Passing neither
 | Feature | Default | Effect |
 |---|---|---|
 | `jemalloc` | on | jemalloc as the global allocator. `--no-default-features` uses the system allocator. |
-| `afxdp` | off | Adds `--afxdp-iface` and `--afxdp-queues` on Linux, but the `solana-slipstream` binary **does not currently build with it**. The receiver is usable from the `solana-slipstream-ingest` crate (see [AF_XDP](#af_xdp-solana-slipstream-ingest-feature-afxdp-linux)). |
+| `afxdp` | off | Adds `--afxdp-iface` and `--afxdp-queues` on Linux: queues `0..n` of that device take over the UDP ports of every shred source, and the UDP listeners do not start. A source with `multicast_groups` is refused, because nothing would join its groups. The receiver is also usable from the `solana-slipstream-ingest` crate (see [AF_XDP](#af_xdp-solana-slipstream-ingest-feature-afxdp-linux)). |
 
 ## Environment variables
 
@@ -292,7 +292,7 @@ enabled `[[tx_ready_sources]]` entry does.
 
 ### AF_XDP (`solana-slipstream-ingest`, feature `afxdp`, Linux)
 
-These variables are for embedders of `AfXdpReceiver`; the server binary's AF_XDP flags don't build.
+These variables apply to the server binary's `--afxdp-iface` and to embedders of `AfXdpReceiver`.
 
 | Variable | Parsing | Default | Effect |
 |---|---|---|---|

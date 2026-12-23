@@ -47,11 +47,6 @@ mod server_metrics;
 mod tx_delivery;
 mod tx_source;
 
-#[cfg(all(target_os = "linux", feature = "afxdp"))]
-mod afxdp {
-    pub use solana_slipstream_ingest::afxdp::*;
-}
-
 mod proto {
     pub use solana_slipstream_proto::slipstream::*;
 }
@@ -519,9 +514,21 @@ fn main() -> anyhow::Result<()> {
                 "AF_XDP ingest on {} ({} queues) — UDP listeners disabled",
                 iface, args.afxdp_queues
             );
-            Some(afxdp::AfXdpReceiver::new(
-                iface,
-                args.afxdp_queues,
+            // Nothing would join the groups: that is the UDP listener's job, and it is not started.
+            if shred_sources.iter().any(|s| !s.multicast_groups.is_empty()) {
+                anyhow::bail!("--afxdp-iface cannot receive a source with multicast_groups");
+            }
+            Some(solana_slipstream_ingest::AfXdpReceiver::new(
+                solana_slipstream_ingest::AfXdpConfig {
+                    iface: iface.to_string(),
+                    queues: (0..args.afxdp_queues).collect(),
+                    // One entry per source, in order: a port's index is its race source id.
+                    divert_ports: shred_sources.iter().map(|s| s.bind_addr.port()).collect(),
+                    tunnel_dsts: Vec::new(),
+                    source_id_base: 0,
+                    race: race_tracker.clone(),
+                    retransmit: None,
+                },
                 worker_senders.clone(),
                 config.decoder.num_threads,
                 exit.clone(),
