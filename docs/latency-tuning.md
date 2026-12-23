@@ -131,6 +131,11 @@ Do not rely on `taskset`/`cset` alone: each worker re-pins itself at startup, wh
 overrides a `taskset` mask and fails under a cpuset that excludes core `i` (the
 worker then logs a warning and runs unpinned).
 
+`SLIPSTREAM_WORKER_SPIN_US=50` makes a worker poll its queue that long before parking. A parked
+worker costs about 1 µs to wake (1.1 µs against 0.15 µs measured on Zen 5). Use it only when the
+worker cores are reserved: the core stays busy between packets, which also slows whatever runs on
+its SMT sibling.
+
 Pin the **listener** receiver threads to the isolated set too, e.g.
 `SLIPSTREAM_LISTENER_CORES=6,7`. Threads are dealt across the list round-robin in
 spawn order, process-wide: every source's threads share one counter, so cores

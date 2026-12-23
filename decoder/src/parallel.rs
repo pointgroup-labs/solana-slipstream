@@ -18,12 +18,12 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ahash::AHashMap;
 use bytes::Bytes;
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use log::{debug, info, warn};
 use solana_sdk::clock::Slot;
 
@@ -673,6 +673,23 @@ fn log_split(
     total.clear();
 }
 
+/// Polls for up to `spin` before the caller parks, sparing the next packet a futex wake. Yields
+/// rather than pauses: under SCHED_FIFO a pausing worker would starve one sharing its core.
+fn spin_recv<T>(rx: &Receiver<T>, spin: Duration) -> Option<T> {
+    if spin.is_zero() {
+        return None;
+    }
+    let started = Instant::now();
+    loop {
+        match rx.try_recv() {
+            Ok(value) => return Some(value),
+            Err(TryRecvError::Disconnected) => return None,
+            Err(TryRecvError::Empty) if started.elapsed() >= spin => return None,
+            Err(TryRecvError::Empty) => std::thread::yield_now(),
+        }
+    }
+}
+
 fn worker_loop(
     worker_id: usize,
     work_rx: Receiver<WorkerRequest>,
@@ -707,14 +724,19 @@ fn worker_loop(
 
     debug!("Decoder worker {} started", worker_id);
 
+    let spin = std::env::var("SLIPSTREAM_WORKER_SPIN_US")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(Duration::ZERO, Duration::from_micros);
+
     // Blocking recv: shutdown is signalled by channel disconnect (all sender
     // clones dropped), not a timeout poll. Listeners drop their sender clones
     // on shutdown before ParallelDecoder::shutdown joins, so recv returns
     // Disconnected cleanly with no exit-flag polling latency.
     loop {
-        let request = match work_rx.recv() {
-            Ok(req) => req,
-            Err(crossbeam_channel::RecvError) => break,
+        let request = match spin_recv(&work_rx, spin).or_else(|| work_rx.recv().ok()) {
+            Some(request) => request,
+            None => break,
         };
 
         match request {
@@ -883,6 +905,22 @@ fn pin_worker_to_core(_worker_id: usize) {}
 mod tests {
     use super::*;
     use crate::DecodePath;
+
+    #[test]
+    fn a_spinning_receive_takes_what_arrives_and_gives_up_on_time() {
+        let spin = Duration::from_millis(200);
+        let (tx, rx) = bounded(1);
+        assert_eq!(spin_recv::<u8>(&rx, Duration::from_millis(1)), None);
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
+            tx.send(7).unwrap();
+        });
+        assert_eq!(spin_recv(&rx, spin), Some(7));
+        sender.join().unwrap();
+        let started = Instant::now();
+        assert_eq!(spin_recv(&rx, Duration::from_secs(60)), None);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 
     #[test]
     fn test_parallel_decoder_creation() {

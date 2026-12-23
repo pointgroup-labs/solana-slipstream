@@ -266,6 +266,7 @@ exactly like their flags.
 | Variable | Parsing | Default | Effect |
 |---|---|---|---|
 | `SLIPSTREAM_WORKER_CORES` | core list | worker `i` on core `i` | **Linux.** Worker `i` is pinned to `list[i % len]`. Workers are always pinned on Linux. If pinning fails, a warning is logged and the worker runs unpinned. |
+| `SLIPSTREAM_WORKER_SPIN_US` | integer µs (not trimmed) | `0` | How long a decoder worker polls its empty queue before parking. Saves about 1 µs per packet that arrives within the window, at the cost of keeping the core busy. `0` parks immediately. An invalid value falls back to `0`. |
 | `SLIPSTREAM_RT_PRIORITY` | integer (whitespace trimmed) | normal scheduling | **Linux.** Puts every UDP listener thread and every decoder worker on `SCHED_FIFO` at this priority. Other threads keep normal scheduling: the gRPC, Jito and tx-ready runtimes, plus the AF_XDP, retransmit and resync threads. A non-integer logs a warning and is ignored. Needs `CAP_SYS_NICE` or an `RLIMIT_RTPRIO` allowance. When the call fails, including for a priority the kernel rejects (Linux accepts 1-99), it logs a warning and continues. |
 | `SLIPSTREAM_NO_SPECULATIVE` | presence | speculative emit on | Turns off speculative emission (transactions emitted from contiguous data shreds before their FEC set completes) in every decoder in the process: server, replay, profile and bench. An A/B kill switch. Embedders can call `ShredDecoder::set_speculative` instead. |
 
