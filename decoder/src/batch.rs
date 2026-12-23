@@ -31,7 +31,10 @@ use bytes::Bytes;
 use log::{debug, trace, warn};
 use solana_sdk::clock::Slot;
 
-use crate::{DecodePath, DecodeResult, DecodedTransaction};
+use crate::{
+    DecodePath, DecodeResult, DecodedTransaction,
+    engine::{PartialParse, parse_transaction_spans},
+};
 
 const BATCH_HEADER_SIZE: usize = 24;
 
@@ -44,7 +47,8 @@ const ENTRY_HEADER_SIZE: usize = 40;
 /// Separator between entries (8 bytes, after entry 0).
 const ENTRY_SEPARATOR_SIZE: usize = 8;
 
-/// Solana wire limit is 1232; batches may include slightly larger serialized forms.
+/// Solana wire limit is 1232; batches may include slightly larger serialized forms. Transaction v1
+/// has its own, larger bound and is exempt.
 const MAX_TX_SIZE: usize = 2048;
 
 #[derive(Debug, Default, Clone)]
@@ -171,7 +175,7 @@ pub fn parse_batch(data: &Bytes, metrics: &mut BatchMetrics, now_ns: u64) -> Opt
                 metrics.hash_only_entries += 1;
             }
             1 => {
-                match parse_solana_tx_from_batch(body, body_buf, &mut pos) {
+                match parse_solana_tx_from_batch(body, &mut pos) {
                     Some(tx) => {
                         metrics.tx_entries_parsed += 1;
                         transactions.push(tx);
@@ -223,189 +227,23 @@ pub fn parse_batch(data: &Bytes, metrics: &mut BatchMetrics, now_ns: u64) -> Opt
     })
 }
 
-/// Parse a serialized Solana transaction (legacy or v0) from batch body data.
-///
-/// Wire format:
-/// ```text
-/// [num_sigs: compact-u16][signatures: 64*N][message...]
-/// ```
-/// Legacy messages start with num_required_signatures (u8, < 0x80).
-/// V0 messages start with 0x80 version byte, then the message header.
-fn parse_solana_tx_from_batch(
-    body: &Bytes,
-    buf: &[u8],
-    pos: &mut usize,
-) -> Option<DecodedTransaction> {
-    let tx_start = *pos;
-
-    // Transaction v1 (SIMD-0385) is a different envelope, not another value of
-    // the v0 version byte — see `crate::txv1`. It must branch here, before the
-    // signature-count read below consumes its discriminator.
-    if buf.get(tx_start) == Some(&crate::txv1::V1_PREFIX) {
-        let crate::txv1::V1Walk::Complete(spans) = crate::txv1::walk(buf, tx_start) else {
-            return None;
-        };
-        *pos = spans.end;
-        return Some(DecodedTransaction {
-            data: body.slice(tx_start..spans.end),
-            signature: body.slice(spans.sig_start..spans.sig_start + 64),
-            keys_offset: (spans.keys_start - tx_start) as u32,
-            num_keys: spans.num_keys as u16,
-            own_arrival_ns: 0,
-            start: None,
-        });
-    }
-
-    let num_sigs = read_compact_u16(buf, pos)?;
-    if num_sigs == 0 || num_sigs > 256 {
+fn parse_solana_tx_from_batch(body: &Bytes, pos: &mut usize) -> Option<DecodedTransaction> {
+    let start = *pos;
+    let PartialParse::Complete(spans) = parse_transaction_spans(body, pos) else {
+        return None;
+    };
+    if *pos - start > MAX_TX_SIZE && body[start] != crate::txv1::V1_PREFIX {
+        warn!("Batch tx too large: {} bytes", *pos - start);
         return None;
     }
-
-    if *pos + 64 > buf.len() {
-        return None;
-    }
-    let sig_start = *pos;
-
-    let sigs_size = (num_sigs as usize) * 64;
-    if *pos + sigs_size > buf.len() {
-        return None;
-    }
-    *pos += sigs_size;
-
-    if *pos >= buf.len() {
-        return None;
-    }
-
-    let prefix_byte = buf[*pos];
-    let is_v0 = prefix_byte & 0x80 != 0;
-
-    if is_v0 {
-        // Skip version byte (0x80)
-        *pos += 1;
-    }
-
-    // Message header: 3 bytes (num_required_sigs, num_readonly_signed, num_readonly_unsigned)
-    if *pos + 3 > buf.len() {
-        return None;
-    }
-    let _num_required_sigs = buf[*pos];
-    *pos += 3;
-
-    // Account keys: compact-u16 length, then N * 32 bytes
-    let num_keys = read_compact_u16(buf, pos)?;
-    if num_keys > 256 {
-        return None;
-    }
-    let keys_start = *pos;
-    let keys_size = (num_keys as usize) * 32;
-    if *pos + keys_size > buf.len() {
-        return None;
-    }
-    *pos += keys_size;
-
-    // Recent blockhash: 32 bytes
-    if *pos + 32 > buf.len() {
-        return None;
-    }
-    *pos += 32;
-
-    // Instructions: compact-u16 count, then each instruction
-    let num_instructions = read_compact_u16(buf, pos)?;
-    if num_instructions > 1024 {
-        return None;
-    }
-    for _ in 0..num_instructions {
-        // program_id_index: u8
-        if *pos >= buf.len() {
-            return None;
-        }
-        *pos += 1;
-
-        // accounts: compact-u16 length + data
-        let num_accounts = read_compact_u16(buf, pos)?;
-        if *pos + num_accounts as usize > buf.len() {
-            return None;
-        }
-        *pos += num_accounts as usize;
-
-        // instruction data: compact-u16 length + data
-        let ix_data_len = read_compact_u16(buf, pos)?;
-        if *pos + ix_data_len as usize > buf.len() {
-            return None;
-        }
-        *pos += ix_data_len as usize;
-    }
-
-    // V0 only: address_table_lookups
-    if is_v0 {
-        let num_lookups = read_compact_u16(buf, pos)?;
-        if num_lookups > 256 {
-            return None;
-        }
-        for _ in 0..num_lookups {
-            // account_key: 32 bytes
-            if *pos + 32 > buf.len() {
-                return None;
-            }
-            *pos += 32;
-
-            // writable_indexes: compact-u16 + data
-            let num_writable = read_compact_u16(buf, pos)?;
-            if *pos + num_writable as usize > buf.len() {
-                return None;
-            }
-            *pos += num_writable as usize;
-
-            // readonly_indexes: compact-u16 + data
-            let num_readonly = read_compact_u16(buf, pos)?;
-            if *pos + num_readonly as usize > buf.len() {
-                return None;
-            }
-            *pos += num_readonly as usize;
-        }
-    }
-
-    let tx_end = *pos;
-
-    if tx_end - tx_start > MAX_TX_SIZE {
-        warn!("Batch tx too large: {} bytes", tx_end - tx_start);
-        return None;
-    }
-
-    // `body` is already a Bytes slice starting at BATCH_HEADER_SIZE.
-    let signature = body.slice(sig_start..sig_start + 64);
-    let tx_data = body.slice(tx_start..tx_end);
-
     Some(DecodedTransaction {
-        data: tx_data,
-        signature,
-        // `keys_start` indexes `body`; rebase onto the tx slice.
-        keys_offset: (keys_start - tx_start) as u32,
-        num_keys,
+        data: body.slice(start..*pos),
+        signature: body.slice(spans.sig_start..spans.sig_start + 64),
+        keys_offset: (spans.keys_start - start) as u32,
+        num_keys: spans.num_keys as u16,
         own_arrival_ns: 0,
         start: None,
     })
-}
-
-/// Read a compact-u16 (Solana's variable-length integer encoding).
-/// 1-3 bytes, 7 bits per byte, MSB = continuation bit.
-#[inline]
-fn read_compact_u16(data: &[u8], pos: &mut usize) -> Option<u16> {
-    let mut val: u16 = 0;
-    let mut shift: u16 = 0;
-    for _ in 0..3 {
-        if *pos >= data.len() {
-            return None;
-        }
-        let byte = data[*pos] as u16;
-        *pos += 1;
-        val |= (byte & 0x7F) << shift;
-        if byte & 0x80 == 0 {
-            return Some(val);
-        }
-        shift += 7;
-    }
-    None // Overflow
 }
 
 #[cfg(test)]
@@ -438,23 +276,6 @@ mod tests {
         // First entry: 32-byte hash + entry_type=0
         data[24 + 32..24 + 40].copy_from_slice(&0u64.to_le_bytes());
         assert_eq!(detect_batch(&data), Some(slot));
-    }
-
-    #[test]
-    fn test_read_compact_u16_single_byte() {
-        let data = [42u8];
-        let mut pos = 0;
-        assert_eq!(read_compact_u16(&data, &mut pos), Some(42));
-        assert_eq!(pos, 1);
-    }
-
-    #[test]
-    fn test_read_compact_u16_two_bytes() {
-        // 128 = 0x80 | 0x00, 0x01
-        let data = [0x80, 0x01];
-        let mut pos = 0;
-        assert_eq!(read_compact_u16(&data, &mut pos), Some(128));
-        assert_eq!(pos, 2);
     }
 
     fn minimal_legacy_tx(signature_byte: u8) -> Vec<u8> {

@@ -5,7 +5,8 @@
 //! nearly every set has a hole ahead of most of its txs and the slot walk waits on it. A run of
 //! contiguous data shreds past a hole is scanned for an anchor: a tx that passes Agave's sanitize
 //! rules, chain-parses to the end of the bytes present, and whose first signature verifies over
-//! its message. That is a proven tx boundary mid-batch; from it the walk is structural.
+//! its message. That is a tx boundary mid-batch, or a whole signed tx embedded in another's
+//! instruction data, which verifies just the same; from it the walk is structural.
 //!
 //! The decoder worker only offers events: each data shred it stores and each ordered emission,
 //! one `try_send` apiece into a bounded channel, dropped and counted when full. This thread owns
@@ -194,38 +195,12 @@ pub(crate) struct ResyncShadow {
 /// Confine the calling thread to `SLIPSTREAM_RESYNC_CORES` (comma-separated; unset = inherit).
 /// Without it the thread lands on the embedding process's mask (typically the async-runtime cores
 /// the dispatch path runs on), and its 100 µs polling wakes them for shadow work.
-#[cfg(target_os = "linux")]
 fn pin_resync_thread() {
-    let Ok(spec) = std::env::var("SLIPSTREAM_RESYNC_CORES") else {
-        return;
-    };
-    let cores: Vec<usize> = spec
-        .split(',')
-        .filter_map(|t| t.trim().parse().ok())
-        .filter(|&c| c < libc::CPU_SETSIZE as usize)
-        .collect();
-    if cores.is_empty() {
-        return;
-    }
-    let mut cpuset: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::CPU_ZERO(&mut cpuset);
-        for &c in &cores {
-            libc::CPU_SET(c, &mut cpuset);
-        }
-    }
-    // pid 0 = the calling thread.
-    let rc = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &cpuset) };
-    if rc != 0 {
-        log::warn!(
-            "resync: sched_setaffinity({cores:?}) failed ({}), running on the inherited mask",
-            std::io::Error::last_os_error()
-        );
-    }
+    crate::affinity::pin_current_thread(
+        "resync",
+        &crate::affinity::cores_from_env("SLIPSTREAM_RESYNC_CORES"),
+    );
 }
-
-#[cfg(not(target_os = "linux"))]
-fn pin_resync_thread() {}
 
 impl ResyncShadow {
     /// Spawns the thread. It inherits the caller's CPU affinity unless `SLIPSTREAM_RESYNC_CORES`

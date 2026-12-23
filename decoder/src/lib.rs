@@ -6,6 +6,7 @@
 
 use bytes::Bytes;
 
+pub mod affinity;
 pub mod batch;
 mod engine;
 pub mod fec;
