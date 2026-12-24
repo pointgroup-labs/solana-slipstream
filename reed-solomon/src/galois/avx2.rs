@@ -6,7 +6,7 @@
 use core::arch::x86_64::*;
 
 use super::MUL_TABLE;
-use super::simd::{NIBBLE_TABLES, slice_loop};
+use super::simd::{NIBBLE_TABLES, slice_loop, windows};
 
 const VEC_BYTES: usize = 32;
 const UNROLL: usize = 2;
@@ -85,9 +85,48 @@ fn lookup(lo: __m256i, hi: __m256i, mask: __m256i, x: __m256i) -> __m256i {
     _mm256_xor_si256(r_lo, r_hi)
 }
 
+/// Shortest output [`dot_slices`] accepts.
+pub(super) const DOT_MIN: usize = 32;
+
+/// `out = sum(coeffs[i] * inputs[i])`, the sum held in registers so `out` is written once instead
+/// of loaded and stored per input.
+///
+/// # Safety
+/// `out` holds at least [`DOT_MIN`] bytes and every input is as long as `out`.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn dot_slices(coeffs: &[u8], inputs: &[&[u8]], out: &mut [u8]) {
+    let p_out = out.as_mut_ptr();
+    // SAFETY: `windows` stays inside `out.len()`, which every input matches.
+    windows::<32, 4>(
+        out.len(),
+        |at| unsafe { window::<4>(coeffs, inputs, p_out, at) },
+        |at| unsafe { window::<1>(coeffs, inputs, p_out, at) },
+    );
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn window<const N: usize>(coeffs: &[u8], inputs: &[&[u8]], p_out: *mut u8, at: usize) {
+    // SAFETY: the caller keeps `at + N * VEC_BYTES` within every input and the output.
+    unsafe {
+        let mut sums = [_mm256_setzero_si256(); N];
+        for (&coeff, input) in coeffs.iter().zip(inputs) {
+            let (lo, hi, mask) = load_tables(&NIBBLE_TABLES[coeff as usize]);
+            for (k, sum) in sums.iter_mut().enumerate() {
+                let v = _mm256_loadu_si256(input.as_ptr().add(at + k * VEC_BYTES).cast());
+                *sum = _mm256_xor_si256(*sum, lookup(lo, hi, mask, v));
+            }
+        }
+        for (k, &sum) in sums.iter().enumerate() {
+            _mm256_storeu_si256(p_out.add(at + k * VEC_BYTES).cast(), sum);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::scalar;
+    use super::super::tests::assert_dot_matches_scalar;
     use super::*;
 
     #[test]
@@ -96,7 +135,7 @@ mod tests {
             return;
         }
         let lengths = [
-            0usize, 1, 15, 31, 32, 33, 63, 64, 65, 95, 96, 127, 128, 129, 255, 256, 1024,
+            0usize, 1, 15, 31, 32, 33, 63, 64, 65, 95, 96, 127, 128, 129, 255, 256, 923, 987, 1024,
         ];
         let input: Vec<u8> = (0..1024).map(|i| (i & 0xFF) as u8).collect();
 
@@ -118,5 +157,14 @@ mod tests {
                 assert_eq!(xor_simd, xor_scalar, "mul_slice_xor c={c} n={n}");
             }
         }
+    }
+
+    #[test]
+    fn dot_slices_matches_scalar() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // SAFETY: CPUID-checked above; the helper passes equal lengths from the minimum up.
+        assert_dot_matches_scalar(DOT_MIN, |c, i, o| unsafe { dot_slices(c, i, o) });
     }
 }

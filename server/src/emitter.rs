@@ -96,7 +96,6 @@ mod tests {
 
     use crate::filter_registry::FilterRegistry;
     use crate::proto::Transaction;
-    use crate::server_metrics::ServerMetrics;
     use crate::tx_delivery::ServerSink;
 
     /// Build the seam the emitter publishes through. Mirrors what `main` wires
@@ -113,7 +112,6 @@ mod tests {
                 sink: Arc::new(ServerSink {
                     filter_registry,
                     tx_sender,
-                    server_metrics: Arc::new(ServerMetrics::new()),
                 }),
                 tx_race,
             },

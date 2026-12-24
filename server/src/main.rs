@@ -47,11 +47,6 @@ mod server_metrics;
 mod tx_delivery;
 mod tx_source;
 
-#[cfg(all(target_os = "linux", feature = "afxdp"))]
-mod afxdp {
-    pub use solana_slipstream_ingest::afxdp::*;
-}
-
 mod proto {
     pub use solana_slipstream_proto::slipstream::*;
 }
@@ -443,7 +438,7 @@ fn main() -> anyhow::Result<()> {
         tx_sender.clone(),
         server_metrics.clone(),
         filter_registry.clone(),
-    );
+    )?;
 
     // Worker-direct emit: each decoder worker owns a GrpcEmitter and broadcasts
     // transactions straight to gRPC subscribers. The packet path is a single hop
@@ -461,7 +456,6 @@ fn main() -> anyhow::Result<()> {
         sink: Arc::new(crate::tx_delivery::ServerSink {
             filter_registry: filter_registry.clone(),
             tx_sender: tx_sender.clone(),
-            server_metrics: server_metrics.clone(),
         }),
         tx_race: tx_race.clone(),
     };
@@ -520,9 +514,21 @@ fn main() -> anyhow::Result<()> {
                 "AF_XDP ingest on {} ({} queues) — UDP listeners disabled",
                 iface, args.afxdp_queues
             );
-            Some(afxdp::AfXdpReceiver::new(
-                iface,
-                args.afxdp_queues,
+            // Nothing would join the groups: that is the UDP listener's job, and it is not started.
+            if shred_sources.iter().any(|s| !s.multicast_groups.is_empty()) {
+                anyhow::bail!("--afxdp-iface cannot receive a source with multicast_groups");
+            }
+            Some(solana_slipstream_ingest::AfXdpReceiver::new(
+                solana_slipstream_ingest::AfXdpConfig {
+                    iface: iface.to_string(),
+                    queues: (0..args.afxdp_queues).collect(),
+                    // One entry per source, in order: a port's index is its race source id.
+                    divert_ports: shred_sources.iter().map(|s| s.bind_addr.port()).collect(),
+                    tunnel_dsts: Vec::new(),
+                    source_id_base: 0,
+                    race: race_tracker.clone(),
+                    retransmit: None,
+                },
                 worker_senders.clone(),
                 config.decoder.num_threads,
                 exit.clone(),
@@ -699,79 +705,10 @@ fn run_replay_mode(pcap_path: &str, delay_ms: u64, full_slot_only: bool) -> anyh
         info!("Mode: --full-slot-only (FEC-set fast path disabled)");
     }
 
-    let is_batch = packets.iter().any(|p| batch::detect_batch(p).is_some());
-
-    if is_batch {
-        info!("Detected transaction batch format — using batch decoder");
-        run_replay_batch(&packets, delay_ms)
-    } else {
-        info!("Using shred decoder");
-        run_replay_shreds(&packets, delay_ms, full_slot_only)
-    }
+    run_replay(&packets, delay_ms, full_slot_only)
 }
 
-fn run_replay_batch(packets: &[bytes::Bytes], delay_ms: u64) -> anyhow::Result<()> {
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-    let mut batch_metrics = batch::BatchMetrics::default();
-    let start = Instant::now();
-    let mut total_txs = 0;
-    let mut slots_seen = ahash::AHashSet::new();
-
-    let now_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-
-    let delay = std::time::Duration::from_millis(delay_ms);
-
-    for (i, packet) in packets.iter().enumerate() {
-        if batch::detect_batch(packet).is_some()
-            && let Some(result) = batch::parse_batch(packet, &mut batch_metrics, now_ns)
-        {
-            slots_seen.insert(result.slot);
-            total_txs += result.transactions.len();
-            for tx in &result.transactions {
-                info!("TX [slot={}]: {}", result.slot, tx.signature_string());
-            }
-        }
-
-        if delay_ms > 0 {
-            std::thread::sleep(delay);
-        }
-
-        if (i + 1) % 1000 == 0 {
-            info!("Processed {}/{}", i + 1, packets.len());
-        }
-    }
-
-    batch_metrics.slots_seen = slots_seen.len() as u64;
-
-    let elapsed = start.elapsed();
-    info!("=== COMPLETE ===");
-    info!("Packets:  {}", packets.len());
-    info!("Slots:    {}", slots_seen.len());
-    info!("Txs:      {}", total_txs);
-    info!("Time:     {:.2?}", elapsed);
-    info!("{}", batch_metrics.summary());
-
-    if total_txs == 0 {
-        info!("");
-        info!("No transactions decoded from batches.");
-        info!("Most batch datagrams are IP-fragmented (>MTU). Only first fragments");
-        info!("contain the UDP header, so continuation fragments are dropped.");
-        info!("This is expected — in production, the OS reassembles fragments");
-        info!("before delivering to the UDP socket.");
-    }
-
-    Ok(())
-}
-
-fn run_replay_shreds(
-    packets: &[bytes::Bytes],
-    delay_ms: u64,
-    full_slot_only: bool,
-) -> anyhow::Result<()> {
+fn run_replay(packets: &[bytes::Bytes], delay_ms: u64, full_slot_only: bool) -> anyhow::Result<()> {
     use std::time::Instant;
 
     let mut decoder = ShredDecoder::new();
@@ -857,6 +794,14 @@ fn run_replay_shreds(
         m.txs_delivered_via_data,
         delivered_total,
     );
+    if packets.iter().any(|p| batch::detect_batch(p).is_some()) {
+        let mut batches = decoder.batch_metrics().clone();
+        batches.slots_seen = per_slot_txs.len() as u64;
+        info!("{}", batches.summary());
+        info!("Batch datagrams are mostly IP-fragmented (>MTU). A capture holds the");
+        info!("fragments and only the first has a UDP header, so replay decodes less");
+        info!("than the live socket, where the kernel reassembles them.");
+    }
 
     // Per-slot tx breakdown — shows boundary slots that are partial-by-capture
     info!("Per-slot tx counts:");
@@ -1463,14 +1408,25 @@ fn report_metrics(
     let race_source_names = races.shred_names.as_slice();
     let tx_race = races.tx.as_deref();
     let tx_race_source_names = races.tx_names.as_slice();
-    let (shred, fec, tracked_slots, tracked_fec_sets, highest_slot, latency_samples, slot_stats) =
-        decoder.collect_metrics();
+    let (
+        mut shred,
+        fec,
+        tracked_slots,
+        tracked_fec_sets,
+        highest_slot,
+        latency_samples,
+        slot_stats,
+    ) = decoder.collect_metrics();
+    // Listeners route straight to the workers, so the shed packets are in their count, not in the
+    // decoder's own dispatch path.
+    let listener = listener.snapshot();
+    shred.worker_full_drops += listener.dropped;
     info!(
         "METRICS | slots={} fec_sets={} highest={} | {} | {} | {} | {} | {}",
         tracked_slots,
         tracked_fec_sets,
         highest_slot,
-        listener.snapshot().summary(),
+        listener.summary(),
         shred.summary(),
         fec.summary(),
         server.snapshot().summary(),

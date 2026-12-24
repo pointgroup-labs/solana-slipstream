@@ -69,7 +69,7 @@ feed the same decoder pool.
 |---|---|---|---|---|
 | `name` | string | unset | none | Label in logs and race columns. Unset shows as `source-<index>`. |
 | `bind_addr` | `ip:port` | required | none | UDP bind address. For a Jito source, its port is also the one advertised to the Block Engine. |
-| `num_threads` | integer | `listener.num_threads` | Not validated. `0` starts no receive thread and binds nothing. | Receive threads (one socket each). |
+| `num_threads` | integer | `listener.num_threads` | Not validated. `0` starts no receive thread and binds nothing. | Receive threads (one socket each). A source with `multicast_groups` runs at most one, because Linux copies a multicast datagram to every matching socket. |
 | `raw_shreds_only` | bool | `listener.raw_shreds_only` | none | Skips gateway batch-format detection. Use it only for feeds that never send transaction batches, because batch datagrams on such a source are not decoded. |
 | `multicast_groups` | array of IPv4 | `[]` | Each entry must be a multicast address. A failed join fails startup. | Groups joined after bind, e.g. DoubleZero edge groups. |
 | `multicast_iface` | IPv4 | unset (`0.0.0.0`: the kernel picks by route) | none | Local interface address used for the joins. |
@@ -114,12 +114,12 @@ Startup waits up to 30 s per Jito source for the first heartbeat, then continues
 | Key | Default | Validation | Meaning |
 |---|---|---|---|
 | `bind_addr` | `0.0.0.0:50051` | none | gRPC listen address. |
-| `broadcast_buffer_size` | `10000` | Must be `> 0`. `0` panics at startup, and validation doesn't catch it. | Broadcast channel capacity, in transactions. A subscriber that falls this far behind skips the overflow (logged as `Client … lagged, skipped N txs`). |
+| `broadcast_buffer_size` | `10000` | Must be `> 0`. | Broadcast channel capacity, in transactions. A subscriber that falls this far behind skips the overflow (logged as `Client … lagged, skipped N txs`). |
 | `auth_token` | unset (auth off) | none | Every request must carry `authorization: <token>`. The comparison is byte-for-byte and constant-time, with no `Bearer ` prefix. Without TLS the token crosses the wire in cleartext. |
-| `tls_cert_path`, `tls_key_path` | unset | none | PEM certificate chain and private key. TLS turns on only when **both** are set. With just one, the server binds plaintext and doesn't warn. |
+| `tls_cert_path`, `tls_key_path` | unset | Set both or neither: with only one, startup fails. | PEM certificate chain and private key. Unset means plaintext. |
 
-If the gRPC server cannot start (unreadable TLS file, port in use), it logs `gRPC server error: …`
-and the process **keeps running without gRPC**. Check for that line after any `[server]` change.
+If the gRPC server cannot start (unreadable TLS file, port in use), the process exits with an error
+that names the file or address.
 
 ### `[[tx_ready_sources]]`
 
@@ -164,8 +164,7 @@ loaded through lookup tables are never matched, and they are not in `account_key
 |---|---|
 | `[]` | Every transaction. |
 | `[A, …]` | Transactions touching `A, …`, whether or not those keys appear in `account_include`. |
-| Some entries invalid (not base58, not 32 bytes) | The invalid entries are dropped silently, with no error. The rest apply. |
-| Non-empty, every entry invalid | Not an error. The client's filter ends up empty, so it receives whatever the other registrations admit: everything if any of them is unfiltered, their union otherwise, and nothing if it is the only one. |
+| Any entry invalid (not base58, not 32 bytes) | Rejected with `INVALID_ARGUMENT`, naming the entry's index. |
 | More than 10,000 entries | Rejected with `INVALID_ARGUMENT`. |
 
 So `account_include` never narrows or widens what a client receives. It decides what flows when
@@ -212,7 +211,7 @@ no client is connected:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--generate-config` | none | Prints an example TOML to stdout and exits. |
-| `--replay <pcap>` | none | Decodes a capture on one thread and logs every transaction signature, then per-slot counts and an FEC-set census. Switches to the gateway batch decoder if any packet is a batch. |
+| `--replay <pcap>` | none | Decodes a capture on one thread and logs every transaction signature, then per-slot counts and an FEC-set census. Gateway batches and shreds may be mixed in one capture. |
 | `--replay-delay-ms <ms>` | `0` | Sleeps after every packet. Shred replay then feeds one packet at a time instead of 64. |
 | `--full-slot-only` | off | Shred replay only: disables the FEC-set fast path, so every transaction comes from the full-slot decoder. |
 | `--profile-decoder <pcap>` | none | A tight single-threaded decode loop for profilers, using a fresh decoder per pass. Prints `profiled: … per_pass=… dup_sigs=…`. |
@@ -238,7 +237,7 @@ latency with no gRPC and no config file, and prints percentiles. Passing neither
 | Feature | Default | Effect |
 |---|---|---|
 | `jemalloc` | on | jemalloc as the global allocator. `--no-default-features` uses the system allocator. |
-| `afxdp` | off | Adds `--afxdp-iface` and `--afxdp-queues` on Linux, but the `solana-slipstream` binary **does not currently build with it**. The receiver is usable from the `solana-slipstream-ingest` crate (see [AF_XDP](#af_xdp-solana-slipstream-ingest-feature-afxdp-linux)). |
+| `afxdp` | off | Adds `--afxdp-iface` and `--afxdp-queues` on Linux: queues `0..n` of that device take over the UDP ports of every shred source, and the UDP listeners do not start. A source with `multicast_groups` is refused, because nothing would join its groups. The receiver is also usable from the `solana-slipstream-ingest` crate (see [AF_XDP](#af_xdp-solana-slipstream-ingest-feature-afxdp-linux)). |
 
 ## Environment variables
 
@@ -249,9 +248,8 @@ Parsing rules used in the tables below:
 - **presence**: on whenever the variable is set, to any value, including `0` and the empty
   string.
 - **core list**: comma-separated CPU indices, with optional whitespace around each one. Entries
-  that don't parse as integers are skipped silently, so ranges like `2-5` don't work. A list with
-  no valid entry behaves as if unset. Indices must be below 1024: a larger one panics the thread
-  being pinned, except in `SLIPSTREAM_RESYNC_CORES`, which drops them.
+  that aren't an integer below 1024 are skipped with a warning, so ranges like `2-5` don't work.
+  A list with no valid entry behaves as if unset.
 
 The CLI-backed variables (`LISTEN_ADDR` … `RUST_LOG`) are listed under [CLI](#cli) and parse
 exactly like their flags.
@@ -268,6 +266,7 @@ exactly like their flags.
 | Variable | Parsing | Default | Effect |
 |---|---|---|---|
 | `SLIPSTREAM_WORKER_CORES` | core list | worker `i` on core `i` | **Linux.** Worker `i` is pinned to `list[i % len]`. Workers are always pinned on Linux. If pinning fails, a warning is logged and the worker runs unpinned. |
+| `SLIPSTREAM_WORKER_SPIN_US` | integer µs (not trimmed) | `0` | How long a decoder worker polls its empty queue before parking. Saves about 1 µs per packet that arrives within the window, at the cost of keeping the core busy. `0` parks immediately. An invalid value falls back to `0`. |
 | `SLIPSTREAM_RT_PRIORITY` | integer (whitespace trimmed) | normal scheduling | **Linux.** Puts every UDP listener thread and every decoder worker on `SCHED_FIFO` at this priority. Other threads keep normal scheduling: the gRPC, Jito and tx-ready runtimes, plus the AF_XDP, retransmit and resync threads. A non-integer logs a warning and is ignored. Needs `CAP_SYS_NICE` or an `RLIMIT_RTPRIO` allowance. When the call fails, including for a priority the kernel rejects (Linux accepts 1-99), it logs a warning and continues. |
 | `SLIPSTREAM_NO_SPECULATIVE` | presence | speculative emit on | Turns off speculative emission (transactions emitted from contiguous data shreds before their FEC set completes) in every decoder in the process: server, replay, profile and bench. An A/B kill switch. Embedders can call `ShredDecoder::set_speculative` instead. |
 
@@ -294,7 +293,7 @@ enabled `[[tx_ready_sources]]` entry does.
 
 ### AF_XDP (`solana-slipstream-ingest`, feature `afxdp`, Linux)
 
-These variables are for embedders of `AfXdpReceiver`; the server binary's AF_XDP flags don't build.
+These variables apply to the server binary's `--afxdp-iface` and to embedders of `AfXdpReceiver`.
 
 | Variable | Parsing | Default | Effect |
 |---|---|---|---|
@@ -320,7 +319,7 @@ The shadow hole-resync is off by default and the server binary never turns it on
 
 | Variable | Parsing | Default | Effect |
 |---|---|---|---|
-| `SLIPSTREAM_RESYNC_CORES` | core list (indices of 1024 or more are dropped) | inherits the spawning thread's mask | **Linux.** Confines each resync thread to the listed set. |
+| `SLIPSTREAM_RESYNC_CORES` | core list | inherits the spawning thread's mask | **Linux.** Confines each resync thread to the listed set. |
 
 `SLIPSTREAM_BENCH_PCAP` belongs to the criterion benches in `bench/`; see
 [BENCHMARKS.md](../BENCHMARKS.md).

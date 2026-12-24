@@ -89,7 +89,7 @@ raw_shreds_only = true
 [[shred_sources]]
 name = "doublezero-leader"
 bind_addr = "0.0.0.0:7734"
-num_threads = 2
+num_threads = 1  # more is clamped: each multicast socket receives the full feed
 raw_shreds_only = true
 multicast_groups = ["233.84.178.1", "233.84.178.12", "233.84.178.13", "233.84.178.14"]
 bind_device = "doublezero1"

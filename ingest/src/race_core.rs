@@ -18,7 +18,7 @@ use std::{
     collections::hash_map::Entry,
     sync::{
         Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -31,6 +31,11 @@ pub const SHARDS: usize = 64;
 /// as a real chain advance. Mirrors `MAX_SLOT_JUMP` in the decoder engine, which
 /// guards the same class of input.
 const MAX_SLOT_JUMP: u64 = 1_000;
+
+/// Consecutive observations, agreeing with each other to within `MAX_SLOT_JUMP`, that move the
+/// slot window to where they are. Same rule and reason as the decoder engine's `REANCHOR_SHREDS`:
+/// a feed gap longer than `MAX_SLOT_JUMP`, or a corrupt first slot, must not freeze it for good.
+const REANCHOR_RUN: u32 = 32;
 
 /// No real Solana slot reaches this. Mirrors the decoder engine's absolute bound.
 const MAX_PLAUSIBLE_SLOT: u64 = 10_000_000_000;
@@ -76,7 +81,10 @@ struct Arrival<X> {
     claimed: bool,
 }
 
+/// Aligned past the adjacent-line prefetcher: every source's receive thread bumps its own on each
+/// packet, and two sharing a cache line would bounce it between cores.
 #[derive(Debug, Default)]
+#[repr(align(128))]
 struct Stats {
     first: AtomicU64,
     duplicate: AtomicU64,
@@ -197,7 +205,13 @@ pub struct FirstArrivalRace<K: RaceKey, X: Copy> {
     shards: Vec<Mutex<Shard<K, X>>>,
     stats: Vec<Stats>,
     highest_slot: AtomicU64,
+    /// Length of the current run of slots outside the window, and the latest of them.
+    far_run: AtomicU32,
+    far_slot: AtomicU64,
     slot_retention: u64,
+    /// Slots the window advances between eviction scans. The scan walks a whole shard under its
+    /// lock, and one per slot lands on whichever packet opens that slot.
+    evict_stride: u64,
     /// The same key presented from two *different* slots — not a competitor's
     /// copy of one event but the same transaction appearing in another block.
     /// Instrumentation only; see [`Self::cross_slot_repeats`].
@@ -238,7 +252,10 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
                 .collect(),
             stats: (0..num_sources).map(|_| Stats::default()).collect(),
             highest_slot: AtomicU64::new(0),
+            far_run: AtomicU32::new(0),
+            far_slot: AtomicU64::new(0),
             slot_retention: slot_retention.max(1),
+            evict_stride: (slot_retention / 8).max(1),
             cross_slot_repeats: AtomicU64::new(0),
             capacity_evictions: AtomicU64::new(0),
         }
@@ -265,27 +282,55 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
         self.cross_slot_repeats.load(Ordering::Relaxed)
     }
 
-    /// Replace a slot that cannot be real with the current highest, before it
-    /// can poison the eviction watermark. `highest_slot` only ever rises, so one
-    /// bogus far-future value would otherwise freeze eviction for the life of
-    /// the process.
+    /// The top of the slot window once this observation is counted. A slot that cannot be real must
+    /// not raise it, or one bogus far-future value freezes eviction for the life of the process; a
+    /// run of them that agree is the feed itself having moved, and takes the window along.
     ///
-    /// The bad slot must NOT make the caller bypass the race. The race key is
-    /// the signature, which a wrong slot number does not touch; bypassing would
-    /// let two sources each deliver the same transaction — the one thing this
-    /// type exists to prevent. Pinning the entry to `highest` instead keeps both
-    /// dedup and eviction correct, and the counter says the peer is lying.
-    fn sanitize_slot(&self, source_id: usize, slot: u64) -> u64 {
+    /// The bad slot must NOT make the caller bypass the race. The race key is the signature, which
+    /// a wrong slot number does not touch; bypassing would let two sources each deliver the same
+    /// transaction — the one thing this type exists to prevent.
+    fn advance_window(&self, source_id: usize, slot: u64) -> u64 {
         let highest = self.highest_slot.load(Ordering::Relaxed);
-        let plausible = slot <= MAX_PLAUSIBLE_SLOT
-            && (highest == 0 || slot <= highest.saturating_add(MAX_SLOT_JUMP));
-        if plausible {
-            return slot;
+        if slot <= MAX_PLAUSIBLE_SLOT {
+            if highest == 0 || slot.abs_diff(highest) <= MAX_SLOT_JUMP {
+                // Loaded first: this runs per packet, and a store would take the line exclusive.
+                if self.far_run.load(Ordering::Relaxed) != 0 {
+                    self.far_run.store(0, Ordering::Relaxed);
+                }
+                if slot <= highest {
+                    return highest;
+                }
+                return self
+                    .highest_slot
+                    .fetch_max(slot, Ordering::Relaxed)
+                    .max(slot);
+            }
+            if self.far_run_is_complete(slot) {
+                self.highest_slot.store(slot, Ordering::Relaxed);
+                return slot;
+            }
+            if slot < highest {
+                return highest;
+            }
         }
         self.stats[source_id]
             .rejected_slots
             .fetch_add(1, Ordering::Relaxed);
         highest
+    }
+
+    #[cold]
+    fn far_run_is_complete(&self, slot: u64) -> bool {
+        let previous = self.far_slot.swap(slot, Ordering::Relaxed);
+        if slot.abs_diff(previous) > MAX_SLOT_JUMP {
+            self.far_run.store(1, Ordering::Relaxed);
+            return false;
+        }
+        if self.far_run.fetch_add(1, Ordering::Relaxed) + 1 < REANCHOR_RUN {
+            return false;
+        }
+        self.far_run.store(0, Ordering::Relaxed);
+        true
     }
 
     #[inline]
@@ -298,25 +343,28 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
         extra: X,
     ) -> Outcome<X> {
         let source_id = source_id.min(self.stats.len().saturating_sub(1));
-        // Never bypass the race on a bad slot — see `sanitize_slot`.
-        let slot = self.sanitize_slot(source_id, slot);
-
-        let prev_highest = self.highest_slot.fetch_max(slot, Ordering::Relaxed);
-        let min_slot = prev_highest.max(slot).saturating_sub(self.slot_retention);
+        let highest = self.advance_window(source_id, slot);
+        let min_slot = highest.saturating_sub(self.slot_retention);
 
         let mut shard = self.shards[key.shard()]
             .lock()
             .expect("race shard mutex poisoned");
-        if min_slot > shard.retained_min_slot {
-            shard.seen.retain(|_, v| v.slot >= min_slot);
+        if min_slot >= shard.retained_min_slot.saturating_add(self.evict_stride)
+            // The window moved back, past anything threads racing on `highest` can explain.
+            || shard.retained_min_slot.saturating_sub(min_slot) > MAX_SLOT_JUMP
+        {
+            // Bounded above too: a bogus far-future slot is recorded as it came, so that its copies
+            // still dedup if the window does move there, and would otherwise never age out.
+            let max_slot = highest.saturating_add(MAX_SLOT_JUMP);
+            shard
+                .seen
+                .retain(|_, v| (min_slot..=max_slot).contains(&v.slot));
             shard.retained_min_slot = min_slot;
         }
-        // Backstop, independent of slot sanity. If the watermark is ever pinned
-        // — a source reporting one implausible slot makes `sanitize_slot` return
-        // the frozen `highest` for everything after it — then every entry carries
-        // the same slot, the retain above can never drop anything, and the map
-        // grows for the life of the process. Dropping dedup for one window is
-        // recoverable; running out of memory is not.
+        // Backstop, independent of slot sanity: while the watermark is pinned
+        // every entry carries the same slot and the retain above can never drop
+        // anything. Dropping dedup for one window is recoverable; running out of
+        // memory is not.
         if shard.seen.len() > MAX_ENTRIES_PER_SHARD {
             shard.seen.clear();
             self.capacity_evictions.fetch_add(1, Ordering::Relaxed);
@@ -445,6 +493,15 @@ impl<K: RaceKey, X: Copy> FirstArrivalRace<K, X> {
             }
         }
         out
+    }
+
+    /// Undo a win whose event went nowhere, so the next copy — from any source — wins instead.
+    pub fn forget(&self, key: K) {
+        self.shards[key.shard()]
+            .lock()
+            .expect("race shard mutex poisoned")
+            .seen
+            .remove(&key);
     }
 
     /// Give the claim on `key` back, because this caller's send did not reach a
@@ -758,5 +815,43 @@ mod tests {
                 .all(|l| l.wins.is_empty() && l.losses.is_empty()),
             "no rings were allocated, so nothing can have been recorded"
         );
+    }
+
+    fn wins(race: &FirstArrivalRace<U64Key, ()>, key: u64, slot: u64) -> bool {
+        matches!(
+            race.observe(0, U64Key(key), slot, 1_000, ()),
+            Outcome::First
+        )
+    }
+
+    #[test]
+    fn a_feed_that_jumped_past_the_limit_moves_the_window() {
+        for resumed in [
+            1_000_000 + 50 * MAX_SLOT_JUMP,
+            1_000_000 - 50 * MAX_SLOT_JUMP,
+        ] {
+            let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(1, 8);
+            wins(&race, 0, 1_000_000);
+            // Ten keys a slot, all on shard 0, so its eviction runs too.
+            for i in 0..5_000u64 {
+                assert!(wins(&race, (i + 1) * SHARDS as u64, resumed + i / 10));
+            }
+            assert_eq!(race.highest_slot(), resumed + 499);
+            assert!(race.tracked() <= 110, "tracked={}", race.tracked());
+        }
+    }
+
+    #[test]
+    fn stray_far_slots_beside_a_live_feed_do_not_move_the_window() {
+        let race: FirstArrivalRace<U64Key, ()> = FirstArrivalRace::new(1, 8);
+        for i in 0..500u64 {
+            wins(&race, 2 * i, 1_000_000 + i);
+            wins(&race, 2 * i + 1, 9_000_000 + i);
+        }
+        for i in 0..500u64 {
+            wins(&race, 10_000 + i, 9_000_000 + i * 2 * MAX_SLOT_JUMP);
+        }
+        assert_eq!(race.highest_slot(), 1_000_499);
+        assert_eq!(race.source_stats(0).rejected_slots, 1_000);
     }
 }

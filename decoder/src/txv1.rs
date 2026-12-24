@@ -5,18 +5,16 @@
 //! length prefix, address lookup tables are gone, and a `u32` config mask sits
 //! between the header and the blockhash.
 //!
-//! Three walkers in this crate split transactions out of entry batches, and all
-//! three used to test `byte & 0x80` for "is this v0". `0x81` passes that test,
-//! so a v1 transaction was walked as v0 with every later offset garbage. The
-//! walk then failed, and the caller in [`crate::batch`] **`break`s** out of the
-//! whole batch on a failure — because for an unknown format it genuinely cannot
-//! know where the next transaction starts. One v1 transaction therefore
-//! discarded itself and every transaction behind it in the same batch.
+//! A walker that tests `byte & 0x80` for "is this v0" accepts `0x81` too, and
+//! walks a v1 transaction with every later offset garbage. The walk then fails,
+//! and the caller in [`crate::batch`] **`break`s** out of the whole batch on a
+//! failure — because for an unknown format it genuinely cannot know where the
+//! next transaction starts. One v1 transaction would therefore discard itself
+//! and every transaction behind it in the same batch.
 //!
 //! This module exists so the length IS knowable: every field is fixed width or
 //! explicitly counted, so a v1 transaction can be spanned exactly and the batch
-//! walk continues past it. It is one module rather than three copies because
-//! three hand-rolled walkers of the same layout is how they drift.
+//! walk continues past it.
 //!
 //! # The discriminator is unambiguous
 //!

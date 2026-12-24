@@ -1,11 +1,11 @@
 # cargo-audit policy.
 #
-# Every advisory below except two is confined to dev-dependencies of the
+# Every advisory below except three is confined to dev-dependencies of the
 # `slipstream-bench` crate, which links `solana-ledger 4.0` for the head-to-head
 # benchmark against `solana_ledger::shred::layout::get_slot` (see BENCHMARKS.md
-# head-to-head section). The two that reach the production tree are bincode 1.x
-# (RUSTSEC-2025-0141) and crypto-bigint 0.5 (RUSTSEC-2026-0387); both entries
-# carry their own residual-risk note. The decoder and server production trees use
+# head-to-head section). The three that reach the production tree are bincode 1.x
+# (RUSTSEC-2025-0141), crypto-bigint 0.5 (RUSTSEC-2026-0387) and curve25519-dalek's
+# AVX-512 backend (RUSTSEC-2026-0620); each entry carries its own residual-risk note. The decoder and server production trees use
 # the fixed versions of every other advisory crate listed here:
 #
 #   curve25519-dalek 4.1.3   (production) vs 3.2.0 (bench dev-dep, vulnerable)
@@ -171,4 +171,17 @@ ignore = [
   #                calls secp256k1 at all (`git grep -E 'secp256k1|k256'` over
   #                `*.rs` is empty); Solana transaction signatures are ed25519.
   "RUSTSEC-2026-0387",
+
+  # curve25519-dalek AVX-512 backend: wrong scalar multiplication on an
+  # attacker-chosen point (all of 1.1.0-5.0.0).
+  # Fixed in: >=5.1.0.
+  # Blocker: solana-sdk 4.0 -> solana-keypair -> ed25519-dalek 2.2 needs dalek 4.x
+  #          (production 4.1.3); 3.2.0 rides the bench's agave-precompiles chain.
+  # Residual risk: none on the pinned stable toolchain. 4.1.3 compiles the IFMA
+  #                backend only under `cfg(nightly)`, which its build.rs emits only
+  #                for a nightly rustc; 3.2.0 lacks the `simd_backend` feature. A
+  #                nightly build on an avx512ifma CPU could make the resync path's
+  #                ed25519 check (`decoder/src/resync/read.rs`) reject a valid
+  #                signature: a missed transaction, never a forged one accepted.
+  "RUSTSEC-2026-0620",
 ]

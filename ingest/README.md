@@ -282,12 +282,16 @@ use std::net::Ipv4Addr;
 
 let cfg = ListenerConfig {
     bind_addr: "0.0.0.0:7733".parse()?,
+    num_threads: 1,
     multicast_groups: vec!["233.84.178.1".parse::<Ipv4Addr>()?],
     multicast_iface: Some("10.0.0.2".parse::<Ipv4Addr>()?),
     bind_device: Some("doublezero1".to_string()),
     ..ListenerConfig::default()
 };
 ```
+
+A listener with multicast groups always runs one receive thread: Linux copies a multicast
+datagram to every matching socket, so `SO_REUSEPORT` threads would each receive the whole feed.
 
 `bind_device` uses `SO_BINDTODEVICE` and requires `CAP_NET_RAW` or root on Linux;
 without it `ShredListener::new` returns an error. It is ignored on other platforms.

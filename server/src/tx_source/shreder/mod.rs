@@ -512,7 +512,6 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use crate::filter_registry::FilterRegistry;
-    use crate::server_metrics::ServerMetrics;
     use crate::tx_delivery::{DeliveryCtx, ServerSink};
     use solana_slipstream_proto::shreder_binary::{EncodedTx, TxInSlot};
 
@@ -532,7 +531,6 @@ mod tests {
                 sink: Arc::new(ServerSink {
                     filter_registry,
                     tx_sender,
-                    server_metrics: Arc::new(ServerMetrics::new()),
                 }),
                 tx_race: None,
             },
