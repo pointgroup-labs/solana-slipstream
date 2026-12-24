@@ -159,7 +159,7 @@ fn bench_extract_slot(c: &mut Criterion) {
 // Head-to-head: slipstream's extract_slot vs solana_ledger::shred::layout::get_slot.
 // Both read 8 bytes at offset 65; slipstream additionally handles the batch
 // packet format. On a plain-shred input this isolates per-packet routing cost.
-// solana-ledger 4.0 gates its public surface behind the `agave-unstable-api`
+// solana-ledger gates its public surface behind the `agave-unstable-api`
 // feature — enabled in this crate's Cargo.toml.
 fn bench_extract_slot_compare(c: &mut Criterion) {
     let shred = synth_shred_header(SYNTH_SLOT);

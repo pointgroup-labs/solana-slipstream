@@ -13,7 +13,7 @@ On x86_64 Linux, prefix `CXXFLAGS=-DNO_PCLMUL` (or run `make bench`): `librocksd
 `solana-ledger`, does not compile for x86-64-v3 without it. The bench crate also needs libclang and
 OpenSSL headers (`libclang-dev libssl-dev pkg-config` on Debian/Ubuntu).
 
-The `bench/` crate exists so that `solana-ledger = "4.0"` (which gates its public surface behind `#![cfg(feature = "agave-unstable-api")]`) and its rocksdb-laden transitive deps stay out of the decoder crate. The decoder crate has zero ledger/rocksdb dependencies in any profile.
+The `bench/` crate exists so that `solana-ledger = "~4.2"` (which gates its public surface behind `#![cfg(feature = "agave-unstable-api")]`) and its rocksdb-laden transitive deps stay out of the decoder crate. The decoder crate has zero ledger/rocksdb dependencies in any profile.
 
 ## What's measured
 
