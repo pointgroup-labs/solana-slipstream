@@ -41,15 +41,15 @@ One thread, 13 s of mainnet shreds with loss, checked against the finalized bloc
 
 | Decoder | Finalized transactions found | Time per shred (x86_64) |
 |---|---|---|
-| **Slipstream** | **100.0 %** | **1.7 µs** |
-| Slipstream + equivalent Merkle hashing | 100.0 % | 2.6 µs |
-| shredstream-sdk 3.0.0 | 94.3 % | 3.7 µs |
+| **Slipstream** | **100.0 %** | **1.5 µs** |
+| Slipstream + equivalent Merkle hashing | 100.0 % | 2.5 µs |
+| shredstream-sdk 3.0.0 | 94.3 % | 3.8 µs |
 | sol-shred-sdk 8.0.0 | 87.3 % | 4.3 µs |
-| Jito shredstream-proxy 0.2.14 | 99.0 % | 5.5 µs |
+| Jito shredstream-proxy 0.2.14 | 99.0 % | 5.6 µs |
 
 Jito's proxy and sol-shred-sdk check the Merkle tree of recovered shreds and Slipstream does not;
-the second row adds that hashing. [BENCHMARKS.md](BENCHMARKS.md) has the other scenarios, including
-one where Slipstream is not the fastest, and `bench/compare/run.sh` reproduces them all.
+the second row adds that hashing. [BENCHMARKS.md](BENCHMARKS.md) has the other scenarios, and
+`bench/compare/run.sh` reproduces them all.
 
 ## Quickstart
 
