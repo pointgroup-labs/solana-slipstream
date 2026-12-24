@@ -39,7 +39,7 @@ log = { workspace = true }
 pcap = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
-solana-sdk = { workspace = true }
+solana-keypair = { workspace = true }
 solana-slipstream-decoder = { path = "../decoder" }
 solana-slipstream-ingest = { path = "../ingest" }
 solana-slipstream-proto = { path = "../proto" }
@@ -55,4 +55,7 @@ tonic = { workspace = true, features = ["transport", "router", "tls-native-roots
 tikv-jemallocator = { version = "0.7", optional = true }
 
 [dev-dependencies]
-bincode = { workspace = true }
+solana-message = { workspace = true }
+solana-signature = { workspace = true }
+solana-transaction = { workspace = true }
+wincode = { workspace = true }

@@ -25,7 +25,7 @@ use ahash::AHashMap;
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use log::{debug, info, warn};
-use solana_sdk::clock::Slot;
+use solana_clock::Slot;
 
 #[cfg(target_os = "linux")]
 use crate::affinity;

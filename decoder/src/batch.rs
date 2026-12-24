@@ -29,7 +29,7 @@
 
 use bytes::Bytes;
 use log::{debug, trace, warn};
-use solana_sdk::clock::Slot;
+use solana_clock::Slot;
 
 use crate::{
     DecodePath, DecodeResult, DecodedTransaction,

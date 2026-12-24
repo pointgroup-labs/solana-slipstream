@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use solana_sdk::clock::Slot;
+use solana_clock::Slot;
 
 /// All fields are zero-copy `Bytes` slices of the assembled payload — base58
 /// conversion is deferred to display/replay paths.

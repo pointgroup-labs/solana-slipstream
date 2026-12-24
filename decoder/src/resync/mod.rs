@@ -29,7 +29,7 @@ use std::{
 use ahash::{AHashMap, AHashSet, RandomState};
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
-use solana_sdk::clock::Slot;
+use solana_clock::Slot;
 
 use self::read::{Read, Stop, TxAt, Walk, read_tx, verify, walk_items};
 use crate::{
