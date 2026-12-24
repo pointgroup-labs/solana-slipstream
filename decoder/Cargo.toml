@@ -21,7 +21,8 @@ log = { workspace = true }
 lru = { workspace = true }
 solana-slipstream-reed-solomon = { workspace = true }
 serde = { workspace = true }
-solana-sdk = { workspace = true }
+solana-clock = { workspace = true }
+solana-signature = { workspace = true }
 subtle = { workspace = true }
 tokio = { workspace = true }
 
@@ -35,4 +36,5 @@ libc = { workspace = true }
 # optional local captures (tmp/shreds*.pcap) to check Reed-Solomon parity on
 # more than the committed fixtures. Production never reads pcap files.
 [dev-dependencies]
+solana-keypair = { workspace = true }
 pcap = { workspace = true }

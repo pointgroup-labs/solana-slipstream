@@ -15,7 +15,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use log::{debug, error, info, warn};
-use solana_sdk::signature::{Keypair, Signer, read_keypair_file};
+use solana_keypair::{Keypair, Signer, read_keypair_file};
 use tokio::sync::mpsc;
 use tonic::{
     Request, Status,

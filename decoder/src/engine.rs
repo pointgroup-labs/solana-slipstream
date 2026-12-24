@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ahash::{AHashMap, AHashSet};
 use bytes::{Bytes, BytesMut};
 use log::{debug, info, trace, warn};
-use solana_sdk::clock::Slot;
+use solana_clock::Slot;
 
 use super::types::{DecodePath, DecodeResult, DecodedTransaction, RawDecodeResult, ShredPos};
 use crate::{
@@ -5826,7 +5826,7 @@ mod tests {
     /// A legacy tx whose signature really verifies: payer from `seed`, one instruction carrying
     /// `data`.
     fn signed_tx_with_data(seed: u8, tag: u8, data: &[u8]) -> Vec<u8> {
-        use solana_sdk::signature::{Keypair, Signer};
+        use solana_keypair::{Keypair, Signer};
         let payer = Keypair::new_from_array([seed; 32]);
         let mut msg = vec![1, 0, 1, 2]; // 1 signer, 1 readonly unsigned, 2 keys
         msg.extend_from_slice(payer.pubkey().as_ref());

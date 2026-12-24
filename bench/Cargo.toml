@@ -11,7 +11,8 @@ description = "Microbenchmarks for solana-slipstream-decoder, including head-to-
 [dev-dependencies]
 bytes = { workspace = true }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
-solana-ledger = { version = "4.0", features = ["agave-unstable-api"] }
+# Held at 4.2: later releases need Anza's git fork of rocksdb, which deny.toml refuses.
+solana-ledger = { version = "~4.2", features = ["agave-unstable-api"] }
 solana-slipstream-decoder = { path = "../decoder" }
 solana-slipstream-ingest = { path = "../ingest" }
 

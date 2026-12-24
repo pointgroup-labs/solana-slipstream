@@ -1,21 +1,19 @@
 # cargo-audit policy.
 #
-# Every advisory below except three is confined to dev-dependencies of the
-# `slipstream-bench` crate, which links `solana-ledger 4.0` for the head-to-head
+# Every advisory below except one is confined to dev-dependencies of the
+# `slipstream-bench` crate, which links `solana-ledger 4.2` for the head-to-head
 # benchmark against `solana_ledger::shred::layout::get_slot` (see BENCHMARKS.md
-# head-to-head section). The three that reach the production tree are bincode 1.x
-# (RUSTSEC-2025-0141), crypto-bigint 0.5 (RUSTSEC-2026-0387) and curve25519-dalek's
-# AVX-512 backend (RUSTSEC-2026-0620); each entry carries its own residual-risk note. The decoder and server production trees use
-# the fixed versions of every other advisory crate listed here:
+# head-to-head section). Only curve25519-dalek's AVX-512 backend (RUSTSEC-2026-0620)
+# reaches the production tree; its entry carries the residual-risk note. Production
+# uses the fixed versions of the other two advisory crates it shares with the bench:
 #
 #   curve25519-dalek 4.1.3   (production) vs 3.2.0 (bench dev-dep, vulnerable)
 #   ed25519-dalek     2.2.0  (production) vs 1.0.1 (bench dev-dep, vulnerable)
-#   rustls            0.23.46  (production) vs 0.21.12 (bench dev-dep, vulnerable)
-#   rustls-webpki     0.103.16 (production) vs 0.101.7 (bench dev-dep, vulnerable)
-#   h2                0.4.19   (production) vs 0.3.27 (bench dev-dep, vulnerable)
 #
-# Re-evaluate the entire file on every solana-ledger major bump: most ignores
-# clear when Agave migrates to modern rustls + dalek 4. Do not add a new ignore
+# solana-ledger 4.3 and later do not build from crates.io: they call `rocksdb`
+# methods that exist only in Anza's git fork, and `deny.toml` refuses git sources.
+#
+# Re-evaluate the entire file on every solana-ledger bump. Do not add a new ignore
 # without (1) fixed-version range from the advisory, (2) upstream blocker,
 # (3) honest residual-risk note.
 
@@ -23,138 +21,76 @@
 ignore = [
   # curve25519-dalek timing variability in Scalar29 subtraction.
   # Fixed in: >=4.1.3.
-  # Blocker: pulled by ed25519-dalek 1.0.1 -> agave-precompiles 4.0 -> solana-runtime 4.0
-  #          -> solana-ledger 4.0, all pinned in Agave's 4.x lineage. Production binary
-  #          uses curve25519-dalek 4.1.3 directly via solana-sdk.
+  # Blocker: pulled by ed25519-dalek 1.0.1 -> agave-precompiles 4.2 -> solana-runtime 4.2
+  #          -> solana-ledger 4.2, all pinned in Agave's 4.2 line. Production binary
+  #          uses curve25519-dalek 4.1.3 directly via solana-keypair.
   # Residual risk: none in production. Vulnerable version reaches only the bench crate's
   #                head-to-head comparison binary, which never runs cryptography.
   "RUSTSEC-2024-0344",
 
   # ed25519-dalek 1.x oracle-attack vector via double-public-key signing API.
   # Fixed in: >=2.
-  # Blocker: same as RUSTSEC-2024-0344 — agave-precompiles 4.0 chain.
+  # Blocker: same as RUSTSEC-2024-0344 — agave-precompiles 4.2 chain.
   # Residual risk: none in production. Production binary uses ed25519-dalek 2.2.0
-  #                via solana-sdk. Bench dev-dep never signs.
+  #                via solana-keypair. Bench dev-dep never signs.
   "RUSTSEC-2022-0093",
 
-  # rustls-webpki name-constraint validation bypass / chain construction CVEs.
-  # Fixed in: >=0.103.12 (-0098, -0099) and >=0.103.13 (-0104), or 0.104.0-alpha series.
-  # Blocker: rustls 0.21 -> tokio-rustls 0.24 -> tonic 0.9 chain inside
-  #          solana-storage-bigtable 4.0 (dev-dep of slipstream-bench).
-  # Residual risk: none in production. Production binary uses tonic 0.14 + rustls 0.23
-  #                + rustls-webpki 0.103.13 (above fix line). Bench dev-dep does not
-  #                speak TLS.
-  "RUSTSEC-2026-0104",
-  "RUSTSEC-2026-0098",
-  "RUSTSEC-2026-0099",
-
-  # backoff unmaintained — pulled by solana-storage-bigtable 4.0 (bench dev-dep only).
-  # Fixed in: no successor crate adopted; tokio-retry is the closest equivalent.
-  # Blocker: solana-storage-bigtable 4.0 dependency.
-  # Residual risk: none in production. Production binary has no retry-wrapper deps.
-  "RUSTSEC-2025-0012",
-
-  # bincode 1.x unmaintained — superseded by 2.x.
-  # Fixed in: >=2.0.
-  # Blocker: solana-sdk 4.0 and solana-runtime 4.0 transitively pin bincode 1.3.
-  #          Migration requires coordinated wire-format change across Agave.
-  # Residual risk: low. bincode 1.x has no known security CVE; "unmaintained" only
-  #                means upstream stewardship has moved. Production binary uses
-  #                bincode 1.3.3 via solana-sdk for tx (de)serialization on the wire.
+  # bincode 1.x unmaintained.
+  # Fixed in: nothing; 3.0.0 is a `compile_error!` tombstone. wincode replaces it.
+  # Blocker: solana-ledger 4.2 and its dependencies (bench dev-dep only).
+  # Residual risk: none in production. Our own tests use wincode.
   "RUSTSEC-2025-0141",
 
   # derivative unmaintained — proc-macro pulled by ark-ec 0.4 (curve work for Solana).
   # Fixed in: no replacement; derive_more covers most uses.
-  # Blocker: arkworks 0.4 chain inside agave-precompiles 4.0 (bench dev-dep only).
+  # Blocker: arkworks 0.4 chain inside agave-precompiles 4.2 (bench dev-dep only).
   # Residual risk: none in production. Proc-macros do not ship into binaries.
   "RUSTSEC-2024-0388",
 
   # instant unmaintained — replaced by web-time.
   # Fixed in: migrate to web-time.
-  # Blocker: backoff 0.4 transitive (bench dev-dep only).
+  # Blocker: parking_lot 0.11 -> reed-solomon-erasure 6.0 -> solana-ledger 4.2 (bench dev-dep).
   # Residual risk: none in production. Not in any production tree.
   "RUSTSEC-2024-0384",
 
   # libsecp256k1 unmaintained — Solana migrates to k256 or secp256k1 (bitcoin lineage).
   # Fixed in: no successor flagged by upstream advisory.
-  # Blocker: agave-precompiles 4.0 transitive (bench dev-dep only).
+  # Blocker: agave-precompiles 4.2 transitive (bench dev-dep only).
   # Residual risk: none in production. Not in any production tree.
   "RUSTSEC-2025-0161",
 
   # paste unmaintained — macro-only, no security CVE.
   # Fixed in: no replacement; pastey 0.1 is the community fork.
-  # Blocker: ark-ff 0.4 transitive (bench dev-dep only). Production binary uses
-  #          pastey 0.2 via solana-sdk.
+  # Blocker: ark-ff 0.4 transitive (bench dev-dep only).
   # Residual risk: none in production. Proc-macros do not ship into binaries.
   "RUSTSEC-2024-0436",
-
-  # rustls-pemfile 1.x unmaintained — superseded by 2.x.
-  # Fixed in: >=2.0.
-  # Blocker: reqwest 0.11 inside goauth 0.13 -> solana-storage-bigtable 4.0
-  #          (bench dev-dep only). Production uses reqwest 0.13.
-  # Residual risk: none in production. Not in any production tree.
-  "RUSTSEC-2025-0134",
 
   # rand 0.7 unsound RNG seeding under specific feature combinations.
   # Fixed in: >=0.8 with default features.
   # Blocker: ed25519-dalek 1.0.1 transitive (bench dev-dep only). Production uses
-  #          rand 0.8.6 via solana-sdk.
+  #          rand 0.9 or newer.
   # Residual risk: none in production. Vulnerable code path requires generating
   #                signing keys with old rand, which only the bench dev-dep links.
   "RUSTSEC-2026-0097",
 
   # memmap2 0.9.10 unsound — unchecked pointer offset (published 2026-06-20).
   # Fixed in: >=0.11.15.
-  # Blocker: solana-runtime / solana-accounts-db / solana-bucket-map 4.0 pin
-  #          memmap2 0.9, all reached only via solana-ledger 4.0 (bench dev-dep).
+  # Blocker: solana-runtime / solana-accounts-db / solana-bucket-map 4.2 pin
+  #          memmap2 0.9, all reached only via solana-ledger 4.2 (bench dev-dep).
   # Residual risk: none in production. `cargo tree -e no-dev -i memmap2` matches
   #                no production crate (decoder/server/ingest/proto never mmap).
   "RUSTSEC-2026-0186",
 
-  # quinn-proto 0.11.14 remote memory exhaustion via unbounded out-of-order
-  # stream reassembly (published 2026-06).
-  # Fixed in: >=0.11.15.
-  # Blocker: quinn 0.11 -> solana-streamer 4.0 -> solana-ledger 4.0 (bench dev-dep).
-  # Residual risk: none in production. `cargo tree -e no-dev -i quinn-proto` is
-  #                empty — production speaks no QUIC (gRPC over h2c/TLS only).
-  "RUSTSEC-2026-0185",
-
   # proc-macro-error2 unmaintained — proc-macro helper, no security CVE.
   # Fixed in: no maintained successor adopted upstream.
-  # Blocker: aquamarine 0.6 -> solana-runtime 4.0 -> solana-ledger 4.0 (bench dev-dep).
+  # Blocker: aquamarine 0.6 -> solana-runtime 4.2 -> solana-ledger 4.2 (bench dev-dep).
   # Residual risk: none in production. Proc-macros do not ship into binaries.
   "RUSTSEC-2026-0173",
-
-  # h2 unbounded empty DATA frames — remote memory exhaustion (published 2026-08-17).
-  # Fixed in: >=0.4.16. No 0.3.x patch exists, so the 0.3 line cannot be bumped.
-  # Blocker: hyper 0.14 -> tonic 0.9.2 -> solana-storage-bigtable 4.0, a
-  #          non-optional dependency of solana-ledger 4.0 (bench dev-dep). No
-  #          feature gates bigtable out; clearing this needs an upstream tonic bump.
-  # Residual risk: none in production. `cargo tree -e no-dev -i h2@0.3.27` is empty;
-  #                production speaks h2 0.4.19 via reqwest 0.13 / hyper 1.9, above
-  #                the fix line. The bench dev-dep serves no HTTP/2.
-  "RUSTSEC-2026-0258",
-
-  # rustls 0.21 `Debug` leaks session secrets; unauthenticated ServerHello
-  # downgrade to classical key exchange.
-  # Fixed in: >=0.23.46. No 0.21.x patch exists.
-  # Blocker: tokio-rustls 0.24 -> tonic 0.9.2 -> solana-storage-bigtable 4.0
-  #          -> solana-ledger 4.0 (bench dev-dep), same chain as RUSTSEC-2026-0258.
-  # Residual risk: none in production. `cargo tree -e no-dev -i rustls@0.21.12` is
-  #                empty; production speaks rustls 0.23.46, at the fix line.
-  "RUSTSEC-2026-0346",
-  "RUSTSEC-2026-0349",
-
-  # rustls-webpki may accept distrusted intermediates.
-  # Fixed in: >=0.103.16, or >=0.104.0-alpha.8.
-  # Blocker: rustls 0.21 -> the solana-storage-bigtable chain above (bench dev-dep).
-  # Residual risk: none in production. Production resolves rustls-webpki 0.103.16.
-  "RUSTSEC-2026-0382",
 
   # zstd stream leak across a reused context; zstd-safe uninitialised memory on a
   # failed legacy-frame decode and an out-of-capacity `Vec` length in `Seekable`.
   # Fixed in: zstd >=0.14.3, zstd-safe >=8.2.0.
-  # Blocker: agave-snapshots 4.0 pins zstd 0.13, reached only via solana-ledger 4.0
+  # Blocker: agave-snapshots 4.2 pins zstd 0.13, reached only via solana-ledger 4.2
   #          (bench dev-dep).
   # Residual risk: none in production. `cargo tree -e no-dev -i zstd@0.13.3` is
   #                empty — production decompresses nothing.
@@ -164,19 +100,17 @@ ignore = [
 
   # crypto-bigint 0.5 timing variability in operations meant to be constant-time.
   # Fixed in: >=0.7.6.
-  # Blocker: solana-sdk 4.0 -> solana-program -> solana-secp256k1-recover -> k256 0.13
-  #          -> elliptic-curve 0.13, which cannot reach crypto-bigint 0.7.
-  # Residual risk: low. This one IS in the production tree, but only secret-key
-  #                arithmetic leaks through timing, and no slipstream code path
-  #                calls secp256k1 at all (`git grep -E 'secp256k1|k256'` over
-  #                `*.rs` is empty); Solana transaction signatures are ed25519.
+  # Blocker: k256 0.13 -> elliptic-curve 0.13 cannot reach crypto-bigint 0.7; pulled by
+  #          solana-secp256k1-program -> solana-ledger 4.2 (bench dev-dep only).
+  # Residual risk: none in production. Not in any production tree.
   "RUSTSEC-2026-0387",
 
   # curve25519-dalek AVX-512 backend: wrong scalar multiplication on an
   # attacker-chosen point (all of 1.1.0-5.0.0).
   # Fixed in: >=5.1.0.
-  # Blocker: solana-sdk 4.0 -> solana-keypair -> ed25519-dalek 2.2 needs dalek 4.x
-  #          (production 4.1.3); 3.2.0 rides the bench's agave-precompiles chain.
+  # Blocker: solana-keypair 3.1 -> ed25519-dalek 2.2 needs dalek 4.x
+  #          (production 4.1.3; keypair 4.0 drops it but needs solana-ledger 4.3+);
+  #          3.2.0 rides the bench's agave-precompiles chain.
   # Residual risk: none on the pinned stable toolchain. 4.1.3 compiles the IFMA
   #                backend only under `cfg(nightly)`, which its build.rs emits only
   #                for a nightly rustc; 3.2.0 lacks the `simd_backend` feature. A

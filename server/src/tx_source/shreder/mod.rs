@@ -424,10 +424,9 @@ impl<S: TxSink> TxReadySource for ShrederSource<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solana_sdk::{
-        hash::Hash, instruction::Instruction, message::Message, pubkey::Pubkey,
-        signature::Signature, transaction::Transaction, transaction::VersionedTransaction,
-    };
+    use solana_message::{Address, Hash, Instruction, Message};
+    use solana_signature::Signature;
+    use solana_transaction::{Transaction, versioned::VersionedTransaction};
 
     use crate::tx_delivery::AccountKeys;
 
@@ -435,15 +434,15 @@ mod tests {
     /// to compare. `new_unsigned` sizes `signatures` from the message, so the
     /// signature is overwritten with a known value afterwards.
     fn signed_tx() -> (Bytes, [u8; 64]) {
-        let payer = Pubkey::new_from_array([1u8; 32]);
-        let program = Pubkey::new_from_array([2u8; 32]);
+        let payer = Address::new_from_array([1u8; 32]);
+        let program = Address::new_from_array([2u8; 32]);
         let ix = Instruction::new_with_bytes(program, &[], vec![]);
         let mut tx = Transaction::new_unsigned(Message::new(&[ix], Some(&payer)));
         tx.signatures = vec![Signature::from([9u8; 64])];
         tx.message.recent_blockhash = Hash::default();
         let vtx = VersionedTransaction::from(tx);
         (
-            Bytes::from(bincode::serialize(&vtx).expect("serialize")),
+            Bytes::from(wincode::serialize(&vtx).expect("serialize")),
             [9u8; 64],
         )
     }
@@ -468,7 +467,7 @@ mod tests {
     fn fast_parse_matches_the_sdk_decode() {
         let (body, real_sig) = signed_tx();
         let (signature, keys) = parse_body(&body).expect("fast parse must succeed");
-        let vtx: VersionedTransaction = bincode::deserialize(&body).expect("sdk decode");
+        let vtx: VersionedTransaction = wincode::deserialize(&body).expect("sdk decode");
 
         assert_eq!(signature.as_ref(), &real_sig[..]);
         assert_eq!(signature.as_ref(), vtx.signatures[0].as_ref());

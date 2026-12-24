@@ -1,7 +1,7 @@
 //! The strict, pure half of hole resync: the transaction and entry readings, the walk over a
 //! run's bytes, and the signature check. Nothing here allocates beyond the caller's span list.
 
-use solana_sdk::signature::Signature;
+use solana_signature::Signature;
 
 use crate::txv1;
 
@@ -409,7 +409,7 @@ mod tests {
     }
 
     fn signed_v1_tx(seed: u8) -> Vec<u8> {
-        use solana_sdk::signature::{Keypair, Signer};
+        use solana_keypair::{Keypair, Signer};
         let payer = Keypair::new_from_array([seed; 32]);
         let mut tx = vec![txv1::V1_PREFIX, 1, 0, 1];
         tx.extend_from_slice(&0u32.to_le_bytes()); // no config values

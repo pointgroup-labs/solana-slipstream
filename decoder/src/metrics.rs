@@ -1,6 +1,6 @@
 //! Metrics tracking for the shred decoder.
 
-use solana_sdk::clock::Slot;
+use solana_clock::Slot;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SlotDecodeStats {
