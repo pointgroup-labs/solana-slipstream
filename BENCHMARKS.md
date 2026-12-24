@@ -10,37 +10,37 @@ Every decoder gets the same mainnet shreds and returns transactions, on one thre
 
 | Decoder | Finalized txs found | x86_64, ns/shred | M2 Max, ns/shred | Checks Merkle on recovery |
 |---|---|---|---|---|
-| **Slipstream** | **100.0 %** | **1,711** | **860** | no |
-| Slipstream + equivalent Merkle hashing | 100.0 % | 2,594 | 4,301 | same hashing, added by the harness |
-| shredstream-sdk 3.0.0 | 94.3 % | 3,743 | 5,473 | no |
-| sol-shred-sdk 8.0.0 | 87.3 % | 4,283 | 9,109 | yes |
-| Jito shredstream-proxy 0.2.14 | 99.0 % | 5,541 | 7,173 | yes |
+| **Slipstream** | **100.0 %** | **1,517** | **757** | no |
+| Slipstream + equivalent Merkle hashing | 100.0 % | 2,487 | 4,167 | same hashing, added by the harness |
+| shredstream-sdk 3.0.0 | 94.3 % | 3,814 | 5,312 | no |
+| sol-shred-sdk 8.0.0 | 87.3 % | 4,330 | 8,866 | yes |
+| Jito shredstream-proxy 0.2.14 | 99.0 % | 5,597 | 7,095 | yes |
 
 **Current transaction format**: 4 s from October 2026, after Alpenglow.
 
 | Decoder | Finalized txs found | x86_64, ns/shred | M2 Max, ns/shred |
 |---|---|---|---|
-| **Slipstream** | **100.0 %** | **1,009** | **714** |
-| Slipstream + equivalent Merkle hashing | 100.0 % | 1,911 | 4,182 |
-| shredstream-sdk 3.0.0 | 99.5 % | 3,304 | 5,248 |
-| sol-shred-sdk 8.0.0 | 71.7 % | 4,031 | 8,671 |
-| Jito shredstream-proxy 0.2.14 | 0.1 % | 5,524 | 6,553 |
+| **Slipstream** | **100.0 %** | **991** | **650** |
+| Slipstream + equivalent Merkle hashing | 100.0 % | 1,912 | 4,070 |
+| shredstream-sdk 3.0.0 | 99.5 % | 3,359 | 5,190 |
+| sol-shred-sdk 8.0.0 | 71.7 % | 4,096 | 8,574 |
+| Jito shredstream-proxy 0.2.14 | 0.1 % | 5,637 | 6,500 |
 
 **Complete slots**: the June capture's whole slots, data shreds only and in order, so nothing is recovered.
 
 | Decoder | Finalized txs found | x86_64, ns/shred | M2 Max, ns/shred |
 |---|---|---|---|
-| **Slipstream** | **100.0 %** | 2,314 | 936 |
-| sol-shred-sdk 8.0.0 | 87.3 % | **1,127** | **789** |
-| shredstream-sdk 3.0.0 | 100.0 % | 1,843 | 1,406 |
-| Jito shredstream-proxy 0.2.14 | 100.0 % | 5,709 | 2,909 |
+| **Slipstream** | **100.0 %** | **951** | **519** |
+| sol-shred-sdk 8.0.0 | 87.3 % | 1,139 | 791 |
+| shredstream-sdk 3.0.0 | 100.0 % | 1,874 | 1,403 |
+| Jito shredstream-proxy 0.2.14 | 100.0 % | 5,804 | 2,868 |
 
 What they show:
 
 - **Coverage.** Slipstream returned every transaction of every finalized block the captures hold whole: 56,205 of 56,205 in 32 slots and 4,396 of 4,396 in 16. All 62,331 transactions it returned carry a valid ed25519 signature.
-- **Speed with loss.** On x86_64 Slipstream is 3.2x faster than Jito's proxy, or 2.1x once it does the same Merkle hashing. shredstream-sdk skips Merkle too and takes 2.2x as long. On the M2 Max the Merkle gap is far wider because `sha2` has no hardware SHA-256 there; use the x86_64 column for servers.
+- **Speed with loss.** On x86_64 Slipstream is 3.7x faster than Jito's proxy, or 2.3x once it does the same Merkle hashing. shredstream-sdk skips Merkle too and takes 2.5x as long. On the M2 Max the Merkle gap is far wider because `sha2` has no hardware SHA-256 there; use the x86_64 column for servers.
 - **Emission.** On the June feed 17.4 % of the transactions common with Jito's proxy came out on an earlier shred, and none on a later one. The mean over all of them is 1.21 ms, on arrival times alone.
-- **Where Slipstream loses.** Without coding shreds, both SDKs are faster on x86_64. Live feeds carry coding shreds, so this isolates parsing rather than modelling traffic.
+- **Complete slots are the closest race.** On three x86_64 runners sol-shred-sdk took 1.11x to 1.20x as long as Slipstream by median, and the ranges of single passes overlap; it also returns 12.7 % fewer transactions. Live feeds carry coding shreds, so this isolates parsing rather than modelling traffic.
 - **Jito and the current format.** Its proxy is built on Solana 2.2 and rebuilds the October shreds, but fails to deserialize the transactions in them.
 
 x86_64 is a shared GitHub runner (AMD EPYC 7763, 15 passes); the M2 Max was in use (20 passes). Read the ratios, not the absolute times. Medians are shown; `run.sh` also prints the ranges, 64-packet batches and emission times.
