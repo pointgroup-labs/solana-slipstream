@@ -35,8 +35,9 @@ done < data.sha256
 (cd "$DATA" && sha256 -c ../../data.sha256)
 
 export CARGO_TARGET_DIR=$WORK/target
-# librocksdb-sys does not build for x86-64-v3 without it.
-export CXXFLAGS="${CXXFLAGS:-} -DNO_PCLMUL"
+# RocksDB does not build for x86-64-v3 without the first; the release Jito's fork pins does not
+# build with GCC 13+ without the second.
+export CXXFLAGS="${CXXFLAGS:-} -DNO_PCLMUL -include cstdint"
 for crate in slipstream jito shredstream-sdk sol-shred-sdk; do
     # Not named Cargo.lock in git: scanners would report the rivals' old dependencies as ours.
     cp "locks/$crate.lock" "$crate/Cargo.lock"
