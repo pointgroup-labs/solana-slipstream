@@ -51,3 +51,7 @@ CLAUDE.md
 /config.toml
 /*.local.toml
 /Cross.toml
+
+# Rival sources, data sets and builds of the head-to-head benchmark
+/bench/compare/.work/
+/bench/compare/*/Cargo.lock

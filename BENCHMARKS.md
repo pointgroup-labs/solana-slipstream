@@ -1,5 +1,52 @@
 # Benchmarks
 
+Two kinds of numbers: a [head-to-head](#head-to-head-raw-shreds-to-transactions) of whole decoders on captured mainnet shreds, and [microbenchmarks](#microbenchmarks) of Slipstream's hot paths.
+
+## Head-to-head: raw shreds to transactions
+
+Every decoder gets the same mainnet shreds and returns transactions, on one thread. [bench/compare](bench/compare/) holds the harness, the rules, the pinned versions and the data; `bench/compare/run.sh` reproduces the tables, and the [Benchmark workflow](.github/workflows/benchmark.yml) runs it on x86_64.
+
+**Turbine feed with loss**: 13 s of one node's shreds, June 2026. Decoders have to use Reed-Solomon.
+
+| Decoder | Finalized txs found | x86_64, ns/shred | M2 Max, ns/shred | Checks Merkle on recovery |
+|---|---|---|---|---|
+| **Slipstream** | **100.0 %** | **1,711** | **860** | no |
+| Slipstream + equivalent Merkle hashing | 100.0 % | 2,594 | 4,301 | same hashing, added by the harness |
+| shredstream-sdk 3.0.0 | 94.3 % | 3,743 | 5,473 | no |
+| sol-shred-sdk 8.0.0 | 87.3 % | 4,283 | 9,109 | yes |
+| Jito shredstream-proxy 0.2.14 | 99.0 % | 5,541 | 7,173 | yes |
+
+**Current transaction format**: 4 s from October 2026, after Alpenglow.
+
+| Decoder | Finalized txs found | x86_64, ns/shred | M2 Max, ns/shred |
+|---|---|---|---|
+| **Slipstream** | **100.0 %** | **1,009** | **714** |
+| Slipstream + equivalent Merkle hashing | 100.0 % | 1,911 | 4,182 |
+| shredstream-sdk 3.0.0 | 99.5 % | 3,304 | 5,248 |
+| sol-shred-sdk 8.0.0 | 71.7 % | 4,031 | 8,671 |
+| Jito shredstream-proxy 0.2.14 | 0.1 % | 5,524 | 6,553 |
+
+**Complete slots**: the June capture's whole slots, data shreds only and in order, so nothing is recovered.
+
+| Decoder | Finalized txs found | x86_64, ns/shred | M2 Max, ns/shred |
+|---|---|---|---|
+| **Slipstream** | **100.0 %** | 2,314 | 936 |
+| sol-shred-sdk 8.0.0 | 87.3 % | **1,127** | **789** |
+| shredstream-sdk 3.0.0 | 100.0 % | 1,843 | 1,406 |
+| Jito shredstream-proxy 0.2.14 | 100.0 % | 5,709 | 2,909 |
+
+What they show:
+
+- **Coverage.** Slipstream returned every transaction of every finalized block the captures hold whole: 56,205 of 56,205 in 32 slots and 4,396 of 4,396 in 16. All 62,331 transactions it returned carry a valid ed25519 signature.
+- **Speed with loss.** On x86_64 Slipstream is 3.2x faster than Jito's proxy, or 2.1x once it does the same Merkle hashing. shredstream-sdk skips Merkle too and takes 2.2x as long. On the M2 Max the Merkle gap is far wider because `sha2` has no hardware SHA-256 there; use the x86_64 column for servers.
+- **Emission.** On the June feed 17.4 % of the transactions common with Jito's proxy came out on an earlier shred, and none on a later one. The mean over all of them is 1.21 ms, on arrival times alone.
+- **Where Slipstream loses.** Without coding shreds, both SDKs are faster on x86_64. Live feeds carry coding shreds, so this isolates parsing rather than modelling traffic.
+- **Jito and the current format.** Its proxy is built on Solana 2.2 and rebuilds the October shreds, but fails to deserialize the transactions in them.
+
+x86_64 is a shared GitHub runner (AMD EPYC 7763, 15 passes); the M2 Max was in use (20 passes). Read the ratios, not the absolute times. Medians are shown; `run.sh` also prints the ranges, 64-packet batches and emission times.
+
+## Microbenchmarks
+
 Microbenchmarks for the decoder hot paths, built with [criterion](https://github.com/bheisler/criterion.rs). All bench code lives in the workspace-member `bench/` crate, including the head-to-head against `solana-ledger`.
 
 ```bash
@@ -36,7 +83,7 @@ The `bench/` crate exists so that `solana-ledger = "~4.2"` (which gates its publ
 
 ## What's *not* measured
 
-- **End-to-end UDP → gRPC latency.** Requires live infrastructure; see [End-to-end comparison](#end-to-end-comparison-not-measured) below. The `bench --bind` mode measures the full software pipeline (recv → decode → emit) with kernel `SO_TIMESTAMPNS` stamps on a real NIC, but with `batch_size` 32 pooling (see [Production hardware](#production-hardware)); `bench --pcap` does it over loopback; the `--profile-decoder` mode isolates the decoder core for profiling.
+- **End-to-end UDP → gRPC latency.** Requires live infrastructure; see [Wire-to-subscriber comparison](#wire-to-subscriber-comparison-not-measured) below. The `bench --bind` mode measures the full software pipeline (recv → decode → emit) with kernel `SO_TIMESTAMPNS` stamps on a real NIC, but with `batch_size` 32 pooling (see [Production hardware](#production-hardware)); `bench --pcap` does it over loopback; the `--profile-decoder` mode isolates the decoder core for profiling.
 - **FEC recovery throughput.** The recovery path is exercised by the optional pcap bench, but not as an isolated microbench — synthesizing a valid coding shred wire format from outside the crate would require duplicating the validator's emit code. solana-ledger's `shred::merkle::recover` is also not directly comparable: it's a free function over pre-parsed shreds, while slipstream's `FecSet::try_recover_with_cache` owns the cache and the parse. The underlying Reed-Solomon backend is the first-party `solana-slipstream-reed-solomon` crate (a fork of `sia_reed_solomon` 0.3.0 adding the m-by-m decode path), which selects SIMD at runtime via CPUID / HWCAP — AVX2 + GFNI on x86_64 server CPUs, NEON on aarch64 (Apple Silicon, Graviton). No build features required. The `parallel` (rayon) feature is **disabled** — each decode worker is pinned to one core, so rayon's park/unpark cycle for ~1KB shards costs more than the parallelism saves.
 - **Single-shred parse.** Slipstream has no public single-shred parse entry point that maps to `Shred::new_from_serialized_shred`; its closest equivalent (`ShredDecoder::process_packets`) does dispatch + FEC + dedup, not raw parse.
 - **Full transaction extraction from real slots.** `parse_tx_real` and `speculative_prefix` use minimum-valid synthetic transaction bytes so parser costs are visible and stable. They do not replace replay/live validation on real slot traffic.
@@ -139,11 +186,11 @@ Read these as:
   reproduces. It is **not attributed**: this capture also crossed a toolchain
   change (1.95 → 1.97.1) and a dependency bump, and nothing in the undersized
   reject path was touched. It only affects the garbage/DoS path, not steady-state decode.
-- See the head-to-head section below for what the comparison numbers actually mean.
+- See the solana-ledger section below for what the comparison numbers actually mean.
 
-## Head-to-head vs solana-ledger
+## Header parsing vs solana-ledger
 
-### Header extraction (parse_header_real) — the honest decode comparison
+### Header extraction (parse_header_real)
 
 Both sides take the same 100 real shreds and extract `slot + index + fec_set_index` from each. Slipstream uses the public `parse_shred_header` function, which does one eager byte walk and returns a typed enum. solana-ledger uses `Shred::new_from_serialized_shred` followed by `.slot() / .index() / .fec_set_index()` accessors — the canonical way `jito-shredstream-proxy` reads header fields after construction.
 
@@ -154,7 +201,7 @@ Both sides take the same 100 real shreds and extract `slot + index + fec_set_ind
 
 Slipstream wins because the parse is monomorphic over `&[u8]`, classifies the variant byte via a 256-entry lookup table, reads all five header fields in one branch-light pass, and never wraps the payload in an enum that downstream accessors then re-validate. solana-ledger's `Shred` enum carries `(Legacy | Merkle) × (Data | Code)` variants and most accessors re-dispatch on the variant tag.
 
-This is the answer to "is slipstream faster at decoding shreds." At the operation that maps to a fair definition of "decoding" — turning raw bytes into the header fields a downstream pipeline needs — slipstream is consistently faster.
+This compares header parsing only. For whole decoders see the [head-to-head](#head-to-head-raw-shreds-to-transactions).
 
 ### extract_slot (slot-only fast path)
 
@@ -218,7 +265,7 @@ strategy loop.
 
 The reference-numbers block above also reports `parse_shred_real/solana_ledger` and `batch_throughput_real/solana_ledger`, which time `Shred::new_from_serialized_shred` (a bare constructor — read variant byte, move refcounted buffer, return enum) on the same input. Those are recorded for reproducibility — `cargo bench` prints them whether the doc displays them or not — but **they are not a head-to-head against slipstream's pipeline**. The two operations do drastically different amounts of work: ~6 ns for one CPU dispatch + one buffer move on solana-ledger's side, ~4 µs for the full FEC + dedup + tx extract on slipstream's side. To get transactions out of a `Shred`, solana-ledger users then run `jito-shredstream-proxy/deshred.rs`, which is itself microseconds per shred.
 
-**The fair "is slipstream faster" answer lives in `parse_header_real` above** — slipstream 2.11× faster on identical work (2.76 ns vs 5.82 ns). An end-to-end "raw shreds → transactions" comparison against the full `jito-shredstream-proxy` pipeline has not been measured — see [End-to-end comparison](#end-to-end-comparison-not-measured).
+The [head-to-head](#head-to-head-raw-shreds-to-transactions) compares whole pipelines, Jito's included.
 
 ### Run it
 
@@ -368,9 +415,9 @@ rebuilt shard back out.
 | Run-to-completion (no worker channel) | Slower: one thread cannot `recvmmsg` and decode at once, so it falls behind during bursts. |
 | AF_XDP on a NIC shared with a validator | Intercepts validator consensus traffic, and the upside is bounded by the ~5 µs kernel wait, which is not the bottleneck. |
 
-## End-to-end comparison (not measured)
+## Wire-to-subscriber comparison (not measured)
 
-The remaining gap is comparative, not absolute:
+The head-to-head replays captures, so it leaves out sockets, scheduling and delivery. Still open:
 
 > *Wall-clock NIC-to-subscriber latency versus the reference implementation, both
 > deployed in the same datacenter on the same upstream, plotted over hours.*

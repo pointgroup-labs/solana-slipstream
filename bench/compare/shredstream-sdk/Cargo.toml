@@ -1,0 +1,16 @@
+[package]
+name = "compare-shredstream-sdk"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+shredstream = { path = "../.work/rivals/shredstream-sdk-rust" }
+solana-transaction = "=4.1.6"
+tikv-jemallocator = "0.6"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

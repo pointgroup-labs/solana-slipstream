@@ -1,0 +1,25 @@
+[package]
+name = "compare-sol-shred-sdk"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+# Versions follow the SDK's own Cargo.toml.
+[dependencies]
+log = "0.4.22"
+lru = "=0.18.3"
+reed-solomon-erasure = "6.0.0"
+solana-entry = "=4.2.2"
+solana-hash = ">=4.4.0, <4.6.0"
+solana-ledger = { version = "=4.2.2", features = ["agave-unstable-api"] }
+solana-sha256-hasher = "=3.1.0"
+solana-transaction = { version = ">=4.1.4, <4.2.0", features = ["wincode"] }
+thiserror = "2.0.11"
+tikv-jemallocator = "0.6"
+wincode = "=0.5.5"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
