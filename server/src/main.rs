@@ -1,4 +1,4 @@
-//! Transaction Streamer - Decodes Solana transactions from raw shreds.
+//! solana_slipstream: decodes Solana transactions from raw shreds.
 //!
 //! Receives raw shred packets via UDP from:
 //! - Bloxroute BDN gateway
@@ -10,13 +10,13 @@
 //!
 //! ```bash
 //! # Standard mode (BDN/passive UDP)
-//! slipstream --listen-addr 0.0.0.0:20000 --grpc-addr 0.0.0.0:50051
+//! solana_slipstream --listen-addr 0.0.0.0:20000 --grpc-addr 0.0.0.0:50051
 //!
 //! # With config file (supports multiple sources including Jito)
-//! slipstream -c config.toml
+//! solana_slipstream -c config.toml
 //!
 //! # Replay from pcap file
-//! slipstream --replay shreds.pcap
+//! solana_slipstream --replay shreds.pcap
 //! ```
 
 // System allocator fragments badly under the Arc<Transaction> + Bytes
@@ -37,8 +37,8 @@ mod listener {
 }
 mod listener_metrics {
     pub use solana_slipstream_ingest::listener_metrics::*;
-    // Moved down into the decoder (the emitters that record into it live
-    // there); named explicitly so the glob above still covers this path.
+    // Defined in the decoder, where the emitters that record into it live; the
+    // glob above does not reach it, so it is named explicitly.
     pub use solana_slipstream_ingest::LatencyTracker;
 }
 mod replay;
@@ -46,11 +46,6 @@ mod server;
 mod server_metrics;
 mod tx_delivery;
 mod tx_source;
-
-#[cfg(all(target_os = "linux", feature = "afxdp"))]
-mod afxdp {
-    pub use solana_slipstream_ingest::afxdp::*;
-}
 
 mod proto {
     pub use solana_slipstream_proto::slipstream::*;
@@ -104,7 +99,7 @@ use crate::{
 };
 
 #[derive(Parser, Debug)]
-#[command(name = "slipstream")]
+#[command(name = "solana_slipstream")]
 #[command(about = "Decode Solana shreds into transaction stream")]
 struct Args {
     /// UDP address for shreds from
@@ -179,8 +174,9 @@ struct Args {
     #[arg(long, default_value = "5")]
     profile_secs: u64,
 
-    /// AF_XDP ingest: bind this interface instead of the UDP listener. Requires
-    /// an XDP program + RSS steering set up out-of-band — see docs/latency-tuning.md.
+    /// AF_XDP ingest: bind this interface instead of the UDP listener. Attaches the
+    /// embedded XDP program itself; steering the shred ports onto the bound queues
+    /// (RSS / `ethtool -N`) is still out-of-band — see docs/latency-tuning.md.
     #[cfg(all(target_os = "linux", feature = "afxdp"))]
     #[arg(long)]
     afxdp_iface: Option<String>,
@@ -379,12 +375,12 @@ fn main() -> anyhow::Result<()> {
     // same program id observable without a client attached. Held for the whole
     // process: its `RegistrationGuard` unregisters on drop, so it must outlive
     // run_main_loop (same lifetime discipline as `_jito_rt`). Empty list ⇒ no
-    // guard ⇒ the shred path is gated solely by live subscribers, as before.
+    // guard ⇒ the shred path is gated solely by live subscribers.
     //
     // Resolved ONCE here, for both racing arms: the shred path gates on the
     // decoded keys while a tx-ready source sends the base58 strings to its
-    // provider. A malformed key now fails startup instead of being dropped from
-    // one view and kept in the other.
+    // provider. A malformed key fails startup instead of being dropped from one
+    // view and kept in the other.
     let accounts = config.resolve_account_include()?;
     // Race admission is scoped to the configured set and to nothing else — see
     // `FilterRegistry::in_race_scope`. Independent of the subscriber union.
@@ -418,13 +414,13 @@ fn main() -> anyhow::Result<()> {
     // Transaction-level race across every enabled tx-ready source. The race has
     // one slot per competitor: src0 = the slipstream shred pipeline, then one
     // slot per configured source (assigned by `build_tx_ready_sources`).
-    // `slot_retention` = 64 covers cross-source slot skew so a late loser is
-    // still recognized as a duplicate, not a fresh win.
+    // Retention is `Config::race_slot_retention` (never below
+    // `decoder.slot_lookback`, floor 64), which covers cross-source slot skew so
+    // a late loser is still recognized as a duplicate, not a fresh win.
     //
     // With zero enabled tx-ready sources there is no race (`tx_race = None`) and
-    // the shred path delivers unraced — identical to the pre-tx-race behavior. A
-    // single `[[shreder]]` yields `TxRaceTracker::new(2, 64)`, byte-for-byte the
-    // previous single-shreder wiring.
+    // the shred path delivers unraced. One enabled `[[tx_ready_sources]]` entry
+    // yields a race of width 2.
     //
     // The tracker must be sized before the sources are built (they clone a ctx
     // holding it), so its width comes from the same enabled-source count the
@@ -432,11 +428,6 @@ fn main() -> anyhow::Result<()> {
     // shred pipeline.
     let enabled_sources = enabled_tx_ready(&config);
     let tx_race = (!enabled_sources.is_empty()).then(|| {
-        // Never below the decoder's emission window: a transaction recovered
-        // from a slot older than the race retention finds its entry evicted,
-        // gates as First, and is delivered a second time on top of the
-        // tx-ready arm's earlier copy. `slot_lookback` is operator-settable to
-        // 512 against what used to be a hardcoded 64 — a margin held by luck.
         let retention = config.race_slot_retention();
         Arc::new(TxRaceTracker::new(1 + enabled_sources.len(), retention))
     });
@@ -447,7 +438,7 @@ fn main() -> anyhow::Result<()> {
         tx_sender.clone(),
         server_metrics.clone(),
         filter_registry.clone(),
-    );
+    )?;
 
     // Worker-direct emit: each decoder worker owns a GrpcEmitter and broadcasts
     // transactions straight to gRPC subscribers. The packet path is a single hop
@@ -456,6 +447,7 @@ fn main() -> anyhow::Result<()> {
     let retention = DecoderRetentionConfig {
         slot_lookback: config.decoder.slot_lookback,
         cleanup_batch_interval: config.decoder.cleanup_batch_interval,
+        ..DecoderRetentionConfig::default()
     };
     // One delivery seam, cloned into every producer. The decoder workers and
     // every tx-ready source publish through the same code, so the consumer sees
@@ -464,7 +456,6 @@ fn main() -> anyhow::Result<()> {
         sink: Arc::new(crate::tx_delivery::ServerSink {
             filter_registry: filter_registry.clone(),
             tx_sender: tx_sender.clone(),
-            server_metrics: server_metrics.clone(),
         }),
         tx_race: tx_race.clone(),
     };
@@ -523,9 +514,21 @@ fn main() -> anyhow::Result<()> {
                 "AF_XDP ingest on {} ({} queues) — UDP listeners disabled",
                 iface, args.afxdp_queues
             );
-            Some(afxdp::AfXdpReceiver::new(
-                iface,
-                args.afxdp_queues,
+            // Nothing would join the groups: that is the UDP listener's job, and it is not started.
+            if shred_sources.iter().any(|s| !s.multicast_groups.is_empty()) {
+                anyhow::bail!("--afxdp-iface cannot receive a source with multicast_groups");
+            }
+            Some(solana_slipstream_ingest::AfXdpReceiver::new(
+                solana_slipstream_ingest::AfXdpConfig {
+                    iface: iface.to_string(),
+                    queues: (0..args.afxdp_queues).collect(),
+                    // One entry per source, in order: a port's index is its race source id.
+                    divert_ports: shred_sources.iter().map(|s| s.bind_addr.port()).collect(),
+                    tunnel_dsts: Vec::new(),
+                    source_id_base: 0,
+                    race: race_tracker.clone(),
+                    retransmit: None,
+                },
                 worker_senders.clone(),
                 config.decoder.num_threads,
                 exit.clone(),
@@ -582,9 +585,9 @@ fn main() -> anyhow::Result<()> {
             );
         }
         // Two workers, not one-per-core. `Runtime::new()` spawns a worker per
-        // core for a handful of gRPC client streams; on this 47-core box that is
-        // 47 unpinned threads landing on the cores the listeners and decoder
-        // workers claimed via `sched_setaffinity`. Same pattern as
+        // core for a handful of gRPC client streams; on a many-core host that
+        // is dozens of unpinned threads landing on the cores the listeners
+        // and decoder workers claimed via `sched_setaffinity`. Same pattern as
         // `server::spawn_grpc_server`.
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -702,79 +705,10 @@ fn run_replay_mode(pcap_path: &str, delay_ms: u64, full_slot_only: bool) -> anyh
         info!("Mode: --full-slot-only (FEC-set fast path disabled)");
     }
 
-    let is_batch = packets.iter().any(|p| batch::detect_batch(p).is_some());
-
-    if is_batch {
-        info!("Detected transaction batch format — using batch decoder");
-        run_replay_batch(&packets, delay_ms)
-    } else {
-        info!("Using shred decoder");
-        run_replay_shreds(&packets, delay_ms, full_slot_only)
-    }
+    run_replay(&packets, delay_ms, full_slot_only)
 }
 
-fn run_replay_batch(packets: &[bytes::Bytes], delay_ms: u64) -> anyhow::Result<()> {
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-    let mut batch_metrics = batch::BatchMetrics::default();
-    let start = Instant::now();
-    let mut total_txs = 0;
-    let mut slots_seen = ahash::AHashSet::new();
-
-    let now_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-
-    let delay = std::time::Duration::from_millis(delay_ms);
-
-    for (i, packet) in packets.iter().enumerate() {
-        if batch::detect_batch(packet).is_some()
-            && let Some(result) = batch::parse_batch(packet, &mut batch_metrics, now_ns)
-        {
-            slots_seen.insert(result.slot);
-            total_txs += result.transactions.len();
-            for tx in &result.transactions {
-                info!("TX [slot={}]: {}", result.slot, tx.signature_string());
-            }
-        }
-
-        if delay_ms > 0 {
-            std::thread::sleep(delay);
-        }
-
-        if (i + 1) % 1000 == 0 {
-            info!("Processed {}/{}", i + 1, packets.len());
-        }
-    }
-
-    batch_metrics.slots_seen = slots_seen.len() as u64;
-
-    let elapsed = start.elapsed();
-    info!("=== COMPLETE ===");
-    info!("Packets:  {}", packets.len());
-    info!("Slots:    {}", slots_seen.len());
-    info!("Txs:      {}", total_txs);
-    info!("Time:     {:.2?}", elapsed);
-    info!("{}", batch_metrics.summary());
-
-    if total_txs == 0 {
-        info!("");
-        info!("No transactions decoded from batches.");
-        info!("Most batch datagrams are IP-fragmented (>MTU). Only first fragments");
-        info!("contain the UDP header, so continuation fragments are dropped.");
-        info!("This is expected — in production, the OS reassembles fragments");
-        info!("before delivering to the UDP socket.");
-    }
-
-    Ok(())
-}
-
-fn run_replay_shreds(
-    packets: &[bytes::Bytes],
-    delay_ms: u64,
-    full_slot_only: bool,
-) -> anyhow::Result<()> {
+fn run_replay(packets: &[bytes::Bytes], delay_ms: u64, full_slot_only: bool) -> anyhow::Result<()> {
     use std::time::Instant;
 
     let mut decoder = ShredDecoder::new();
@@ -860,6 +794,14 @@ fn run_replay_shreds(
         m.txs_delivered_via_data,
         delivered_total,
     );
+    if packets.iter().any(|p| batch::detect_batch(p).is_some()) {
+        let mut batches = decoder.batch_metrics().clone();
+        batches.slots_seen = per_slot_txs.len() as u64;
+        info!("{}", batches.summary());
+        info!("Batch datagrams are mostly IP-fragmented (>MTU). A capture holds the");
+        info!("fragments and only the first has a UDP header, so replay decodes less");
+        info!("than the live socket, where the kernel reassembles them.");
+    }
 
     // Per-slot tx breakdown — shows boundary slots that are partial-by-capture
     info!("Per-slot tx counts:");
@@ -1038,7 +980,7 @@ fn run_loopback_bench(pcap_path: &str, rate_pps: u64, num_workers: usize) -> any
 /// no channel, no gRPC, no emit. Single-threaded. Feed to `cargo flamegraph`:
 ///
 /// ```bash
-/// cargo flamegraph --bin solana_slipstream -- --profile-decoder tmp/shreds1.pcap --profile-secs 5
+/// cargo flamegraph --bin solana_slipstream -- --profile-decoder shreds.pcap --profile-secs 5
 /// ```
 ///
 /// The decoder resets every full pcap pass so slot-lookback eviction doesn't
@@ -1111,7 +1053,7 @@ fn run_profile_decoder(pcap_path: &str, secs: u64) -> anyhow::Result<()> {
 ///
 /// Unlike `bench --pcap`, this exercises real NIC ingress — DMA, softirq,
 /// kernel UDP stack, socket buffer — which loopback removes entirely. Use it
-/// on the production Linux host (ideally with core isolation applied — see
+/// on the target Linux host (ideally with core isolation applied — see
 /// docs/latency-tuning.md) to get the real-hardware latency number.
 ///
 /// Latency is collected in two-second windows via `collect_metrics` (which
@@ -1179,8 +1121,9 @@ fn run_bench_live(bind_addr: &str, duration_secs: u64, num_workers: usize) -> an
     )?;
 
     // Run for the requested duration, draining latency every 2s so the
-    // per-worker rings (capped at 4096 samples) don't overflow on a high-tx
-    // slot. The samples accumulate into one vector for the final report.
+    // per-worker rings (65,536 samples by default, `SLIPSTREAM_LATENCY_RING`)
+    // don't overflow on a high-tx slot. The samples accumulate into one vector
+    // for the final report.
     let start = Instant::now();
     let drain_interval = Duration::from_secs(2);
     let mut all_latency: Vec<u64> = Vec::new();
@@ -1465,14 +1408,25 @@ fn report_metrics(
     let race_source_names = races.shred_names.as_slice();
     let tx_race = races.tx.as_deref();
     let tx_race_source_names = races.tx_names.as_slice();
-    let (shred, fec, tracked_slots, tracked_fec_sets, highest_slot, latency_samples, slot_stats) =
-        decoder.collect_metrics();
+    let (
+        mut shred,
+        fec,
+        tracked_slots,
+        tracked_fec_sets,
+        highest_slot,
+        latency_samples,
+        slot_stats,
+    ) = decoder.collect_metrics();
+    // Listeners route straight to the workers, so the shed packets are in their count, not in the
+    // decoder's own dispatch path.
+    let listener = listener.snapshot();
+    shred.worker_full_drops += listener.dropped;
     info!(
         "METRICS | slots={} fec_sets={} highest={} | {} | {} | {} | {} | {}",
         tracked_slots,
         tracked_fec_sets,
         highest_slot,
-        listener.snapshot().summary(),
+        listener.summary(),
         shred.summary(),
         fec.summary(),
         server.snapshot().summary(),
@@ -1549,9 +1503,7 @@ fn report_metrics(
                 sources.push(' ');
             }
             // `mm_head`/`mm_tail`/`mm_len` bisect a mismatch into the region
-            // that actually differs. They have been collected since 139b141 and
-            // printed nowhere, which left the ~55 % duplicate-mismatch rate on
-            // this deployment permanently unexplained.
+            // that differs (head half, tail half, or length).
             let _ = write!(
                 sources,
                 "src{}({}) first={} uncontested={} dup={} mismatch={} \
@@ -1707,7 +1659,7 @@ fn print_banner() {
     println!(
         r#"
 ╔═══════════════════════════════════════════════════════════════╗
-║                    TX_STREAMER                                ║
+║                    SLIPSTREAM                                 ║
 ║              RAW Shreds → Transactions                        ║
 ╚═══════════════════════════════════════════════════════════════╝
 "#

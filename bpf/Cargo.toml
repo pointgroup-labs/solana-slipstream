@@ -2,6 +2,7 @@
 name = "slipstream-xdp"
 version = "0.1.0"
 edition = "2021"
+license = "MIT OR Apache-2.0"
 publish = false
 
 # Not a workspace member: this targets `bpfel-unknown-none`, and a host build of

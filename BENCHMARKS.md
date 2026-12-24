@@ -1,6 +1,6 @@
 # Benchmarks
 
-Tier 1 microbenchmarks for the decoder hot paths, built with [criterion](https://github.com/bheisler/criterion.rs). All bench code lives in the workspace-member `bench/` crate, including the head-to-head against `solana-ledger`.
+Microbenchmarks for the decoder hot paths, built with [criterion](https://github.com/bheisler/criterion.rs). All bench code lives in the workspace-member `bench/` crate, including the head-to-head against `solana-ledger`.
 
 ```bash
 cargo bench -p slipstream-bench
@@ -8,6 +8,10 @@ cargo bench -p slipstream-bench
 # Optional: replay a pcap through the decoder (realistic but data-dependent)
 SLIPSTREAM_BENCH_PCAP=path/to/shreds.pcap cargo bench -p slipstream-bench
 ```
+
+On x86_64 Linux, prefix `CXXFLAGS=-DNO_PCLMUL` (or run `make bench`): `librocksdb-sys`, pulled in by
+`solana-ledger`, does not compile for x86-64-v3 without it. The bench crate also needs libclang and
+OpenSSL headers (`libclang-dev libssl-dev pkg-config` on Debian/Ubuntu).
 
 The `bench/` crate exists so that `solana-ledger = "4.0"` (which gates its public surface behind `#![cfg(feature = "agave-unstable-api")]`) and its rocksdb-laden transitive deps stay out of the decoder crate. The decoder crate has zero ledger/rocksdb dependencies in any profile.
 
@@ -28,11 +32,11 @@ The `bench/` crate exists so that `solana-ledger = "4.0"` (which gates its publi
 | `speculative_prefix/{off_compact_raw, on_compact_raw_batch, on_compact_raw_incremental}` | Direct A/B of the speculative-prefix path (`set_speculative`) on valid partial raw data shreds. There is no solana-ledger counterpart because ledger has no pre-FEC tx-emission path. |
 | `reject_garbage/1024_undersized`   | DoS-resistance proxy: how fast can the decoder reject 1024 malformed packets in a batch. Not real decoding throughput. |
 | `pcap_replay/process_packets`      | Optional. Reads a pcap, extracts UDP payloads (Ethernet / LINUX_SLL / LINUX_SLL2), and replays them through `ShredDecoder::process_packets` in 64-packet chunks. |
-| `--profile-decoder`                | Sustained tight-loop pcap replay through `process_packets_arrival`, single-threaded, no listener/channel/gRPC. Feed to `cargo flamegraph` or `sample` to profile the decoder core in isolation. See [docs/latency-tuning.md](docs/latency-tuning.md). |
+| `--profile-decoder`                | Sustained tight-loop pcap replay through `process_packets_arrival`, single-threaded, no listener/channel/gRPC. Feed to `cargo flamegraph` or `sample` to profile the decoder core in isolation. See [Decoder profiling](#decoder-profiling). |
 
 ## What's *not* measured
 
-- **End-to-end UDP → gRPC latency.** Requires live infrastructure; see "Tier 2" below. The `bench --bind` mode measures the full software pipeline (recv → decode → emit) with kernel `SO_TIMESTAMPNS` accuracy on a real NIC (`bench --pcap` does it over loopback); the `--profile-decoder` mode isolates the decoder core for profiling.
+- **End-to-end UDP → gRPC latency.** Requires live infrastructure; see [End-to-end comparison](#end-to-end-comparison-not-measured) below. The `bench --bind` mode measures the full software pipeline (recv → decode → emit) with kernel `SO_TIMESTAMPNS` stamps on a real NIC, but with `batch_size` 32 pooling (see [Production hardware](#production-hardware)); `bench --pcap` does it over loopback; the `--profile-decoder` mode isolates the decoder core for profiling.
 - **FEC recovery throughput.** The recovery path is exercised by the optional pcap bench, but not as an isolated microbench — synthesizing a valid coding shred wire format from outside the crate would require duplicating the validator's emit code. solana-ledger's `shred::merkle::recover` is also not directly comparable: it's a free function over pre-parsed shreds, while slipstream's `FecSet::try_recover_with_cache` owns the cache and the parse. The underlying Reed-Solomon backend is the first-party `solana-slipstream-reed-solomon` crate (a fork of `sia_reed_solomon` 0.3.0 adding the m-by-m decode path), which selects SIMD at runtime via CPUID / HWCAP — AVX2 + GFNI on x86_64 server CPUs, NEON on aarch64 (Apple Silicon, Graviton). No build features required. The `parallel` (rayon) feature is **disabled** — each decode worker is pinned to one core, so rayon's park/unpark cycle for ~1KB shards costs more than the parallelism saves.
 - **Single-shred parse.** Slipstream has no public single-shred parse entry point that maps to `Shred::new_from_serialized_shred`; its closest equivalent (`ShredDecoder::process_packets`) does dispatch + FEC + dedup, not raw parse.
 - **Full transaction extraction from real slots.** `parse_tx_real` and `speculative_prefix` use minimum-valid synthetic transaction bytes so parser costs are visible and stable. They do not replace replay/live validation on real slot traffic.
@@ -82,9 +86,9 @@ Numbers below were captured on:
 - **Toolchain:** `rustc 1.97.1`, criterion 0.8.2
 - **Profile:** workspace `[profile.bench]` (`lto = "off"`, `codegen-units = 16`)
 - **Mode:** `cargo bench -p slipstream-bench -- --quick` (criterion's fast-iteration mode, fewer samples than the default 100)
-- **Commit:** current `main` (account-key spans, m-by-m Reed-Solomon, borrowed shard recovery)
+- **Code:** includes account-key spans, m-by-m Reed-Solomon and borrowed shard recovery
 
-Read them as orders of magnitude on a laptop, not as production-hardware claims —
+Read them as orders of magnitude on a dev workstation, not as production-hardware claims —
 see [Production hardware](#production-hardware) for numbers off a real deployment.
 The `--quick` flag trades sample count for wall time; numbers move by 1–3% between
 runs, occasionally more under thermal pressure. This capture was taken on a
@@ -134,15 +138,14 @@ Read these as:
 - `reject_garbage` moved from a previously recorded 6.05 µs to ~17.6 µs, and
   reproduces. It is **not attributed**: this capture also crossed a toolchain
   change (1.95 → 1.97.1) and a dependency bump, and nothing in the undersized
-  reject path was touched. Worth a bisect before anyone treats it as a regression
-  in this crate. It only affects the garbage/DoS path, not steady-state decode.
+  reject path was touched. It only affects the garbage/DoS path, not steady-state decode.
 - See the head-to-head section below for what the comparison numbers actually mean.
 
 ## Head-to-head vs solana-ledger
 
 ### Header extraction (parse_header_real) — the honest decode comparison
 
-Both sides take the same 100 real shreds and extract `slot + index + fec_set_index` from each. Slipstream uses the public [`parse_shred_header`] function, which does one eager byte walk and returns a typed enum. solana-ledger uses `Shred::new_from_serialized_shred` followed by `.slot() / .index() / .fec_set_index()` accessors — the canonical way `jito-shredstream-proxy` reads header fields after construction.
+Both sides take the same 100 real shreds and extract `slot + index + fec_set_index` from each. Slipstream uses the public `parse_shred_header` function, which does one eager byte walk and returns a typed enum. solana-ledger uses `Shred::new_from_serialized_shred` followed by `.slot() / .index() / .fec_set_index()` accessors — the canonical way `jito-shredstream-proxy` reads header fields after construction.
 
 | | per shred | throughput | ratio |
 |---|---|---|---|
@@ -188,14 +191,11 @@ of each other, because `DecodedTransaction` records the keys as a
 `(keys_offset, num_keys)` span into `data` instead of materializing a
 `Vec<Bytes>`. Key count no longer appears in the parse cost at all.
 
-This document previously argued the cost *couldn't* be removed without breaking
-the prost zero-copy contract or the Arc-shared broadcast model. That was wrong,
-and the mistake is worth naming: it assumed the keys had to become objects at
-parse time. They don't. `account_keys()` hands out borrowed `&[u8; 32]` views for
-anything that only needs to *read* them — notably the subscriber filter, which
-means a rejected transaction now never materializes its keys at all —
-and `account_keys_bytes()` builds the owned `Vec<Bytes>` only at the one boundary
-that genuinely requires it, the proto wire type.
+The keys never have to become objects at parse time. `account_keys()` lends them
+as borrowed 32-byte slices to anything that only needs to *read* them — notably
+the subscriber filter, so a rejected transaction never materializes its keys at
+all — and `account_keys_bytes()` builds the owned `Vec<Bytes>` only at the one
+boundary that genuinely requires it, the proto wire type.
 
 The `FilterRegistry` pre-gate still matters and still works the same way: an
 `ArcSwap<UnionFilter>` snapshot of the union of subscriber filters, read once per
@@ -218,7 +218,7 @@ strategy loop.
 
 The reference-numbers block above also reports `parse_shred_real/solana_ledger` and `batch_throughput_real/solana_ledger`, which time `Shred::new_from_serialized_shred` (a bare constructor — read variant byte, move refcounted buffer, return enum) on the same input. Those are recorded for reproducibility — `cargo bench` prints them whether the doc displays them or not — but **they are not a head-to-head against slipstream's pipeline**. The two operations do drastically different amounts of work: ~6 ns for one CPU dispatch + one buffer move on solana-ledger's side, ~4 µs for the full FEC + dedup + tx extract on slipstream's side. To get transactions out of a `Shred`, solana-ledger users then run `jito-shredstream-proxy/deshred.rs`, which is itself microseconds per shred.
 
-**The fair "is slipstream faster" answer lives in `parse_header_real` above** — slipstream 2.11× faster on identical work (2.76 ns vs 5.82 ns). An end-to-end "raw shreds → transactions" comparison against the full `jito-shredstream-proxy` pipeline is Tier 2 work — see the bottom of this doc.
+**The fair "is slipstream faster" answer lives in `parse_header_real` above** — slipstream 2.11× faster on identical work (2.76 ns vs 5.82 ns). An end-to-end "raw shreds → transactions" comparison against the full `jito-shredstream-proxy` pipeline has not been measured — see [End-to-end comparison](#end-to-end-comparison-not-measured).
 
 ### Run it
 
@@ -231,15 +231,15 @@ cargo bench -p slipstream-bench -- --quick "(extract_slot_compare|extract_slot_r
 Per-item tax of the two first-arrival races. Both are called once per
 transaction (tx race) or once per packet (shred race) on the delivery path.
 
-**Measurement environment — different box from every other table in this file.**
-These were taken on the build server, not the M2 Max, so they are *not*
-comparable to the numbers above:
+**Measurement environment.** These were taken on an AMD EPYC 9474F host (the same CPU as
+[Production hardware](#production-hardware)), not the M2 Max, so they are *not*
+comparable to the microbenchmark numbers above:
 
 - **Hardware:** AMD EPYC 9474F (48 cores), Ubuntu 24.04, `x86_64`
 - **Toolchain:** `rustc 1.97.1`, criterion 0.8.2
 - **Profile:** workspace `[profile.bench]` (`lto = "off"`, `codegen-units = 16`)
-- **Mode:** `make remote-bench ARGS='--bench race -- --quick'`
-- **Commit:** `2785c2a` (tx-level race, shared `FirstArrivalRace` core)
+- **Mode:** `cargo bench -p slipstream-bench --bench race -- --quick`
+- **Code:** tx-level race on the shared `FirstArrivalRace` core
 
 | Bench | Time | What it is |
 |---|---|---|
@@ -257,7 +257,7 @@ subscriber.
 ### Run it
 
 ```bash
-make remote-bench ARGS='--bench race -- --quick'
+cargo bench -p slipstream-bench --bench race -- --quick   # x86_64 Linux: make bench ARGS='--bench race -- --quick'
 ```
 
 ## Decoder profiling
@@ -270,12 +270,13 @@ or `sample` to find hotspots in the decoder core:
 ```bash
 # macOS (Command Line Tools — no Xcode needed)
 CARGO_PROFILE_RELEASE_DEBUG=true CARGO_PROFILE_RELEASE_STRIP=false cargo build --release --bin solana_slipstream
-./target/release/solana_slipstream --profile-decoder tmp/shreds1.pcap --profile-secs 10 &
+./target/release/solana_slipstream --profile-decoder <capture.pcap> --profile-secs 10 &
 sample $! 8 -file /tmp/decoder_sample.txt
 ```
 
-The most recent profile (post worker-direct emit, sia single-threaded RS,
-pre-sized maps) shows the decoder core breakdown as:
+A June 2026 profile (after worker-direct emit, single-threaded RS and pre-sized
+maps, but before the m-by-m Reed-Solomon decode path) showed the decoder core
+breakdown as below. Re-profile before relying on the RS share:
 
 - RS matrix math (`Matrix::invert` + `code_some_shards`): ~21% — pure SIMD GF
   arithmetic, the library's ceiling.
@@ -285,7 +286,7 @@ pre-sized maps) shows the decoder core breakdown as:
 - Allocs (jemalloc calloc/malloc in RS recovery): ~4%.
 
 The rayon LockLatch park overhead (~2% of decode time before the fix) is **gone**
-after disabling sia's `parallel` feature — RS recovery now runs single-threaded
+with the Reed-Solomon crate's `parallel` feature disabled — RS recovery runs single-threaded
 with SIMD on the pinned core, no thread synchronization. Hashmap rehashing
 during decode is also eliminated by pre-sizing all maps to steady-state capacity.
 
@@ -301,15 +302,15 @@ If the bench reports "no UDP payloads found", the pcap is either fully fragmente
 
 ## Production hardware
 
-The laptop numbers above are per-stage CPU cost. These were captured on a real
+The M2 Max numbers above are per-stage CPU cost. These were captured on a real
 deployment and are the ones to reason about.
 
-**Environment.** AMD EPYC 9474F (48 core, `avx2` + `gfni`, so the GFNI Galois
-path — not the NEON one the laptop exercises), Ubuntu, 377 GB. The box also runs
-a non-voting `agave-validator` and the consuming bot, so it is a contended host,
-not a bench rig.
+**Environment (July 2026).** AMD EPYC 9474F (48 core, `avx2` + `gfni`, so the GFNI Galois
+path — not the NEON one the M2 Max exercises), Ubuntu. The host was shared with a
+validator and other latency-sensitive services, so it is a contended host, not a
+bench rig.
 
-**Method.** Shreds captured with `tcpdump` straight off the production feed
+**Method.** Shreds captured with `tcpdump` straight off a live mainnet feed
 (200,000 datagrams, 0 kernel drops) — a passive `AF_PACKET` tap, which copies
 packets without consuming them from the running consumer's sockets. Decode
 throughput was measured with `--profile-decoder` pinned to an `isolcpus`-reserved
@@ -326,12 +327,12 @@ transaction output (`per_pass` and `dup_sigs=0` unchanged across all runs):
 | after | 0.08704 s | **+35.1%** (−26.0% CPU) |
 
 That covers the Reed-Solomon and hot-path work. Later changes (account-key spans,
-speculative-emit allocation removal) are laptop-measured only, and bring the
+speculative-emit allocation removal) are measured only on the M2 Max, and bring the
 cumulative figure to −42.5% CPU / ×1.74 there.
 
 **Delivery latency** — real NIC ingress, 3 interleaved rounds per arm, `dropped=0`
-throughout. Cores 40–47 were made exclusive with a systemd `AllowedCPUs=` cpuset
-on the co-tenant validator before pinning:
+throughout. Eight cores were made exclusive with a systemd `AllowedCPUs=` cpuset
+on the co-tenants before pinning:
 
 | | p50 | p99 | p99 worst |
 |---|---|---|---|
@@ -350,7 +351,24 @@ And `SCHED_FIFO` buys no median at all; what it buys is a bounded tail (p99 rang
 which alone reports p50 ≈ 160 µs — about 100 µs of pure pooling artifact. Use the
 server with a config file.
 
-## Tier 2 — what's still missing
+## Optimisation history
+
+**What moved decode throughput.** The largest single win was Reed-Solomon: solving
+the m-by-m system for the `m` missing shards instead of inverting the full k-by-k
+decode matrix (`Matrix::invert` fell from 22.8% to 5.8% of decode CPU), plus a
+borrowed-shard entry point that stopped copying every present shard in and every
+rebuilt shard back out.
+
+**Measured and rejected**, so they are not re-attempted:
+
+| Approach | Why not |
+|---|---|
+| Consolidating the per-slot maps | Built and measured: slower. Those lookups hit small L1-resident maps; merging fattened the hot `SlotData` and the cache cost exceeded the saving. |
+| Reed-Solomon inversion caching | 0% hit rate. Erasure patterns do not recur: with ~14 of 32 shards missing the pattern space is `C(32,14)`. |
+| Run-to-completion (no worker channel) | Slower: one thread cannot `recvmmsg` and decode at once, so it falls behind during bursts. |
+| AF_XDP on a NIC shared with a validator | Intercepts validator consensus traffic, and the upside is bounded by the ~5 µs kernel wait, which is not the bottleneck. |
+
+## End-to-end comparison (not measured)
 
 The remaining gap is comparative, not absolute:
 

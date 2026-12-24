@@ -47,13 +47,7 @@ tmp
 .claude
 CLAUDE.md
 
+# Operator configs carry real endpoints and auth tokens.
 /config.toml
-
-/docs/superpowers
-
-/plans
-
-# Operator configs — real endpoints and auth tokens, never committed.
-/tx-race.toml
-/jito-standalone.toml
+/*.local.toml
 /Cross.toml

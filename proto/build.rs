@@ -23,12 +23,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
 
     // shreder.xyz binary transaction stream: client-only (slipstream is a pure
-    // consumer). `.bytes(...)` keeps the two payload fields as `bytes::Bytes`
-    // so the raw `VersionedTransaction` bytes reach the emitter zero-copy,
-    // matching the slipstream `Transaction.data` hot path.
+    // consumer). `.bytes(...)` keeps the body as `bytes::Bytes` so the raw
+    // `VersionedTransaction` bytes reach the emitter zero-copy, matching the
+    // slipstream `Transaction.data` hot path.
     tonic_prost_build::configure()
-        .bytes("BinaryTransaction.binary_transaction")
-        .bytes("BinaryTransaction.signatures")
+        .bytes("EncodedTx.body")
         .build_server(false)
         .build_client(true)
         .compile_protos(&["protos/shreder_binary.proto"], &["protos/"])?;

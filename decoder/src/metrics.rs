@@ -55,9 +55,8 @@ pub struct ShredMetrics {
     /// detect it and folds it into the reconstruction of every other position in
     /// the set. Agave refuses these outright. We do not, only because this
     /// crate's engine fixtures depend on the padding — so this counter is what
-    /// decides whether the refusal is free (reads 0, refuse it) or whether the
-    /// padding is load-bearing on real traffic (does not, and then this is a
-    /// silent corruption to fix ahead of any test rewrite). See
+    /// says whether refusing is free (0 on live traffic) or whether the padding
+    /// is load-bearing on real traffic and silently corrupting recovery. See
     /// `FecSet::add_data_shred`.
     pub short_shreds_padded: u64,
     pub old_slots_skipped: u64,
@@ -71,8 +70,7 @@ pub struct ShredMetrics {
     /// Per-slot decode stats retired by cleanup before the consumer drained
     /// them. Non-zero means the reporter's tick is wider than the drain window
     /// (`slot_lookback - STATS_SETTLE_SLOTS`) and its slot counts are a SAMPLE,
-    /// not a census — which is exactly how a flat ~82 % "coverage" was read as
-    /// one slot in six being lost.
+    /// not a census: a flat ~82 % "coverage" is the signature of this.
     pub slot_stats_evicted_unread: u64,
     pub slot_decode_attempts: u64,
     pub slot_decode_missing_shreds: u64,
@@ -90,24 +88,34 @@ pub struct ShredMetrics {
     pub txs_delivered_speculative: u64,
     pub txs_delivered_via_recovery: u64,
     pub txs_delivered_via_data: u64,
+    /// Txs delivered by hole resync (`DecodePath::Resync`, `resync_emit`). Every one is ALSO
+    /// delivered by an ordered path, so it is not part of the split above and never feeds
+    /// `txs_delivered_speculative`.
+    pub txs_delivered_resync: u64,
     /// `parse_shred` fell back to `data.len()` because `size_field` was invalid.
     /// On Merkle data shreds this risks appending merkle root/proof bytes to the
     /// payload — bump indicates corrupted shreds in the wild.
     pub size_field_fallbacks: u64,
-    /// `extract_transactions_best_effort` returned early due to a parse error
+    /// Sub-8-byte zero tails before a DATA_COMPLETE batch end that the prefix walks skipped as
+    /// padding (Firedancer pads batches) instead of dying on them.
+    pub prefix_padding_skips: u64,
+    /// Alpenglow block markers (header, footer) the prefix walks stepped over; ~2 per slot.
+    pub prefix_markers_skipped: u64,
+    /// Slot-prefix walks that stopped on an unparseable stream; everything after the point
+    /// waits for the FEC-set, join or full-slot paths.
+    pub prefix_walks_died: u64,
+    /// `extract_transactions_with_offsets` returned early due to a parse error
     /// mid-entry-stream but had already produced ≥1 transaction. These are the
     /// FEC sets where cross-FEC-set entry joining *could* recover the tail tx.
     pub fec_set_decode_truncations: u64,
-    /// `extract_transactions_best_effort` could not even read a valid header at
+    /// `extract_transactions_with_offsets` could not even read a valid header at
     /// offset 0 (no transactions extracted). Indicates either a FEC set whose
     /// payload starts mid-stream, or a missing data shred that left a hole. Not
     /// a candidate for cross-FEC-set joining — structural.
     pub fec_set_decode_unparseable: u64,
-    /// Times the legacy full-slot decode path successfully emitted transactions.
-    /// On modern (Merkle) shreds each FEC set is its own bincode `Vec<Entry>` blob,
-    /// so the full-slot path only ever sees the first set's entries and the rest
-    /// are silently dropped. Any non-zero value in production is a red flag — the
-    /// FEC-set path should be doing all the real work.
+    /// Successful full-slot parses (`try_decode_slot`, which reads every `Vec<Entry>` chunk). The
+    /// path runs only for slots no FEC-set decode succeeded on; counted even when a faster path
+    /// already delivered every tx.
     pub legacy_full_slot_decodes: u64,
     /// Cross-FEC-set joins attempted (predecessor truncated → successor unparseable).
     pub cross_fec_joins_attempted: u64,
@@ -125,9 +133,80 @@ pub struct ShredMetrics {
     /// deliver the shred, recovery was just faster. `shreds_recovered` minus the
     /// eventual total here approximates true wire loss.
     pub late_data_after_recovery: u64,
+    /// Coding shreds naming a FEC set whose data positions pass `MAX_SHRED_INDEX` (or `u32`),
+    /// refused before a set exists: the bound a received data shred gets, which Reed-Solomon
+    /// could otherwise rebuild around. Also any rebuilt shred past it, should one get through.
+    pub fec_index_refused: u64,
     /// FEC sets decoded after Reed-Solomon filled ≥1 position (set-level view;
     /// per-tx dependence lives in txs_*_recovery).
     pub fec_sets_decoded_with_recovery: u64,
+    // Hole resync (`ShredDecoder::set_resync_shadow` / `set_resync`). None of these feeds the
+    // ordered `txs_delivered_*` split; resync deliveries count only in `txs_delivered_resync`. All
+    // but `resync_events_dropped` are counted on the resync thread and read through its handle.
+    /// Events the worker could not hand the resync thread: its queue was full. Never waited on.
+    pub resync_events_dropped: u64,
+    /// The resync thread could not be spawned, so resync stayed off.
+    pub resync_spawn_failed: u64,
+    /// Shreds at or past Agave's 32,768 data shreds per slot, refused before resync saw them: a
+    /// Reed-Solomon set can name any index, and one must not size the presence map.
+    pub resync_index_refused: u64,
+    /// Runs started: contiguous data shreds from one whose predecessor was missing.
+    pub resync_runs: u64,
+    /// Runs not started: the per-slot or total cap on live runs was reached.
+    pub resync_runs_discarded: u64,
+    /// Runs dropped at their own byte cap or the thread's.
+    pub resync_runs_overflowed: u64,
+    /// Runs dropped on reaching a shred whose payload was not kept: refused at the byte cap, or
+    /// released while no live run could reach it.
+    pub resync_runs_starved: u64,
+    /// Payloads a live run could have needed, or the presence-map growth a shred needed, refused
+    /// at the thread's byte cap.
+    pub resync_payloads_refused: u64,
+    /// Runs dropped for spending their scan budget (offsets, chain checks or failed signatures).
+    pub resync_scan_exhausted: u64,
+    /// Runs dropped because the signature-check rate limit was spent.
+    pub resync_verify_throttled: u64,
+    /// Anchor scans: one per run per event while it has no anchor.
+    pub resync_anchor_scans: u64,
+    /// Anchors found. Signatures verified = this + `resync_anchor_verify_fail`.
+    pub resync_anchors: u64,
+    /// Candidates that passed the strict reading but whose chain hit an invalid item.
+    pub resync_anchor_chain_fail: u64,
+    /// Candidates that passed every structural check and chained, then failed ed25519.
+    pub resync_anchor_verify_fail: u64,
+    /// Txs resync recorded before any ordered path had emitted them.
+    pub resync_would_emit: u64,
+    /// Of those, an ordered path later emitted the same signature from the same first byte
+    /// (data shred index and offset) with the same bytes.
+    pub resync_confirmed: u64,
+    /// Same signature and first byte, different bytes. **Must stay 0**: the first one disables
+    /// resync for the process.
+    pub resync_mismatch: u64,
+    /// Same signature from a different first byte: resync framed a tx where there was none (one
+    /// embedded in another's data, say). **Must stay 0**, and also disables resync.
+    pub resync_framing_mismatch: u64,
+    /// Emitted by an ordered path that does not report its framing (the full-slot decode), so
+    /// neither confirmed nor refuted.
+    pub resync_framing_unknown: u64,
+    /// Recorded and never emitted by an ordered path before the slot was evicted.
+    pub resync_unconfirmed: u64,
+    /// Runs stopped where the next item read both as a tx and as an entry header.
+    pub resync_ambiguous_stops: u64,
+    /// Runs stopped on an item that failed the strict reading.
+    pub resync_invalid_stops: u64,
+    /// Gauge: runs alive on the resync thread.
+    pub resync_active_runs: u64,
+    /// Gauge: bytes the resync thread holds, kept payloads and run buffers, under its cap.
+    pub resync_retained_bytes: u64,
+    /// Gauge: the most it has held. Summed across workers, an upper bound on their joint peak.
+    pub resync_retained_peak: u64,
+    /// `resync_emit`: verified txs the resync thread could not hand back, its return queue full.
+    pub resync_ready_dropped: u64,
+    /// `resync_emit`: handed back but not delivered, because an ordered path had already emitted
+    /// the signature (or its slot was evicted) by the time the worker drained it.
+    pub resync_ready_late: u64,
+    /// `resync_emit`: drained but withheld at delivery, the kill switch having tripped between.
+    pub resync_ready_killed: u64,
 }
 
 impl std::ops::AddAssign for ShredMetrics {
@@ -156,7 +235,11 @@ impl std::ops::AddAssign for ShredMetrics {
         self.txs_delivered_speculative += rhs.txs_delivered_speculative;
         self.txs_delivered_via_recovery += rhs.txs_delivered_via_recovery;
         self.txs_delivered_via_data += rhs.txs_delivered_via_data;
+        self.txs_delivered_resync += rhs.txs_delivered_resync;
         self.size_field_fallbacks += rhs.size_field_fallbacks;
+        self.prefix_padding_skips += rhs.prefix_padding_skips;
+        self.prefix_markers_skipped += rhs.prefix_markers_skipped;
+        self.prefix_walks_died += rhs.prefix_walks_died;
         self.fec_set_decode_truncations += rhs.fec_set_decode_truncations;
         self.fec_set_decode_unparseable += rhs.fec_set_decode_unparseable;
         self.legacy_full_slot_decodes += rhs.legacy_full_slot_decodes;
@@ -165,7 +248,36 @@ impl std::ops::AddAssign for ShredMetrics {
         self.cross_fec_joined_txs += rhs.cross_fec_joined_txs;
         self.worker_full_drops += rhs.worker_full_drops;
         self.late_data_after_recovery += rhs.late_data_after_recovery;
+        self.fec_index_refused += rhs.fec_index_refused;
         self.fec_sets_decoded_with_recovery += rhs.fec_sets_decoded_with_recovery;
+        self.resync_events_dropped += rhs.resync_events_dropped;
+        self.resync_spawn_failed += rhs.resync_spawn_failed;
+        self.resync_index_refused += rhs.resync_index_refused;
+        self.resync_runs += rhs.resync_runs;
+        self.resync_runs_discarded += rhs.resync_runs_discarded;
+        self.resync_runs_overflowed += rhs.resync_runs_overflowed;
+        self.resync_runs_starved += rhs.resync_runs_starved;
+        self.resync_payloads_refused += rhs.resync_payloads_refused;
+        self.resync_scan_exhausted += rhs.resync_scan_exhausted;
+        self.resync_verify_throttled += rhs.resync_verify_throttled;
+        self.resync_anchor_scans += rhs.resync_anchor_scans;
+        self.resync_anchors += rhs.resync_anchors;
+        self.resync_anchor_chain_fail += rhs.resync_anchor_chain_fail;
+        self.resync_anchor_verify_fail += rhs.resync_anchor_verify_fail;
+        self.resync_would_emit += rhs.resync_would_emit;
+        self.resync_confirmed += rhs.resync_confirmed;
+        self.resync_mismatch += rhs.resync_mismatch;
+        self.resync_framing_mismatch += rhs.resync_framing_mismatch;
+        self.resync_framing_unknown += rhs.resync_framing_unknown;
+        self.resync_unconfirmed += rhs.resync_unconfirmed;
+        self.resync_ambiguous_stops += rhs.resync_ambiguous_stops;
+        self.resync_invalid_stops += rhs.resync_invalid_stops;
+        self.resync_active_runs += rhs.resync_active_runs;
+        self.resync_retained_bytes += rhs.resync_retained_bytes;
+        self.resync_retained_peak += rhs.resync_retained_peak;
+        self.resync_ready_dropped += rhs.resync_ready_dropped;
+        self.resync_ready_late += rhs.resync_ready_late;
+        self.resync_ready_killed += rhs.resync_ready_killed;
     }
 }
 

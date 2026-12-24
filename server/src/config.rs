@@ -1,4 +1,4 @@
-//! Configuration for the transaction streamer.
+//! Configuration for the slipstream server.
 
 use std::{
     collections::HashSet,
@@ -34,7 +34,7 @@ pub struct JitoSourceConfig {
     #[serde(default)]
     pub regions: Vec<String>,
 
-    /// Auto-detected via ifconfig.me if not set.
+    /// Auto-detected via ipv4.icanhazip.com if not set.
     #[serde(default)]
     pub public_ip: Option<std::net::IpAddr>,
 }
@@ -181,8 +181,8 @@ pub struct ResolvedAccounts {
     ///
     /// Carried here rather than threaded as a second parameter so the "resolved
     /// once, for both arms" invariant this struct exists to enforce covers the
-    /// all-accounts decision too. Two ways to learn what is monitored is how the
-    /// two arms drifted apart last time.
+    /// all-accounts decision too. Two sources of truth for what is monitored let
+    /// the two arms drift apart.
     pub subscribe_all: bool,
     /// Verbatim, for tx-ready sources that filter server-side by string.
     pub base58: Vec<String>,
@@ -208,9 +208,18 @@ impl Config {
 
     pub fn validate(&self) -> anyhow::Result<()> {
         self.decoder.validate()?;
-        // Both were previously unvalidated: a malformed account key was dropped
-        // in silence, and a `[[tx_ready_sources]]` entry was never inspected at
-        // all until its first connection attempt.
+        anyhow::ensure!(
+            self.server.broadcast_buffer_size > 0,
+            "server.broadcast_buffer_size must be > 0"
+        );
+        anyhow::ensure!(
+            self.server.tls_cert_path.is_some() == self.server.tls_key_path.is_some(),
+            "server.tls_cert_path and server.tls_key_path must be set together: with only one the \
+             server would run in plaintext"
+        );
+        // Validated here so a malformed account key or `[[tx_ready_sources]]`
+        // entry fails startup instead of being dropped or surfacing on first
+        // connect.
         self.resolve_account_include()?;
         for entry in &self.tx_ready_sources {
             entry.validate()?;
@@ -314,12 +323,9 @@ impl Config {
     /// Resolve `account_include` once, for **both** racing arms.
     ///
     /// The shred path filters on decoded 32-byte keys while a tx-ready source
-    /// sends the raw base58 strings to its provider. The previous helper
-    /// (`decoded_account_include`, removed) silently dropped anything that did
-    /// not decode, so one typo gave the shred path 11 accounts and the shreder
-    /// 12 — the race stopped being apples-to-apples with no error anywhere.
-    /// This returns both views built from one validated list, and names the
-    /// offending key instead of dropping it.
+    /// sends the raw base58 strings to its provider. Resolving both views from
+    /// one validated list means a typo fails startup, naming the offending key,
+    /// instead of giving the shred path 11 accounts and the tx-ready source 12.
     pub fn resolve_account_include(&self) -> anyhow::Result<ResolvedAccounts> {
         let mut decoded = HashSet::with_capacity(self.account_include.len());
         for key in &self.account_include {
@@ -365,8 +371,8 @@ impl Config {
     /// Never below `decoder.slot_lookback`: a transaction recovered from a slot
     /// older than the race window finds its entry already evicted, gates as
     /// `First`, and is delivered a second time on top of the tx-ready arm's
-    /// earlier copy. `slot_lookback` is operator-settable to 512 against what
-    /// used to be a hardcoded 64 — a margin held by luck rather than by a rule.
+    /// earlier copy. `slot_lookback` is operator-settable up to 512, so a fixed
+    /// 64 would hold only by luck.
     ///
     /// The 64 floor stays as the minimum useful window when `slot_lookback` is
     /// tuned below it.
@@ -772,9 +778,8 @@ mod tests {
 
     #[test]
     fn test_parse_single_shreder_source() {
-        // A single shreder entry reproduces the previous single-shreder wiring:
-        // one enabled tx-ready source ⇒ TxRaceTracker::new(2, 64). The `type`
-        // tag selects the shreder variant; the rest are ShrederConfig fields.
+        // One enabled tx-ready source ⇒ a race of width 2. The `type` tag
+        // selects the shreder variant; the rest are ShrederConfig fields.
         let toml_str = r#"
             [[tx_ready_sources]]
             type = "shreder"
@@ -787,15 +792,15 @@ mod tests {
         assert!(shreder.enabled); // defaults to true
         assert_eq!(shreder.name, None);
         assert_eq!(shreder.endpoint, "http://fra.binary.shreder.xyz:9991");
-        // Omitted account_include ⇒ None ⇒ inherits the top-level list. There is
-        // no hardcoded default set anymore.
+        // Omitted account_include ⇒ None ⇒ inherits the top-level list.
         assert_eq!(shreder.account_include, None);
     }
 
     #[test]
     fn test_top_level_account_include_defaults_empty() {
-        // No top-level account_include ⇒ empty ⇒ decoded helper yields None, so
-        // the shred path registers no standing filter (subscriber-only gating).
+        // No top-level account_include ⇒ `resolve_account_include` yields an
+        // empty `decoded` set, so the shred path registers no standing filter
+        // (subscriber-only gating).
         let toml_str = r#"
             [server]
             bind_addr = "0.0.0.0:50051"
@@ -922,8 +927,8 @@ mod tests {
 
             [[tx_ready_sources]]
             type = "shreder"
-            name = "shreder-ams"
-            endpoint = "http://ams.binary.shreder.xyz:9991"
+            name = "shreder-backup"
+            endpoint = "http://backup.shreder.example:9991"
             enabled = false
         "#;
 
@@ -931,7 +936,7 @@ mod tests {
         assert_eq!(config.tx_ready_sources.len(), 2);
         assert_eq!(config.tx_ready_sources[0].name(), Some("shreder-fra"));
         assert!(config.tx_ready_sources[0].enabled());
-        assert_eq!(config.tx_ready_sources[1].name(), Some("shreder-ams"));
+        assert_eq!(config.tx_ready_sources[1].name(), Some("shreder-backup"));
         assert!(!config.tx_ready_sources[1].enabled());
 
         // Only enabled entries take a race slot: here 1, so the race would be
@@ -1041,7 +1046,7 @@ mod tests {
             resolved.decoded.is_empty(),
             "the example's account_include is commented out under subscribe_all"
         );
-        // The "no key silently dropped" check moved to
+        // The "no key silently dropped" check lives in
         // `the_commented_account_include_uncomments_into_valid_keys`: with the list
         // commented out it would read `0 == 0` here and assert nothing.
         config
@@ -1248,5 +1253,21 @@ mod tests {
         }
         c.decoder.slot_lookback = 1;
         assert_eq!(c.race_slot_retention(), 64, "and never below the floor");
+    }
+
+    #[test]
+    fn half_a_tls_identity_is_refused_instead_of_serving_plaintext() {
+        let mut config = Config::default();
+        config.server.tls_cert_path = Some("cert.pem".to_string());
+        assert!(config.validate().is_err());
+        config.server.tls_key_path = Some("key.pem".to_string());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn a_zero_broadcast_buffer_is_refused() {
+        let mut config = Config::default();
+        config.server.broadcast_buffer_size = 0;
+        assert!(config.validate().is_err());
     }
 }

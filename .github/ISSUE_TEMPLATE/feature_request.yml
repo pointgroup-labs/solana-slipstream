@@ -1,0 +1,16 @@
+name: Feature request
+description: Propose a new source, filter, metric, or embedding API.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do and what blocks you today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The change you have in mind. For latency or throughput ideas, say how it would be measured.

@@ -1,17 +1,19 @@
 //! solana-slipstream-decoder — shred reassembly, FEC, and transaction decoding.
 //!
 //! Invariant: this crate MUST NOT depend on solana-slipstream-proto, tonic,
-//! tonic-prost, prost, reqwest, socket2, or libc. Network I/O and proto
-//! conversion live bin-side.
+//! tonic-prost, prost, reqwest, or socket2 (libc only on Linux, for thread
+//! affinity and SCHED_FIFO). Network I/O and proto conversion live bin-side.
 
 use bytes::Bytes;
 
+pub mod affinity;
 pub mod batch;
 mod engine;
 pub mod fec;
 pub mod latency;
 pub mod metrics;
 pub mod parallel;
+mod resync;
 mod txv1;
 mod types;
 
@@ -22,7 +24,7 @@ pub use engine::{
     MAX_SLOT_LOOKBACK, ParsedShredHeader, ShredDecoder, extract_slot, extract_slot_shred_only,
     parse_shred_header, parse_transaction_fast,
 };
-pub use types::{DecodePath, DecodeResult, DecodedTransaction, RawDecodeResult};
+pub use types::{DecodePath, DecodeResult, DecodedTransaction, RawDecodeResult, ShredPos};
 
 /// `Bytes` so downstream slicing stays zero-copy.
 pub type PacketBatch = Vec<Bytes>;

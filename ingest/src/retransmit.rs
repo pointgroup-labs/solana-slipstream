@@ -5,16 +5,16 @@
 //! co-located validator turns the race winnings into block completeness for the
 //! validator too.
 //!
-//! Measured on a box mirroring only its DoubleZero groups with an external
+//! Measured on a host mirroring only its DoubleZero groups with an external
 //! `socat` per group: slots requiring REPAIR — a round trip to a peer — fell
 //! from 45.0% to 2.1%, and per-slot FEC recoveries from 379.7 to 159.7.
 //!
 //! Doing it here instead of outside is better on both axes that matter:
 //!
 //! - Coverage. An external mirror can only replay one transport. This sees every
-//!   configured source, so the validator gets whichever won each shred — on the
-//!   box above the external mirror carried no `helius` shreds at all, and helius
-//!   took 48% of first arrivals.
+//!   configured source, so the validator gets whichever won each shred — on that
+//!   host the external mirror missed every shred from the feed that took 48% of
+//!   first arrivals.
 //! - Volume. The race filter has already collapsed the sources, so this sends
 //!   each shred once: 4.2k pps against the external mirror's 34.8k pps of
 //!   overlapping copies, which the validator's own dedup then had to hash.
@@ -25,8 +25,9 @@
 //! out of its way:
 //!
 //! - The receive path only does a `Bytes` refcount bump and a non-blocking
-//!   `try_send`. It never syscalls, never allocates, and never blocks — a full
-//!   queue drops and is counted.
+//!   `try_send`, after its packets are with the decoders. It never allocates and
+//!   never blocks — a full queue drops and is counted — but waking an idle
+//!   sender thread costs it one futex syscall.
 //! - Sending happens on one dedicated thread, batched through `sendmmsg`, so
 //!   ~4k packets/s cost ~130 syscalls/s per destination rather than 4k. Extra
 //!   destinations cost the sender thread only; the receive path is unchanged
@@ -56,6 +57,7 @@ use std::{
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use log::{info, warn};
+use solana_slipstream_decoder::affinity;
 
 /// Datagrams larger than this are not shreds — a gateway batch packet runs
 /// 20-60KB — and a validator's TVU would only discard them.
@@ -65,8 +67,8 @@ const MAX_SHRED_DATAGRAM: usize = 2048;
 /// full queue drops rather than stalling the receive path.
 const DEFAULT_QUEUE_DEPTH: usize = 8192;
 
-/// Datagrams per `sendmmsg`. At production rates this turns roughly 4k
-/// syscalls/s into 130.
+/// Datagrams per `sendmmsg`. At ~4k shreds/s this turns ~4k syscalls/s into
+/// ~130.
 const SEND_BATCH: usize = 32;
 
 /// How long the sender parks waiting for the first packet of a batch before
@@ -183,11 +185,11 @@ impl ShredRetransmitter {
         // parked on a congested WAN path would delay the *other* destinations —
         // including the co-located validator this exists for. Non-blocking turns
         // that into an `EAGAIN` we count and move past. Loopback never fills, so
-        // this changed nothing while the list held one local address.
+        // a lone local destination never sees it.
         //
-        // `SO_SNDBUF` is deliberately left alone: the box already runs
-        // `net.core.wmem_default` far above a 32-datagram batch, and a hand-set
-        // buffer would only mask back-pressure we would rather count.
+        // `SO_SNDBUF` is deliberately left alone: a 32-datagram batch fits well
+        // inside a tuned `net.core.wmem_default`, and a hand-set buffer would only
+        // mask back-pressure we would rather count.
         let sockets = dests
             .iter()
             .map(|d| {
@@ -218,9 +220,8 @@ impl ShredRetransmitter {
         Ok(this)
     }
 
-    /// Offer one already-deduplicated datagram. Never blocks and never
-    /// syscalls: the caller is a receive thread whose latency is the point of
-    /// this crate.
+    /// Offer one already-deduplicated datagram. Never blocks, but may wake the
+    /// sender thread, so call it once the packet is on its way to a decoder.
     #[inline]
     pub fn offer(&self, packet: &Bytes) {
         if packet.len() > MAX_SHRED_DATAGRAM {
@@ -250,42 +251,17 @@ impl ShredRetransmitter {
 }
 
 /// Pin the sender to `SLIPSTREAM_RETRANSMIT_CORES`. Unset ⇒ unpinned, which on a
-/// box that pins its listeners and decoders means this thread is free to land on
+/// host that pins its listeners and decoders means this thread is free to land on
 /// one of their cores.
 ///
 /// Priority is intentionally left alone. The listeners and decode workers may be
 /// SCHED_FIFO; a mirror that could preempt them would defeat its own purpose.
-#[cfg(target_os = "linux")]
 fn pin_retransmit_thread() {
-    let Ok(spec) = std::env::var("SLIPSTREAM_RETRANSMIT_CORES") else {
-        return;
-    };
-    let cores: Vec<usize> = spec
-        .split(',')
-        .filter_map(|t| t.trim().parse().ok())
-        .collect();
-    if cores.is_empty() {
-        return;
-    }
-    let mut cpuset: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::CPU_ZERO(&mut cpuset);
-        for c in &cores {
-            libc::CPU_SET(*c, &mut cpuset);
-        }
-    }
-    // pid 0 = calling thread on Linux.
-    let rc = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &cpuset) };
-    if rc != 0 {
-        warn!(
-            "retransmit: sched_setaffinity({cores:?}) failed ({}), running unpinned",
-            io::Error::last_os_error()
-        );
-    }
+    affinity::pin_current_thread(
+        "retransmit",
+        &affinity::cores_from_env("SLIPSTREAM_RETRANSMIT_CORES"),
+    );
 }
-
-#[cfg(not(target_os = "linux"))]
-fn pin_retransmit_thread() {}
 
 fn sender_loop(
     sockets: Vec<UdpSocket>,

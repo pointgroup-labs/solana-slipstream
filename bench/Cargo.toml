@@ -1,7 +1,10 @@
 [package]
 name = "slipstream-bench"
 version = "0.0.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish = false
 description = "Microbenchmarks for solana-slipstream-decoder, including head-to-head against solana-ledger."
 

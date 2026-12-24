@@ -1,8 +1,11 @@
 [package]
 name = "solana-slipstream"
 version = "0.4.0"
-edition = "2024"
-description = "High-speed transaction streamer - reconstructs transactions from Solana shreds"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Streams pre-confirmation Solana transactions decoded from raw shreds over gRPC"
 
 [lib]
 name = "solana_slipstream"
@@ -27,14 +30,11 @@ ahash = { workspace = true }
 anyhow = { workspace = true }
 arc-swap = { workspace = true }
 async-trait = { workspace = true }
-bincode = { workspace = true }
 bs58 = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
-crossbeam-channel = { workspace = true }
 ctrlc = { workspace = true }
 env_logger = { workspace = true }
-libc = { workspace = true }
 log = { workspace = true }
 pcap = { workspace = true }
 reqwest = { workspace = true }
@@ -53,3 +53,6 @@ tonic = { workspace = true, features = ["transport", "router", "tls-native-roots
 # jemalloc unsupported on MSVC; the feature compiles to a no-op there.
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { version = "0.7", optional = true }
+
+[dev-dependencies]
+bincode = { workspace = true }

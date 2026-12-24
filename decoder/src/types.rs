@@ -20,9 +20,37 @@ pub struct DecodedTransaction {
     /// Offset of the 32-byte account-key array within `data`.
     pub keys_offset: u32,
     pub num_keys: u16,
+    /// Unix-epoch ns at which the LAST of the data shreds holding this
+    /// transaction's bytes arrived (a Reed-Solomon-rebuilt shred counts at the
+    /// batch that rebuilt it) — the earliest instant it could have been decoded
+    /// had no earlier byte of the slot been required. `0` = not stamped: the
+    /// full-slot path does not, nor a join whose shreds were already evicted.
+    pub own_arrival_ns: u64,
+    /// Where this transaction's first byte sat on the wire. `None` where the path does not track
+    /// it: the full-slot decode, gateway batches, a join whose shreds were already evicted.
+    pub start: Option<ShredPos>,
+}
+
+/// A byte's place on the wire: data shred `index` of its slot, `offset` bytes into its payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShredPos {
+    pub index: u32,
+    pub offset: u32,
 }
 
 impl DecodedTransaction {
+    /// How long this transaction sat whole on the wire before the decoder could
+    /// emit it: `emitted_at_ns − own_arrival_ns`, with `emitted_at_ns` its
+    /// result's [`DecodeResult::first_seen_ns`]. Non-zero only when delivery
+    /// waited on some other shred — an earlier hole, or on the FEC-set paths
+    /// the rest of the set; `None` when the path does not stamp it. NEGATIVE
+    /// when the stamps are inverted (independent listener threads can process
+    /// a later-stamped shred first) — count those, never clamp them to zero.
+    #[inline]
+    pub fn own_wait_ns(&self, emitted_at_ns: u64) -> Option<i64> {
+        (self.own_arrival_ns != 0).then(|| emitted_at_ns as i64 - self.own_arrival_ns as i64)
+    }
+
     #[inline]
     pub fn signature_string(&self) -> String {
         bs58::encode(&self.signature).into_string()
@@ -106,6 +134,9 @@ pub enum DecodePath {
     CrossFecRecovery,
     /// Legacy whole-slot decode (`full_slot_results`).
     FullSlot,
+    /// Hole resync (`ShredDecoder::drain_resync`): a tx found past a missing shred, delivered
+    /// before the ordered paths, which still deliver it. Off unless `resync_emit` is on.
+    Resync,
 }
 
 impl DecodePath {
@@ -121,6 +152,7 @@ impl DecodePath {
             Self::CrossFec => "cross_fec",
             Self::CrossFecRecovery => "cross_fec_recovery",
             Self::FullSlot => "full_slot",
+            Self::Resync => "resync",
         }
     }
 
@@ -192,7 +224,7 @@ impl DecodeResult {
 /// blobs so the consumer deserializes once, avoiding a parse-and-reserialize
 /// round-trip.
 #[derive(Debug)]
-#[allow(dead_code)] // Used by bot crate through lib.rs, not by the binary
+#[allow(dead_code)] // Library API; the server binary does not use it
 pub struct RawDecodeResult {
     pub slot: Slot,
     pub entry_data: Bytes,

@@ -27,6 +27,7 @@ env:
 #   protobuf-compiler → proto/build.rs (tonic-prost-build)
 #   libpcap-dev       → `pcap`, a server dependency and a decoder dev-dependency
 #   libclang-dev      → bindgen ← librocksdb-sys ← solana-ledger ← slipstream-bench
+# OpenSSL headers and pkg-config are also needed but ship with ubuntu-latest.
 #
 # The compiling jobs pass `rustflags: ''` because setup-rust-toolchain otherwise
 # exports RUSTFLAGS=-D warnings, and an env RUSTFLAGS *replaces* `target.*.rustflags`
@@ -43,8 +44,10 @@ jobs:
     timeout-minutes: 10
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
       - run: cargo fmt --all --check
 
   clippy:
@@ -52,9 +55,11 @@ jobs:
     timeout-minutes: 60
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libpcap-dev libclang-dev
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           rustflags: ''
       # librocksdb-sys 0.17.3 opens RocksDB's three-way CRC32C kernel on AVX2 but
@@ -65,15 +70,19 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
         env:
           CXXFLAGS: -DNO_PCLMUL
+      # Off by default and Linux-only, so nothing above compiles it.
+      - run: cargo clippy -p solana-slipstream -p solana-slipstream-ingest --all-targets --features afxdp --locked -- -D warnings
 
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler libpcap-dev libclang-dev
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           rustflags: ''
       - run: cargo test --workspace --locked
@@ -83,9 +92,25 @@ jobs:
     timeout-minutes: 15
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+      - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
         with:
           tool: cargo-audit
       - run: cargo audit
+
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+      - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
+        with:
+          tool: cargo-deny
+      - run: cargo deny check licenses sources

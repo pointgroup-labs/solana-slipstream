@@ -139,7 +139,10 @@ impl JitoHeartbeat {
         let mut consecutive_failures = 0u32;
 
         while !self.exit.load(Ordering::Relaxed) {
-            match self.heartbeat_session(&mut ready_tx).await {
+            match self
+                .heartbeat_session(&mut ready_tx, &mut consecutive_failures)
+                .await
+            {
                 Ok(()) => {
                     break;
                 }
@@ -164,12 +167,13 @@ impl JitoHeartbeat {
     async fn heartbeat_session(
         &self,
         ready_tx: &mut Option<mpsc::Sender<bool>>,
+        consecutive_failures: &mut u32,
     ) -> anyhow::Result<()> {
         let auth_channel = self.auth_channel.clone();
         let block_engine_channel = self.block_engine_channel.clone();
 
         let mut auth_client = AuthServiceClient::new(auth_channel);
-        let (access_token, refresh_token) = self.authenticate(&mut auth_client).await?;
+        let (access_token, refresh_token) = authenticate(&self.keypair, &mut auth_client).await?;
 
         // Signal readiness on auth success — before the heartbeat loop, which
         // never returns while healthy. `take` so we signal exactly once across
@@ -198,50 +202,13 @@ impl JitoHeartbeat {
         let mut shredstream_client =
             ShredstreamClient::with_interceptor(block_engine_channel, interceptor);
 
-        let result = self.heartbeat_loop(&mut shredstream_client).await;
+        let result = self
+            .heartbeat_loop(&mut shredstream_client, consecutive_failures)
+            .await;
 
         refresh_handle.abort();
 
         result
-    }
-
-    async fn authenticate(
-        &self,
-        auth_client: &mut AuthServiceClient<Channel>,
-    ) -> anyhow::Result<(Token, Token)> {
-        let pubkey_bytes = self.keypair.pubkey().to_bytes().to_vec();
-
-        debug!("Requesting auth challenge from Jito...");
-        let challenge_resp = auth_client
-            .generate_auth_challenge(GenerateAuthChallengeRequest {
-                role: Role::ShredstreamSubscriber as i32,
-                pubkey: pubkey_bytes.clone(),
-            })
-            .await?
-            .into_inner();
-
-        let challenge = format!("{}-{}", self.keypair.pubkey(), challenge_resp.challenge);
-        let signature = self.keypair.sign_message(challenge.as_bytes());
-
-        debug!("Signing challenge and requesting tokens...");
-
-        let tokens_resp = auth_client
-            .generate_auth_tokens(GenerateAuthTokensRequest {
-                challenge,
-                client_pubkey: pubkey_bytes,
-                signed_challenge: signature.as_ref().to_vec(),
-            })
-            .await?
-            .into_inner();
-
-        let access_token = tokens_resp
-            .access_token
-            .ok_or_else(|| anyhow::anyhow!("missing access token"))?;
-        let refresh_token = tokens_resp
-            .refresh_token
-            .ok_or_else(|| anyhow::anyhow!("missing refresh token"))?;
-
-        Ok((access_token, refresh_token))
     }
 
     fn spawn_token_refresh(
@@ -261,76 +228,39 @@ impl JitoHeartbeat {
             while !exit.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_secs(5)).await;
 
-                let now = SystemTime::now();
-
-                if let Some(ref expires_at) = refresh_token.expires_at_utc
-                    && let Ok(expiry) = SystemTime::try_from(*expires_at)
-                    && let Ok(ttl) = expiry.duration_since(now)
-                    && ttl < Duration::from_secs(5 * 60)
-                {
+                if needs_refresh(&refresh_token) {
                     debug!("Refresh token expiring, re-authenticating...");
-                    let pubkey_bytes = keypair.pubkey().to_bytes().to_vec();
-
-                    if let Ok(challenge_resp) = auth_client
-                        .generate_auth_challenge(GenerateAuthChallengeRequest {
-                            role: Role::ShredstreamSubscriber as i32,
-                            pubkey: pubkey_bytes.clone(),
-                        })
-                        .await
-                    {
-                        let challenge = format!(
-                            "{}-{}",
-                            keypair.pubkey(),
-                            challenge_resp.into_inner().challenge
-                        );
-                        let signature = keypair.sign_message(challenge.as_bytes());
-
-                        if let Ok(tokens_resp) = auth_client
-                            .generate_auth_tokens(GenerateAuthTokensRequest {
-                                challenge,
-                                client_pubkey: pubkey_bytes,
-                                signed_challenge: signature.as_ref().to_vec(),
-                            })
-                            .await
-                            && let resp = tokens_resp.into_inner()
-                            && let (Some(new_access), Some(new_refresh)) =
-                                (resp.access_token, resp.refresh_token)
-                        {
+                    match authenticate(&keypair, &mut auth_client).await {
+                        Ok((new_access, new_refresh)) => {
                             token_storage.store(Arc::new(new_access.value.clone()));
                             access_token = new_access;
                             refresh_token = new_refresh;
-                            debug!("Re-authenticated successfully");
                         }
+                        Err(e) => warn!("Jito re-authentication failed: {e}"),
                     }
-                    continue;
-                }
-
-                if let Some(ref expires_at) = access_token.expires_at_utc
-                    && let Ok(expiry) = SystemTime::try_from(*expires_at)
-                    && let Ok(ttl) = expiry.duration_since(now)
-                    && ttl < Duration::from_secs(5 * 60)
-                {
+                } else if needs_refresh(&access_token) {
                     debug!("Access token expiring, refreshing...");
-                    if let Ok(refresh_resp) = auth_client
-                        .refresh_access_token(RefreshAccessTokenRequest {
-                            refresh_token: refresh_token.value.clone(),
-                        })
-                        .await
-                        && let Some(new_access) = refresh_resp.into_inner().access_token
-                    {
-                        token_storage.store(Arc::new(new_access.value.clone()));
-                        access_token = new_access;
-                        debug!("Access token refreshed successfully");
+                    let request = RefreshAccessTokenRequest {
+                        refresh_token: refresh_token.value.clone(),
+                    };
+                    match auth_client.refresh_access_token(request).await {
+                        Ok(response) => {
+                            if let Some(new_access) = response.into_inner().access_token {
+                                token_storage.store(Arc::new(new_access.value.clone()));
+                                access_token = new_access;
+                            }
+                        }
+                        Err(e) => warn!("Jito access token refresh failed: {e}"),
                     }
                 }
             }
         })
     }
 
-    /// Run the heartbeat loop.
     async fn heartbeat_loop(
         &self,
         client: &mut ShredstreamClient<InterceptedService<Channel, BearerInterceptor>>,
+        consecutive_failures: &mut u32,
     ) -> anyhow::Result<()> {
         let socket = Socket {
             ip: self.config.public_ip.to_string(),
@@ -354,6 +284,7 @@ impl JitoHeartbeat {
                     // Send heartbeat at TTL/3 to have margin for retries
                     heartbeat_interval = Duration::from_millis((ttl_ms / 3).max(100) as u64);
                     successful_count += 1;
+                    *consecutive_failures = 0;
                     // Reset the timeout window only on success; on sustained
                     // failures `elapsed()` must be allowed to reach 30s so the
                     // session tears down and re-authenticates.
@@ -383,13 +314,70 @@ impl JitoHeartbeat {
     }
 }
 
+async fn authenticate(
+    keypair: &Keypair,
+    auth_client: &mut AuthServiceClient<Channel>,
+) -> anyhow::Result<(Token, Token)> {
+    let pubkey_bytes = keypair.pubkey().to_bytes().to_vec();
+
+    debug!("Requesting auth challenge from Jito...");
+    let challenge_resp = auth_client
+        .generate_auth_challenge(GenerateAuthChallengeRequest {
+            role: Role::ShredstreamSubscriber as i32,
+            pubkey: pubkey_bytes.clone(),
+        })
+        .await?
+        .into_inner();
+
+    let challenge = format!("{}-{}", keypair.pubkey(), challenge_resp.challenge);
+    let signature = keypair.sign_message(challenge.as_bytes());
+
+    debug!("Signing challenge and requesting tokens...");
+
+    let tokens_resp = auth_client
+        .generate_auth_tokens(GenerateAuthTokensRequest {
+            challenge,
+            client_pubkey: pubkey_bytes,
+            signed_challenge: signature.as_ref().to_vec(),
+        })
+        .await?
+        .into_inner();
+
+    let access_token = tokens_resp
+        .access_token
+        .ok_or_else(|| anyhow::anyhow!("missing access token"))?;
+    let refresh_token = tokens_resp
+        .refresh_token
+        .ok_or_else(|| anyhow::anyhow!("missing refresh token"))?;
+
+    Ok((access_token, refresh_token))
+}
+
+/// Expiring soon, or already expired: a token that ran out while a refresh was failing still needs
+/// the next one.
+fn needs_refresh(token: &Token) -> bool {
+    token
+        .expires_at_utc
+        .and_then(|expires_at| SystemTime::try_from(expires_at).ok())
+        .is_some_and(|expiry| {
+            expiry.duration_since(SystemTime::now()).unwrap_or_default()
+                < Duration::from_secs(5 * 60)
+        })
+}
+
 async fn create_grpc_channel(url: &str) -> anyhow::Result<Channel> {
-    let endpoint = if url.starts_with("https") {
-        Endpoint::from_shared(url.to_string())?
-            .tls_config(tonic::transport::ClientTlsConfig::new().with_enabled_roots())?
-    } else {
-        Endpoint::from_shared(url.to_string())?
-    };
+    // Without these a black-holed connection hangs the heartbeat until TCP gives up (~15 min).
+    // The keepalive ping goes out only while a request is waiting, and closes the dead connection
+    // before the request timeout, so the retry reconnects.
+    let mut endpoint = Endpoint::from_shared(url.to_string())?
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .http2_keep_alive_interval(Duration::from_secs(5))
+        .keep_alive_timeout(Duration::from_secs(5));
+    if url.starts_with("https") {
+        endpoint =
+            endpoint.tls_config(tonic::transport::ClientTlsConfig::new().with_enabled_roots())?;
+    }
 
     Ok(endpoint.connect().await?)
 }
@@ -454,5 +442,46 @@ mod tests {
         };
 
         assert_eq!(config.auth_url(), "https://auth.jito.wtf");
+    }
+
+    fn token_expiring_at(expiry: SystemTime) -> Token {
+        Token {
+            value: "token".to_string(),
+            expires_at_utc: Some(expiry.into()),
+        }
+    }
+
+    #[test]
+    fn an_expiring_or_expired_token_needs_a_refresh() {
+        let now = SystemTime::now();
+        assert!(needs_refresh(&token_expiring_at(
+            now - Duration::from_secs(60)
+        )));
+        assert!(needs_refresh(&token_expiring_at(
+            now + Duration::from_secs(60)
+        )));
+        assert!(!needs_refresh(&token_expiring_at(
+            now + Duration::from_secs(3_600)
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_silent_block_engine_fails_the_request_instead_of_hanging() {
+        // Accepts TCP and never speaks HTTP/2.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let _held = tokio::spawn(async move {
+            let mut connections = Vec::new();
+            while let Ok(connection) = silent.accept().await {
+                connections.push(connection);
+            }
+        });
+
+        let attempt = async {
+            let channel = create_grpc_channel(&url).await?;
+            authenticate(&Keypair::new(), &mut AuthServiceClient::new(channel)).await
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(20), attempt).await;
+        assert!(outcome.expect("the request hung").is_err());
     }
 }

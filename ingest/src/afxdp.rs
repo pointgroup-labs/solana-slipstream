@@ -6,10 +6,9 @@
 //! steering a slot's packets to a single queue, so `slot % num_workers` still
 //! lands every shred of a slot on the same worker.
 //!
-//! This module does NOT load the XDP/BPF program or program RSS steering. That is
-//! out-of-band setup (`ip link set dev <if> xdp ...`, `ethtool -X`/`-N`) the
-//! operator performs before launch; `xdpilone` deliberately omits it to stay
-//! libbpf-free. We only own the UMEM, fill/RX rings, and the receive loop.
+//! The XDP program is attached in-process by `XdpShredRedirect` (`xdp_loader.rs`)
+//! when the receiver starts. RSS steering (`ethtool -X`/`-N`) is still out-of-band
+//! operator setup. This module owns the UMEM, fill/RX rings, and the receive loop.
 
 use std::io;
 use std::ptr::NonNull;
@@ -31,7 +30,10 @@ use crate::listener_metrics::ListenerMetrics;
 use crate::race::ShredRaceTracker;
 use crate::retransmit::ShredRetransmitter;
 use crate::xdp_loader::XdpShredRedirect;
-use solana_slipstream_decoder::parallel::{WorkerRequest, WorkerRouting, route_to_workers};
+use solana_slipstream_decoder::{
+    affinity,
+    parallel::{WorkerRequest, WorkerRouting, route_to_workers},
+};
 
 /// Minimum accepted frame size, matching the UDP path's `MIN_PACKET_SIZE`.
 const MIN_FRAME_SIZE: usize = 64;
@@ -60,18 +62,17 @@ const IDLE_SLEEP: Duration = Duration::from_micros(50);
 /// How long an empty RX ring is spun on before the thread blocks in `poll()`.
 ///
 /// This is not a micro-optimisation, it is what makes the comparison against the
-/// kernel path fair. `net.core.busy_read`/`busy_poll` are set globally on the
-/// target box, so every UDP socket read spins in the kernel before sleeping —
-/// while this loop went straight to `poll()` and paid an interrupt plus a
-/// scheduler wakeup for every idle gap. Measured against the socket path that
-/// way, AF_XDP lost 2 of 3 rounds: the wakeup cost swamps the kernel-stack time
-/// the bypass exists to save.
+/// kernel path fair. On a host with `net.core.busy_read`/`busy_poll` set globally,
+/// every UDP socket read spins in the kernel before sleeping — while this loop
+/// went straight to `poll()` and paid an interrupt plus a scheduler wakeup for
+/// every idle gap. Measured against the socket path that way, AF_XDP lost 2 of 3
+/// rounds: the wakeup cost swamps the kernel-stack time the bypass exists to save.
 ///
 /// The default matches `busy_read`'s 50µs so neither side is handicapped. It
 /// costs a spinning core, which is the deal already struck: the reader is pinned
 /// to the queue's own core and RSS has been steered away from it, so there is
 /// nothing else there to starve. `SLIPSTREAM_AFXDP_SPIN_US=0` restores the pure
-/// blocking behaviour for a box that would rather have the core back.
+/// blocking behaviour for a host that would rather have the core back.
 const DEFAULT_SPIN_US: u64 = 50;
 
 /// `XDP_ZEROCOPY` from the kernel uapi. `xdpilone` only exposes
@@ -81,9 +82,9 @@ const DEFAULT_SPIN_US: u64 = 50;
 /// Asked for explicitly rather than left to the kernel. With neither
 /// `XDP_ZEROCOPY` nor `XDP_COPY` set the kernel tries zero-copy and **silently
 /// falls back to copy mode** — where the driver copies every frame into the UMEM,
-/// which is a large part of the work the bypass exists to avoid. Silently getting
-/// the slow mode while believing otherwise is precisely the failure this whole
-/// effort has already been bitten by twice.
+/// which is a large part of the work the bypass exists to avoid. Silently running
+/// the slow mode while believing otherwise is the failure this flag exists to
+/// prevent.
 const XDP_ZEROCOPY: u16 = 1 << 2;
 
 /// Zero-copy unless the operator has explicitly accepted copy mode. Refusing by
@@ -159,15 +160,14 @@ pub struct AfXdpConfig {
     pub retransmit: Option<Arc<ShredRetransmitter>>,
 }
 
-/// Per-queue counters, designed backwards from the two ways this has actually
-/// failed in production — both silent, neither visible in any existing metric.
+/// Per-queue counters, designed around the two silent failure modes observed in
+/// deployment — neither visible in any other metric.
 ///
 /// A stalled UMEM shows as `redirected` climbing while `drained` does not: the
 /// program is still taking frames, the reader has stopped. A parser that
 /// disagrees with the program shows as `drained` climbing with `unparseable`
-/// equal to it: every frame arrives and every frame is thrown away. That second
-/// one cost a whole feed for a measurement round, reading 0.0% of first
-/// arrivals with nothing logged.
+/// equal to it: every frame arrives and every frame is thrown away. The second
+/// shows up as a feed reading 0.0% of first arrivals with nothing logged.
 #[derive(Default)]
 pub struct QueueCounters {
     /// Descriptors taken off the RX ring.
@@ -303,7 +303,7 @@ impl AfXdpReceiver {
                         // that fills it — the frame is still in L1 when it is
                         // read. Steering a port to a queue therefore also
                         // chooses the core that will process it.
-                        pin_thread_to_core(queue_id as usize);
+                        affinity::pin_current_thread("afxdp-rx", &[queue_id as usize]);
                         receiver_loop(ReceiverLoop {
                             queue,
                             worker_senders,
@@ -368,12 +368,9 @@ impl AfXdpReceiver {
     }
 }
 
-/// Page-aligned UMEM backing store. `xdpilone` requires the area to outlive the
-/// `Umem` and to be page-aligned; a boxed over-aligned struct satisfies both, and
-/// boxing keeps the address stable when the owner moves into the thread.
 /// The UMEM backing store, on the heap with this type's own layout.
 ///
-/// NOT `Box::new(UmemArea([0u8; UMEM_LEN]))`: that materialises all 8 MiB as a
+/// NOT `Box::new(UmemArea([0u8; UMEM_LEN]))`: that materialises all 16 MiB as a
 /// stack temporary before moving it into the box, overflowing the default 8 MiB
 /// stack and aborting the process — the receiver could never have started.
 ///
@@ -381,7 +378,7 @@ impl AfXdpReceiver {
 /// area is `align(4096)` because xdpilone requires a page-aligned UMEM, and a
 /// boxed slice promises only byte alignment. `Layout::new::<UmemArea>()` carries
 /// the alignment along with the size, and `alloc_zeroed` takes pages that the
-/// kernel already zeroed rather than writing 8 MiB here.
+/// kernel already zeroed rather than writing 16 MiB here.
 fn alloc_umem_area() -> Box<UmemArea> {
     let layout = std::alloc::Layout::new::<UmemArea>();
     // SAFETY: the layout is non-zero-sized, and the allocation is immediately
@@ -395,6 +392,9 @@ fn alloc_umem_area() -> Box<UmemArea> {
     }
 }
 
+/// Page-aligned UMEM backing store. `xdpilone` requires the area to outlive the
+/// `Umem` and to be page-aligned; a boxed over-aligned struct satisfies both, and
+/// boxing keeps the address stable when the owner moves into the thread.
 #[repr(C, align(4096))]
 struct UmemArea([u8; UMEM_LEN]);
 
@@ -623,8 +623,8 @@ fn receiver_loop(loop_state: ReceiverLoop) {
             // Blocks until the driver signals a frame under NEED_WAKEUP (bound
             // in QueueState::setup), or POLL_TIMEOUT_MS elapses so the exit
             // flag above is re-checked. A negative return means poll() itself
-            // failed (not a timeout); fall back to the old spin-sleep for this
-            // iteration so a broken driver degrades to pre-wakeup behavior
+            // failed (not a timeout); fall back to the `IDLE_SLEEP` backoff for
+            // this iteration so a broken driver degrades to spin-with-backoff
             // rather than busy-looping on a failing syscall.
             let mut pfd = libc::pollfd {
                 fd: rx_fd,
@@ -700,19 +700,11 @@ fn receiver_loop(loop_state: ReceiverLoop) {
                 // sets across ~50 tracked slots, plus the cross-FEC join and
                 // unparseable-payload maps. That is tens of thousands of live
                 // `Bytes` against UMEM_FRAME_COUNT frames — the fill ring would
-                // starve within a second, which is the stall this file has
-                // already been taken down by twice.
+                // starve within a second.
                 //
                 // The memcpy is ~1.2KB, tens of nanoseconds, against a target
                 // measured in tens of microseconds.
                 let packet = Bytes::copy_from_slice(payload);
-
-                // Only a first arrival is worth mirroring to the validator, and
-                // past the race filter above this is one.
-                if let Some(rt) = &retransmit {
-                    rt.offer(&packet);
-                }
-
                 batch.push(packet);
             }
             reader.release();
@@ -761,9 +753,19 @@ fn receiver_loop(loop_state: ReceiverLoop) {
                     shred_only: true,
                 },
             );
+            // After routing, as in the UDP listener's `route_batch`.
+            if let Some(rt) = &retransmit {
+                batch.iter().for_each(|packet| rt.offer(packet));
+            }
             let newly_dropped = drops - drops_before;
             if newly_dropped > 0 {
                 metrics.add_dropped(newly_dropped);
+                if let Some(race) = &race {
+                    routing_buffers
+                        .iter()
+                        .flatten()
+                        .for_each(|packet| race.forget(packet));
+                }
             }
             metrics.add_forwarded(count.saturating_sub(newly_dropped));
         }
@@ -797,13 +799,6 @@ fn source_id_for(base: usize, ports: &[u16], dst_port: u16) -> usize {
         .map_or(base, |i| base + i)
 }
 
-/// Borrow the received bytes from the UMEM for `desc`.
-///
-/// Safety: `desc` was just read from this queue's RX ring, so `addr` and `len`
-/// reference a region the kernel wrote within our UMEM mapping. The borrow lives
-/// only until the `Bytes::copy_from_slice` that immediately consumes it, well
-/// before the frame is returned to the fill ring.
-#[inline]
 /// UDP destination port and payload of an Ethernet frame, or `None` if it is
 /// not IPv4/UDP — following the payload into a GRE tunnel when there is one.
 ///
@@ -825,6 +820,7 @@ fn source_id_for(base: usize, ports: &[u16], dst_port: u16) -> usize {
 /// The length is taken from the UDP header, not from the frame: Ethernet pads
 /// short frames to 60 bytes, and that padding would otherwise be appended to
 /// the shred.
+#[inline]
 fn udp_payload(frame: &[u8]) -> Option<(u16, &[u8])> {
     const ETH_HDR_LEN: usize = 14;
     const ETHERTYPE_IPV4: u16 = 0x0800;
@@ -903,6 +899,12 @@ fn gre_inner_ipv4(gre: &[u8]) -> Option<&[u8]> {
     gre.get(len..)
 }
 
+/// Borrow the received bytes from the UMEM for `desc`.
+///
+/// Safety: `desc` was just read from this queue's RX ring, so `addr` and `len`
+/// reference a region the kernel wrote within our UMEM mapping. The borrow lives
+/// only until the `Bytes::copy_from_slice` that immediately consumes it, well
+/// before the frame is returned to the fill ring.
 fn frame_slice(umem: &Umem, desc: XdpDesc, frame_size: u64) -> &[u8] {
     let idx = (desc.addr / frame_size) as u32;
     let chunk = umem
@@ -915,37 +917,10 @@ fn frame_slice(umem: &Umem, desc: XdpDesc, frame_size: u64) -> &[u8] {
     }
 }
 
-/// Pin the receiver thread to a single core so the kernel can't migrate it
-/// (cache thrash / NUMA latency). Mirrors `pin_worker_to_core` in the decoder.
-/// Logs a warning on failure (e.g. container without CAP_SYS_NICE) but continues.
-fn pin_thread_to_core(core_id: usize) {
-    use std::mem;
-
-    let cpuset_bytes = mem::size_of::<libc::cpu_set_t>();
-    let mut cpuset: libc::cpu_set_t = unsafe { mem::zeroed() };
-    unsafe {
-        libc::CPU_ZERO(&mut cpuset);
-        libc::CPU_SET(core_id, &mut cpuset);
-    }
-
-    let rc = unsafe { libc::sched_setaffinity(0, cpuset_bytes, &cpuset) };
-    if rc != 0 {
-        warn!(
-            "afxdp-rx: sched_setaffinity(core {core_id}) failed ({}), running unpinned",
-            io::Error::last_os_error()
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Regression: the first version of this built the array on the stack and
-    /// aborted before any socket was opened. Reaching the assertions at all is
-    /// most of the test; the alignment check covers the second trap, that the
-    /// obvious `vec![0u8; N]` replacement satisfies the size but not the
-    /// `align(4096)` xdpilone needs.
     /// Destination port the frame helpers stamp, so the port assertions are
     /// reading something the builder actually wrote rather than a zeroed field.
     const TEST_DST_PORT: u16 = 20400;
@@ -1107,11 +1082,10 @@ mod tests {
         arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
         assert!(udp_payload(&arp).is_none(), "non-IPv4 EtherType");
 
-        // Exactly the DoubleZero case: the tunnel's frames arrive as proto 47
-        // and must fall through to the kernel rather than be read as shreds.
+        // Proto 47 whose GRE header does not carry IPv4 must be rejected.
         let mut gre = good.clone();
         gre[14 + 9] = 47;
-        assert!(udp_payload(&gre).is_none(), "GRE");
+        assert!(udp_payload(&gre).is_none(), "GRE without an IPv4 payload");
 
         let mut bad_ihl = good.clone();
         bad_ihl[14] = 0x44;
@@ -1131,6 +1105,11 @@ mod tests {
         assert!(udp_payload(&f).is_none());
     }
 
+    /// Regression: the first version of this built the array on the stack and
+    /// aborted before any socket was opened. Reaching the assertions at all is
+    /// most of the test; the alignment check covers the second trap, that the
+    /// obvious `vec![0u8; N]` replacement satisfies the size but not the
+    /// `align(4096)` xdpilone needs.
     #[test]
     fn umem_area_is_heap_allocated_and_page_aligned() {
         let area = alloc_umem_area();

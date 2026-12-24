@@ -21,7 +21,7 @@
 use bytes::Bytes;
 use log::{debug, trace, warn};
 use lru::LruCache;
-use slipstream_reed_solomon::ReedSolomon;
+use slipstream_reed_solomon::{PreparedData, ReedSolomon};
 
 /// Coding shred header offsets (from Solana protocol).
 const SIZE_OF_CODING_SHRED_HEADERS: usize = 89;
@@ -92,20 +92,16 @@ impl ShredType {
         let high_nibble = variant & 0xF0;
         let proof_size = variant & 0x0F;
 
-        // ⚠ The UNCHAINED forms below (0x4X code, 0x8X data) are accepted, and
-        // `erasure_slice_size` sizes them WRONGLY: it subtracts
+        // WARNING: The UNCHAINED forms below (0x4X code, 0x8X data) are accepted,
+        // and `erasure_slice_size` sizes them WRONGLY: it subtracts
         // `SIZE_OF_MERKLE_ROOT` unconditionally, where Agave's `capacity()`
         // subtracts it only when `chained`. Left as-is on purpose — Agave 4.0 has
         // removed both variants and mainnet emits only the chained and
         // chained+resigned forms, so nothing on the wire reaches this. Refusing
-        // them was tried on 2026-09-05 and reverted: **this crate's own engine
-        // fixtures build every test shred with these two bases**
-        // (`VARIANT_MERKLE_CODE_BASE` / `VARIANT_MERKLE_DATA_BASE` in
-        // `engine.rs`), so refusing takes 14 tests with it.
-        //
-        // That is worth stating plainly, because it cuts the other way too: the
-        // chained variants that carry 100 % of real traffic are the ones this
-        // suite does NOT exercise here.
+        // them (here and in `engine.rs`'s `VARIANT_KIND_LUT`) breaks the unit tests
+        // that build 0x46/0x86 shreds (`data_shred_with_flags` there,
+        // `test_shred_type_from_variant` here); the chained forms are exercised by
+        // `tests/merkle_recovery.rs`.
         match high_nibble {
             0x40 => Some(ShredType::MerkleCode {
                 proof_size,
@@ -157,8 +153,8 @@ impl ShredType {
             } => {
                 let mut size = MERKLE_DATA_SHRED_PAYLOAD_SIZE;
                 size -= SIZE_OF_SIGNATURE;
-                // Merkle root slot is ALWAYS present in the layout, regardless of
-                // chained flag. The validator's capacity() always subtracts it.
+                // Subtracted unconditionally, unlike Agave's capacity() (chained only);
+                // see the unchained-variant note in from_variant.
                 size -= SIZE_OF_MERKLE_ROOT;
                 size -= (*proof_size as usize) * SIZE_OF_MERKLE_PROOF_ENTRY;
                 if *resigned {
@@ -229,7 +225,7 @@ pub fn parse_coding_shred(data: Bytes) -> Option<CodingShredInfo> {
             .ok()?,
     );
 
-    // Sanity check slot (current ~394M, cap at 10B - safe for decades)
+    // Sanity check slot (cap at 10B: decades of headroom at ~2.5 slots/s)
     if slot > 10_000_000_000 {
         return None;
     }
@@ -312,6 +308,8 @@ pub struct FecSet {
     data_count: u16,
     coding_count: u16,
     recovered: bool,
+    /// Set while the set is one shard short, with the positions present then (data, then coding).
+    prepared: Option<(u128, PreparedData)>,
     /// Bitmask of positions filled by Reed-Solomon rather than wire arrival.
     /// Drives the race-vs-loss split: a later real shred on one of these
     /// positions means the race was won; a position never confirmed means the
@@ -339,6 +337,7 @@ impl FecSet {
             data_count: 0,
             coding_count: 0,
             recovered: false,
+            prepared: None,
             synthesized: 0,
         }
     }
@@ -348,7 +347,7 @@ impl FecSet {
     ///
     /// Returns `true` when the shard had to be **zero-padded** to reach
     /// `shard_size`, so the caller can count it. See below for why that is worth
-    /// counting and why it is not yet refused.
+    /// counting and why it is not refused.
     ///
     /// # Padding a short shred is a measured risk, not a safe default
     ///
@@ -363,14 +362,13 @@ impl FecSet {
     /// of a set is full-length and zero-filled by the leader, and a short packet
     /// on the wire is truncation rather than a legitimate form.
     ///
-    /// **Refusing was tried on 2026-09-05 and reverted**: it fails 14 engine
+    /// **Refusing was tried and reverted**: it fails 14 engine
     /// tests, because this crate's own fixtures build shreds shorter than a full
     /// shard, so the padding path is load-bearing for the suite. From inside the
     /// process there is then no way to tell "the tests are unrealistic" from
-    /// "short shreds are real" — and the counter is what settles it. If
-    /// `short_shreds_padded` reads 0 in production, refusing is provably free and
-    /// should be done; if it does not, this path is silently corrupting recovery
-    /// and the fix is more urgent than a test rewrite.
+    /// "short shreds are real" — and the counter is what settles it:
+    /// `short_shreds_padded` reading 0 on live traffic means refusing is free;
+    /// non-zero means this path is corrupting recovery.
     pub fn add_data_shred(&mut self, position: u16, raw_shred: Bytes) -> bool {
         let idx = position as usize;
         if idx >= self.data_shreds.len() || self.data_shreds[idx].is_some() {
@@ -410,8 +408,7 @@ impl FecSet {
     /// **Parity is the stronger case of the two.** A data shred's tail is at
     /// least *plausibly* the leader's own zero padding; a coding shred's bytes
     /// are Reed-Solomon parity, which is never zero-filled, so padding one is
-    /// guaranteed to feed the solver a value the leader never computed. If the
-    /// counter ever separates the two, this is the half to fix first.
+    /// guaranteed to feed the solver a value the leader never computed.
     pub fn add_coding_shred(&mut self, info: &CodingShredInfo) -> bool {
         let idx = info.position as usize;
         if idx >= self.coding_shreds.len() || self.coding_shreds[idx].is_some() {
@@ -493,7 +490,11 @@ impl FecSet {
             present.extend(self.coding_shreds.iter().map(|s| s.as_deref()));
 
             let rs = rs_cache.get_or_create(data_count, coding_count, metrics)?;
-            match rs.reconstruct_data_borrowed(&present) {
+            let prepared = self.prepared.take().and_then(|(before, prepared)| {
+                let last = (present_mask(&present) & !before).trailing_zeros() as usize;
+                rs.finish_data(prepared, &present, last).ok()
+            });
+            match prepared.map_or_else(|| rs.reconstruct_data_borrowed(&present), Ok) {
                 Ok(rebuilt) => rebuilt,
                 Err(e) => {
                     debug!(
@@ -529,6 +530,32 @@ impl FecSet {
         Some(recovered)
     }
 
+    /// One shard short of recoverable, with parity in hand: the rest of the recovery is worth
+    /// doing before that shard arrives.
+    pub fn can_prepare(&self) -> bool {
+        self.prepared.is_none()
+            && self.coding_count > 0
+            && !self.recovered
+            && self.data_count + self.coding_count + 1 == self.num_data_shreds
+    }
+
+    pub fn prepare_recovery(&mut self, rs_cache: &mut ReedSolomonCache, metrics: &mut FecMetrics) {
+        let (data_count, coding_count) = (self.data_shreds.len(), self.coding_shreds.len());
+        let Some(rs) = rs_cache.get_or_create(data_count, coding_count, metrics) else {
+            return;
+        };
+        let present: Vec<Option<&[u8]>> = self
+            .data_shreds
+            .iter()
+            .chain(&self.coding_shreds)
+            .map(|s| s.as_deref())
+            .collect();
+        self.prepared = rs
+            .prepare_data(&present)
+            .ok()
+            .map(|prepared| (present_mask(&present), prepared));
+    }
+
     #[allow(dead_code)]
     pub fn get_data_payloads(&self) -> Option<Vec<Bytes>> {
         if !self.is_complete() {
@@ -541,6 +568,15 @@ impl FecSet {
         }
         Some(payloads)
     }
+}
+
+/// At most 64 data and 64 coding positions (`parse_coding_shred`), so the mask is exact.
+fn present_mask(present: &[Option<&[u8]>]) -> u128 {
+    present
+        .iter()
+        .enumerate()
+        .filter(|(_, shard)| shard.is_some())
+        .fold(0, |mask, (i, _)| mask | 1 << i)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -634,6 +670,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_prepared_set_recovers_the_original_shards() {
+        const SIZE: usize = 100;
+        let mut shards: Vec<Vec<u8>> = (0..8u8)
+            .map(|i| (0..SIZE).map(|b| i.wrapping_mul(37) ^ b as u8).collect())
+            .collect();
+        ReedSolomon::new(4, 4).unwrap().encode(&mut shards).unwrap();
+        let id = FecSetId {
+            slot: 1,
+            fec_set_index: 0,
+        };
+        let coding = |position: u16| CodingShredInfo {
+            slot: 1,
+            index: u32::from(position),
+            fec_set_index: 0,
+            num_data_shreds: 4,
+            num_coding_shreds: 4,
+            position,
+            payload: Bytes::from(shards[4 + usize::from(position)].clone()),
+            erasure_slice_size: SIZE,
+            data_shred_erasure_offset: 0,
+        };
+        let (mut cache, mut metrics) = (ReedSolomonCache::new(), FecMetrics::default());
+
+        let mut set = FecSet::new(id, 4, 4, SIZE, 0);
+        set.add_data_shred(2, Bytes::from(shards[2].clone()));
+        set.add_coding_shred(&coding(0));
+        assert!(!set.can_prepare());
+        set.add_coding_shred(&coding(3));
+        assert!(set.can_prepare());
+        set.prepare_recovery(&mut cache, &mut metrics);
+        assert!(set.prepared.is_some());
+        assert!(!set.can_prepare());
+
+        set.add_coding_shred(&coding(1));
+        let recovered = set
+            .try_recover_with_cache(&mut cache, &mut metrics)
+            .unwrap();
+        assert!(set.prepared.is_none());
+        assert_eq!(recovered.len(), 3);
+        for (position, shard) in recovered {
+            assert_eq!(shard, shards[usize::from(position)]);
+        }
+    }
+
+    #[test]
     fn test_fec_set_creation() {
         let id = FecSetId {
             slot: 100,
@@ -657,7 +738,6 @@ mod tests {
         let shard_size = LEGACY_SIZE_OF_ERASURE_ENCODED_SLICE;
         let mut fec_set = FecSet::new(id, 4, 4, shard_size, 0);
 
-        // Create Reed-Solomon encoder to generate test data
         let rs = ReedSolomon::new(4, 4).unwrap();
 
         // Create data shards with some test content
@@ -676,7 +756,6 @@ mod tests {
             })
             .collect();
 
-        // Encode to generate parity
         rs.encode(&mut shards).unwrap();
 
         // Add data shreds 0, 1, 2 (missing 3)
@@ -691,7 +770,6 @@ mod tests {
         fec_set.coding_shreds[0] = Some(Bytes::from(shards[4].clone()));
         fec_set.coding_count += 1;
 
-        // Should be able to recover
         assert!(fec_set.can_recover());
 
         let mut rs_cache = ReedSolomonCache::new();
@@ -807,7 +885,7 @@ mod tests {
 
         // Merkle with proof_size=6, not chained, not resigned
         // Size = 1203 - 64 - 32 - 6*20 - 0 = 987
-        // Merkle root is ALWAYS subtracted regardless of chained flag
+        // This crate subtracts the root regardless of chained (Agave does not; see from_variant)
         let merkle_6 = ShredType::MerkleData {
             proof_size: 6,
             chained: false,

@@ -279,9 +279,9 @@ mod tests {
         let race = TxRaceTracker::new(2, 32);
         let s = sig(7);
         // src0 wins and claims delivery, then its send reaches nobody, so it
-        // gives the claim back. Only an explicit release reopens the entry now —
-        // merely "has not confirmed yet" no longer does, which is what closed the
-        // double-delivery window.
+        // gives the claim back. Only an explicit release reopens the entry — a
+        // send that has not confirmed yet does not, which is what keeps the
+        // double-delivery window closed.
         assert_eq!(race.gate(0, &s, 10, 1_000), TxRaceVerdict::Deliver);
         assert_eq!(
             race.gate(1, &s, 10, 2_000),
@@ -319,7 +319,7 @@ mod tests {
         let snap = race.snapshot();
         assert_eq!(snap.sources[0].earlier_but_lost, 1);
         assert_eq!(snap.sources[0].earlier_but_lost_mean_us, 3_000);
-        // The old code clamped this to 0 and printed dup_mean=0us.
+        // Inversions are excluded from the mean, not clamped into it.
         assert_eq!(snap.sources[0].duplicate_delta_mean_us, 0);
     }
 
@@ -359,7 +359,7 @@ mod tests {
         assert_eq!(snap.cross_slot_repeats, 1);
         assert_eq!(
             snap.sources[0].duplicate, 1,
-            "still counted as a duplicate — this task only makes it visible"
+            "still counted as a duplicate; the counter only makes it visible"
         );
     }
 

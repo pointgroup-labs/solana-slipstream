@@ -2,9 +2,13 @@
 # UDP listener; all feed the same decoder, so adding sources buys redundancy.
 # Remove any block you don't need.
 
-# Periodic metrics interval. Set to 0 for lowest-latency production runs where
-# decoder workers should never receive metrics requests.
+# Periodic metrics interval. Set to 0 (or SLIPSTREAM_DISABLE_METRICS=1) for
+# lowest-latency production runs where decoder workers should never receive
+# metrics requests.
 metrics_interval_secs = 10
+
+# Logging has no key here: set RUST_LOG (env_logger syntax), or --log-level when
+# RUST_LOG is unset. Default: info.
 
 
 # Firehose: subscribe to EVERY transaction on BOTH racing arms.
@@ -85,20 +89,20 @@ raw_shreds_only = true
 [[shred_sources]]
 name = "doublezero-leader"
 bind_addr = "0.0.0.0:7734"
-num_threads = 2
+num_threads = 1  # more is clamped: each multicast socket receives the full feed
 raw_shreds_only = true
 multicast_groups = ["233.84.178.1", "233.84.178.12", "233.84.178.13", "233.84.178.14"]
 bind_device = "doublezero1"
 # multicast_iface = "10.0.0.1"
 
 
-# Pipeline. Listener fields are defaults for sources that don't override.
-# batch_size/batch_timeout_ms bound how long the listener accumulates packets
-# before flushing to the decoder workers — lower = lower latency, more syscalls.
-# 1 = per-burst flush (route each recvmmsg burst immediately); raise only if
-# syscall/channel overhead outweighs latency at your packet rate.
+# Pipeline. batch_size/batch_timeout_ms apply to every source and bound how long
+# the listener accumulates packets before flushing to the decoder workers —
+# lower = lower latency, more syscalls. 1 = per-burst flush (route each recvmmsg
+# burst immediately); raise only if syscall/channel overhead outweighs latency at
+# your packet rate. raw_shreds_only (and num_threads, default 4) here are only
+# defaults: a [[shred_sources]] entry's own keys override them.
 [listener]
-channel_size = 10000
 batch_size = 1
 batch_timeout_ms = 1
 # Default for sources without per-source raw_shreds_only. Set true only when
@@ -132,7 +136,7 @@ broadcast_buffer_size = 10000
 # tx-ready sources: providers that stream already-decoded transactions (rather
 # than raw shreds). This is the tx-ready analogue of [[shred_sources]] — one flat
 # list where each entry's `type` field picks the provider. Each enabled source is
-# a first-class race competitor against the shred-decode pipeline (src0 =
+# a first-class race participant against the shred-decode pipeline (src0 =
 # "slipstream") on the transaction signature: the first source to produce a
 # signature wins and is forwarded to clients; every other copy is dropped.
 # Per-source stats print on the TX_RACE metrics line; see
@@ -149,17 +153,17 @@ broadcast_buffer_size = 10000
 # `x_token` over http:// is REFUSED at startup — the token would go out in the
 # clear on every reconnect. Use https:// or drop the token.
 #
-# Under `subscribe_all = true` this source subscribes to EVERY transaction by
-# sending one `account_exclude` entry for an address that never appears. An
-# all-empty filter is NOT served by this vendor — verified against the live
-# endpoint — so the firehose has to carry exactly one constraint, and an
-# exclusion of nothing is the one that changes nothing.
+# Under `subscribe_all = true` this source subscribes to EVERY transaction with a
+# filter whose only constraint excludes one address that never appears. The
+# provider does not stream for an all-empty filter, so the firehose has to carry
+# exactly one constraint, and an exclusion of nothing is the one that changes
+# nothing.
 #
-# `firehose_exclude_account` overrides that sentinel. Worth doing: the default is
-# public in this repository and `account_exclude` is enforced server-side, so a
-# competitor can add it to their own transactions' account keys and vanish from
-# this arm while the shred arm still sees them. Any unused 32-byte base58 address
-# works; keep yours private.
+# `firehose_exclude_account` overrides that exclude-filter sentinel. Worth doing:
+# the default is public in this repository and the provider applies the exclusion
+# server-side, so anyone can add it to their own transactions' account keys and
+# vanish from this source while the shred path still sees them. Any unused 32-byte
+# base58 address works; keep yours private.
 #
 # A per-source `account_include` is a startup error here — empty list included,
 # since "subscribes to nothing" re-read as "everything" would be a reversal
@@ -184,13 +188,8 @@ broadcast_buffer_size = 10000
 # max_backoff_ms = 10000
 # connect_timeout_ms = 5000
 #
-# A second endpoint is simply another [[tx_ready_sources]] block. Future
-# providers (e.g. type = "helius") slot into the same list:
+# A second endpoint is another [[tx_ready_sources]] block:
 # [[tx_ready_sources]]
 # type = "shreder"
-# name = "shreder-ams"
-# endpoint = "https://ams.binary.shreder.xyz:9991"
-
-
-[logging]
-level = "info"   # trace | debug | info | warn | error
+# name = "shreder-backup"
+# endpoint = "https://<your-second-shreder-endpoint>:9991"

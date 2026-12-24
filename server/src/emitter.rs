@@ -96,7 +96,6 @@ mod tests {
 
     use crate::filter_registry::FilterRegistry;
     use crate::proto::Transaction;
-    use crate::server_metrics::ServerMetrics;
     use crate::tx_delivery::ServerSink;
 
     /// Build the seam the emitter publishes through. Mirrors what `main` wires
@@ -113,7 +112,6 @@ mod tests {
                 sink: Arc::new(ServerSink {
                     filter_registry,
                     tx_sender,
-                    server_metrics: Arc::new(ServerMetrics::new()),
                 }),
                 tx_race,
             },
@@ -128,6 +126,8 @@ mod tests {
             signature: Bytes::copy_from_slice(&[sig; 64]),
             keys_offset: 0,
             num_keys: 1,
+            own_arrival_ns: 0,
+            start: None,
         }
     }
 
@@ -160,8 +160,8 @@ mod tests {
 
     /// Regression: an out-of-scope transaction must be filtered *before* the
     /// race, so it never increments the race counters. Racing before filtering
-    /// (the old order) let the whole decoded firehose inflate `first`, even for
-    /// a single configured program.
+    /// would let the whole decoded firehose inflate `first`, even for a single
+    /// configured program.
     #[test]
     fn out_of_scope_tx_never_enters_the_race() {
         let registry = FilterRegistry::new();

@@ -1,53 +1,43 @@
 syntax = "proto3";
 
+// Independently written schema for interoperating with the shreder.xyz binary
+// transaction stream. Only the RPC path and the field numbers and wire types
+// are dictated by the service. Fields slipstream neither sends nor reads are
+// left out; proto3 decoders skip them.
 package shreder_binary;
 
-// shreder.xyz binary transaction stream.
-//
-// Unlike a raw ShredStream, the server reassembles and decodes shreds itself
-// and pushes back already-bincode-serialized `VersionedTransaction`s. A client
-// opens the bidirectional stream, sends one filter request, and then only
-// reads — every response carries one transaction plus its slot.
-//
-// Field numbers match the upstream `shreder-rust-example` proto so this stays
-// wire-compatible. The upstream `created_at` (field 11 of the response) is
-// intentionally omitted here: we never read it, and proto3 decoders skip
-// unknown wire fields, so dropping it changes nothing on the wire.
-//
-// Client-only in this crate: slipstream is a pure consumer of the stream and
-// emits no server stubs for this service.
 service ShrederBinaryService {
-  rpc SubscribeBinaryTransactions(stream SubscribeBinaryTransactionsRequest)
-      returns (stream SubscribeBinaryTransactionsResponse);
+  // slipstream sends one Subscription when the stream opens, then only reads.
+  rpc SubscribeBinaryTransactions(stream Subscription) returns (stream TxEvent);
 }
 
-message SubscribeBinaryTransactionsRequest {
-  // Keyed filter set. We send a single entry; the server unions all filters.
-  map<string, SubscribeRequestFilterBinaryTransactions> transactions = 3;
+message Subscription {
+  // Keyed by a client-chosen name. slipstream always sends exactly one entry:
+  // an empty map subscribes to nothing.
+  map<string, AccountFilter> filters = 3;
 }
 
-message SubscribeBinaryTransactionsResponse {
-  // Names of the request filters this transaction matched.
-  repeated string filters = 1;
-  SubscribeUpdateBinaryTransaction transaction = 4;
+// Base58 account keys matched against each transaction's account keys.
+message AccountFilter {
+  // Scoped subscription: deliver transactions that touch any of these.
+  repeated string any_of_accounts = 3;
+  // Firehose subscription: one sentinel no transaction touches. The service
+  // streams nothing for a filter that carries no constraint at all.
+  repeated string none_of_accounts = 4;
 }
 
-message SubscribeUpdateBinaryTransaction {
-  BinaryTransaction transaction = 1;
+message TxEvent {
+  TxInSlot tx_in_slot = 4;
+}
+
+message TxInSlot {
+  EncodedTx tx = 1;
+  // proto3 cannot tell 0 from absent, so slipstream drops an event with slot 0.
   uint64 slot = 2;
 }
 
-message SubscribeRequestFilterBinaryTransactions {
-  // At least one of these account keys must be present in the transaction.
-  repeated string account_include = 3;
-  // None of these account keys may be present.
-  repeated string account_exclude = 4;
-  // All of these account keys must be present.
-  repeated string account_required = 6;
-}
-
-message BinaryTransaction {
-  repeated bytes signatures = 1;
-  // bincode-serialized `solana_sdk::transaction::VersionedTransaction`.
-  bytes binary_transaction = 3;
+message EncodedTx {
+  // bincode `VersionedTransaction`: slipstream takes the signature and account
+  // keys from it and forwards it unchanged as `slipstream.Transaction.data`.
+  bytes body = 3;
 }

@@ -1,6 +1,6 @@
-//! Plan 018 (slot-prefix early-out) must not change what the decoder emits over
-//! real shreds: the total transaction count over the committed fixtures is
-//! pinned to the pre-018 baseline, with the pre-existing `dup_sigs=0` gate.
+//! The slot-prefix early-out must not change what the decoder emits over real
+//! shreds: the total transaction count over the committed fixtures is pinned to
+//! the baseline from before the early-out, with the `dup_sigs=0` gate.
 
 use std::fs;
 use std::path::PathBuf;
@@ -33,7 +33,7 @@ fn workspace_root() -> PathBuf {
 }
 
 #[test]
-fn tx_count_over_fixtures_matches_pre_018_baseline() {
+fn tx_count_over_fixtures_matches_the_pre_early_out_baseline() {
     let root = workspace_root();
     let mut total_txs = 0u64;
     let mut dup_sigs = 0u64;
@@ -59,6 +59,6 @@ fn tx_count_over_fixtures_matches_pre_018_baseline() {
     assert_eq!(dup_sigs, 0, "a transaction was emitted more than once");
     assert_eq!(
         total_txs, BASELINE_TX_COUNT,
-        "plan 018's slot-prefix early-out must not change emitted output over real shreds"
+        "the slot-prefix early-out must not change emitted output over real shreds"
     );
 }

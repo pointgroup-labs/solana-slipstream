@@ -350,7 +350,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_extract_udp_payload_too_short() {
+    fn parse_ip_packet_rejects_short_frames() {
         let data = vec![0u8; 30];
         assert!(parse_ip_packet(&data).is_none());
     }

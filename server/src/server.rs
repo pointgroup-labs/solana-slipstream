@@ -1,12 +1,17 @@
 //! gRPC server for streaming transactions to clients.
 
-use std::{collections::HashSet, net::SocketAddr, pin::Pin, sync::Arc};
+use std::{net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
+use ahash::AHashSet;
+use anyhow::Context;
 use log::{debug, info, warn};
 use subtle::ConstantTimeEq;
 use tokio::sync::broadcast;
 use tokio_stream::{Stream, wrappers::ReceiverStream};
-use tonic::{Request, Response, Status};
+use tonic::{
+    Request, Response, Status,
+    transport::server::{Router, TcpIncoming},
+};
 
 use crate::filter_registry::FilterRegistry;
 use crate::server_metrics::ServerMetrics;
@@ -43,8 +48,13 @@ impl SlipstreamImpl {
     }
 }
 
+fn parse_account(account: &str) -> Option<[u8; 32]> {
+    let mut key = [0u8; 32];
+    (bs58::decode(account).onto(&mut key) == Ok(key.len())).then_some(key)
+}
+
 /// Compares raw 32-byte pubkeys — no base58 allocation per match attempt.
-fn transaction_matches_filter(tx: &Transaction, accounts_filter: &HashSet<[u8; 32]>) -> bool {
+fn transaction_matches_filter(tx: &Transaction, accounts_filter: &AHashSet<[u8; 32]>) -> bool {
     if accounts_filter.is_empty() {
         return true;
     }
@@ -85,25 +95,24 @@ impl SlipstreamService for SlipstreamImpl {
             format!("{} accounts", accounts_filter_strings.len())
         };
 
-        // Parse base58 account strings into raw [u8; 32] ONCE at connection time.
-        // All subsequent filtering uses fast byte comparison instead of string matching.
-        let accounts_filter: HashSet<[u8; 32]> = accounts_filter_strings
+        // Refused, not skipped: an empty filter means every transaction, so a list of typos
+        // would otherwise subscribe the client to the firehose.
+        let accounts_filter = accounts_filter_strings
             .iter()
-            .filter_map(|s| bs58::decode(s).into_vec().ok())
-            .filter(|v| v.len() == 32)
-            .map(|v| {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&v);
-                arr
+            .enumerate()
+            .map(|(i, account)| {
+                parse_account(account).ok_or_else(|| {
+                    Status::invalid_argument(format!("accounts[{i}] is not a base58 32-byte key"))
+                })
             })
-            .collect();
+            .collect::<Result<AHashSet<[u8; 32]>, Status>>()?;
 
         // Register with the union-filter pre-gate BEFORE subscribing — see
         // filter_registry module docs for the ordering reasoning.
         let registry_filter = if accounts_filter_strings.is_empty() {
             None
         } else {
-            Some(accounts_filter.clone())
+            Some(accounts_filter.iter().copied().collect())
         };
         let registration = self.filter_registry.register(registry_filter);
 
@@ -124,7 +133,17 @@ impl SlipstreamService for SlipstreamImpl {
             // task; dropping it removes our filter from the union snapshot.
             let _registration = registration;
             loop {
-                match broadcast_rx.recv().await {
+                // `closed()` too: a client whose filter matches nothing would otherwise never be
+                // noticed leaving, and its accounts would stay in the union filter for good.
+                let received = tokio::select! {
+                    biased;
+                    received = broadcast_rx.recv() => received,
+                    () = tx.closed() => {
+                        debug!("Client {} disconnected", client);
+                        break;
+                    }
+                };
+                match received {
                     Ok(transaction) => {
                         if !transaction_matches_filter(&transaction, &accounts_filter) {
                             continue;
@@ -228,115 +247,104 @@ impl Default for ServerConfig {
     }
 }
 
-pub(crate) async fn start_grpc_server(
-    config: ServerConfig,
-    tx_sender: broadcast::Sender<Arc<Transaction>>,
-    metrics: Arc<ServerMetrics>,
-    filter_registry: Arc<FilterRegistry>,
-    shutdown: Option<tokio::sync::oneshot::Receiver<()>>,
-) -> anyhow::Result<()> {
-    let service = SlipstreamImpl::new(tx_sender, metrics, filter_registry);
-
-    info!("gRPC server starting on {}", config.bind_addr);
-
-    let mut server = tonic::transport::Server::builder().concurrency_limit_per_connection(256);
+fn build_router(config: &ServerConfig, service: SlipstreamImpl) -> anyhow::Result<Router> {
+    let mut server = tonic::transport::Server::builder()
+        .concurrency_limit_per_connection(256)
+        // A client whose host vanished never closes its stream; an unanswered ping does.
+        .http2_keepalive_interval(Some(Duration::from_secs(30)));
 
     if let (Some(cert_path), Some(key_path)) = (&config.tls_cert_path, &config.tls_key_path) {
-        let cert = std::fs::read(cert_path)?;
-        let key = std::fs::read(key_path)?;
+        let cert = std::fs::read(cert_path)
+            .with_context(|| format!("cannot read TLS certificate {cert_path}"))?;
+        let key =
+            std::fs::read(key_path).with_context(|| format!("cannot read TLS key {key_path}"))?;
         let identity = tonic::transport::Identity::from_pem(cert, key);
         server = server.tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))?;
         info!("gRPC TLS enabled");
     }
 
-    let result: Result<(), tonic::transport::Error> = if let Some(token) = &config.auth_token {
+    Ok(if let Some(token) = &config.auth_token {
         info!("Authentication enabled");
         let interceptor = AuthInterceptor::new(token.clone());
-        let svc = SlipstreamServiceServer::with_interceptor(service, interceptor);
-
-        if let Some(shutdown_rx) = shutdown {
-            server
-                .add_service(svc)
-                .serve_with_shutdown(config.bind_addr, async {
-                    let _ = shutdown_rx.await;
-                    info!("gRPC server received shutdown signal");
-                })
-                .await
-        } else {
-            server.add_service(svc).serve(config.bind_addr).await
-        }
+        server.add_service(SlipstreamServiceServer::with_interceptor(
+            service,
+            interceptor,
+        ))
     } else {
         warn!("Authentication DISABLED - server is open to all clients");
-        let svc = SlipstreamServiceServer::new(service);
+        server.add_service(SlipstreamServiceServer::new(service))
+    })
+}
 
-        if let Some(shutdown_rx) = shutdown {
-            server
-                .add_service(svc)
-                .serve_with_shutdown(config.bind_addr, async {
-                    let _ = shutdown_rx.await;
-                    info!("gRPC server received shutdown signal");
-                })
-                .await
-        } else {
-            server.add_service(svc).serve(config.bind_addr).await
-        }
-    };
-
-    result.map_err(Into::into)
+async fn serve(
+    router: Router,
+    incoming: TcpIncoming,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
+) -> anyhow::Result<()> {
+    // Not `serve_with_shutdown`: it waits for open streams to finish, and a subscription never does.
+    tokio::select! {
+        served = router.serve_with_incoming(incoming) => served?,
+        _ = shutdown => info!("gRPC server received shutdown signal"),
+    }
+    Ok(())
 }
 
 /// Handle for managing a spawned gRPC server.
 pub struct GrpcServerHandle {
     thread_handle: std::thread::JoinHandle<()>,
-    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    shutdown_tx: tokio::sync::oneshot::Sender<()>,
 }
 
 impl GrpcServerHandle {
     pub fn shutdown(self) {
-        if let Some(tx) = self.shutdown_tx {
-            let _ = tx.send(());
-        }
+        let _ = self.shutdown_tx.send(());
         if let Err(e) = self.thread_handle.join() {
             log::error!("gRPC server thread panicked: {:?}", e);
         }
     }
 }
 
+/// Returns only once the port is bound and TLS is loaded, so a server that cannot start stops
+/// the process instead of leaving it to decode for nobody.
 pub(crate) fn spawn_grpc_server(
     config: ServerConfig,
     tx_sender: broadcast::Sender<Arc<Transaction>>,
     metrics: Arc<ServerMetrics>,
     filter_registry: Arc<FilterRegistry>,
-) -> GrpcServerHandle {
+) -> anyhow::Result<GrpcServerHandle> {
+    let service = SlipstreamImpl::new(tx_sender, metrics, filter_registry);
+    let router = build_router(&config, service)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let incoming = {
+        // `TcpIncoming::bind` registers the socket with the current reactor.
+        let _guard = runtime.enter();
+        TcpIncoming::bind(config.bind_addr)
+            .with_context(|| format!("cannot bind gRPC address {}", config.bind_addr))?
+            // `serve_with_incoming` ignores the builder's default of no Nagle delay.
+            .with_nodelay(Some(true))
+    };
+    info!("gRPC server listening on {}", config.bind_addr);
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
     let thread_handle = std::thread::Builder::new()
         .name("grpc-server".to_string())
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .expect("Failed to create tokio runtime");
-
-            if let Err(e) = rt.block_on(start_grpc_server(
-                config,
-                tx_sender,
-                metrics,
-                filter_registry,
-                Some(shutdown_rx),
-            )) {
+            if let Err(e) = runtime.block_on(serve(router, incoming, shutdown_rx)) {
                 log::error!("gRPC server error: {}", e);
             }
 
             info!("gRPC server stopped");
         })
-        .expect("Failed to spawn gRPC thread");
+        .context("cannot spawn the gRPC thread")?;
 
-    GrpcServerHandle {
+    Ok(GrpcServerHandle {
         thread_handle,
-        shutdown_tx: Some(shutdown_tx),
-    }
+        shutdown_tx,
+    })
 }
 
 #[cfg(test)]
@@ -411,11 +419,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_account_filter_with_a_malformed_key_is_rejected() {
+        let valid = bs58::encode([7u8; 32]).into_string();
+        for malformed in [
+            "",
+            "not base58!",
+            "abc",
+            &bs58::encode([7u8; 33]).into_string(),
+        ] {
+            for accounts in [
+                vec![malformed.into()],
+                vec![valid.clone(), malformed.into()],
+            ] {
+                let (tx, _rx) = broadcast::channel(100);
+                let registry = FilterRegistry::new();
+                let service =
+                    SlipstreamImpl::new(tx, Arc::new(ServerMetrics::new()), registry.clone());
+                let request = Request::new(StreamTransactionsRequest { accounts });
+
+                let status = service.stream_transactions(request).await.err().unwrap();
+
+                assert_eq!(status.code(), tonic::Code::InvalidArgument, "{malformed:?}");
+                assert!(!registry.admits(std::iter::once(&[7u8; 32][..])));
+            }
+        }
+    }
+
+    #[test]
+    fn a_server_that_cannot_start_is_an_error() {
+        let start = |config| {
+            let (tx, _rx) = broadcast::channel(100);
+            spawn_grpc_server(
+                config,
+                tx,
+                Arc::new(ServerMetrics::new()),
+                FilterRegistry::new(),
+            )
+        };
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_in_use = ServerConfig {
+            bind_addr: taken.local_addr().unwrap(),
+            ..ServerConfig::default()
+        };
+        let no_certificate = ServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            tls_cert_path: Some("/nonexistent/cert.pem".into()),
+            tls_key_path: Some("/nonexistent/key.pem".into()),
+            ..ServerConfig::default()
+        };
+
+        assert!(start(port_in_use).is_err());
+        assert!(start(no_certificate).is_err());
+    }
+
+    #[tokio::test]
     async fn test_service_creation() {
         let (tx, _) = broadcast::channel(100);
         let metrics = Arc::new(ServerMetrics::new());
         let registry = FilterRegistry::new();
         let service = SlipstreamImpl::new(tx, metrics, registry);
         assert!(Arc::strong_count(&service.metrics) >= 1);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_matches_nothing_is_unregistered_when_it_leaves() {
+        let (tx, _rx) = broadcast::channel(100);
+        let registry = FilterRegistry::new();
+        let service = SlipstreamImpl::new(tx, Arc::new(ServerMetrics::new()), registry.clone());
+        let account = [7u8; 32];
+        let request = Request::new(StreamTransactionsRequest {
+            accounts: vec![bs58::encode(account).into_string()],
+        });
+        let stream = service.stream_transactions(request).await.unwrap();
+        let admitted = || registry.admits(std::iter::once(&account[..]));
+        assert!(admitted());
+
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while admitted() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the filter outlived its client");
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_open_subscriptions() {
+        use crate::proto::slipstream_service_client::SlipstreamServiceClient;
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let config = ServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            ..ServerConfig::default()
+        };
+        let (tx, _rx) = broadcast::channel(100);
+        let metrics = Arc::new(ServerMetrics::new());
+        let handle = spawn_grpc_server(config, tx, metrics, FilterRegistry::new()).unwrap();
+
+        let url = format!("http://127.0.0.1:{port}");
+        let mut client = loop {
+            match SlipstreamServiceClient::connect(url.clone()).await {
+                Ok(client) => break client,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        let _stream = client
+            .stream_transactions(StreamTransactionsRequest { accounts: vec![] })
+            .await
+            .unwrap();
+
+        let stopped = tokio::task::spawn_blocking(move || handle.shutdown());
+        tokio::time::timeout(Duration::from_secs(5), stopped)
+            .await
+            .expect("shutdown waited for the client")
+            .unwrap();
     }
 }

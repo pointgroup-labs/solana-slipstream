@@ -3,30 +3,37 @@
 This runbook separates the measured median lever from tail/backlog cleanup. The
 median path is dominated by waiting for enough shred bytes to parse a tx; CPU and
 recv-path tuning mostly affect p99 and overload behavior. Apply Linux-only
-tuning on the production host and measure with the built-in live bench.
+tuning on the production host and measure there.
 
 ## What we already know (measured)
 
-**On the live Jito feed (production box, batch_size=1):**
+**Live Jito feed, a production host, `batch_size=1` (June 2026):**
 
 ```
 recv→emit latency: p50 ~67–85µs   p99 ~210–310µs   (±~20µs run-to-run)
 ```
+
+Later reference numbers (July 2026, AMD EPYC 9474F, with and without core pinning)
+are in [BENCHMARKS.md](../BENCHMARKS.md#production-hardware); their baseline is
+p50 45.5 µs / p99 694 µs.
 
 The pipeline is **complete** — zero loss at every layer (kernel UDP `drops=0`,
 listener `forwarded/received=99.99%`, `worker_drops=0`, FEC `success=100%`).
 recv→emit is stamped at `GrpcEmitter::emit` entry (excludes proto/broadcast); use
 `CallbackEmitter` for true in-process end-to-end.
 
-Three latency hypotheses were tested against the live box and **refuted** — do not
-re-attempt: (1) raising `SO_BUSY_POLL` *regresses* without core isolation (the box
-already busy-polls at `net.core.busy_read=50`; a 250µs per-socket budget made it
-p50 67→89µs, p99 →600–986µs — spinning receivers starve the decode workers, so
+Three latency hypotheses were tested on a live host in June 2026 and **refuted**:
+(1) raising `SO_BUSY_POLL` *regresses* without core isolation (that host already
+busy-polled at `net.core.busy_read=50`; a 250µs per-socket budget made it p50
+67→89µs, p99 →600–986µs — spinning receivers starve the decode workers, so
 busy-poll is a *complement* to dedicated cores, not a standalone lever); (2)
-run-to-completion is not the tail (loopback A/B + review) and loses slot-partitioned
-parallelism; (3) worker-core isolation did not move median latency in matched
-live A/B runs. The split showed roughly 11µs kernel wait, 2µs channel hop, and
-~40µs FEC-set completion wait, so CPU placement is not the median bottleneck.
+run-to-completion is not the tail (loopback A/B, `bench --pcap --rtc`) and loses
+slot-partitioned parallelism; (3) worker-core isolation did not move median latency
+in matched live A/B runs. The split showed roughly 11µs kernel wait, 2µs channel
+hop, and ~40µs FEC-set completion wait, so CPU placement was not the median
+bottleneck. The later runs in BENCHMARKS.md did move the median: pinning workers
+and listeners to cores made *exclusive* with a cpuset took p50 45.5 → 33.0 µs,
+while pinning to unreserved cores improved p50 by 20% but made p99 31% worse.
 
 The only code-side lever that can beat the ~40µs FEC-set byte-arrival wait is
 emitting a transaction before the full set completes. That speculative-prefix path
@@ -37,57 +44,62 @@ versus the completion paths, while recovering extra real txs from partial
 **Loopback (dev) baseline:**
 
 The software pipeline delivers shred→tx in microseconds. On the loopback bench
-(`bench --pcap`, single shared box):
+(`bench --pcap`, a shared dev host):
 
 ```
 recv→emit latency: p50 ~70µs  p90 ~135µs  p99 ~300µs  p99.9 mostly sub-ms
 ```
 
 The p50/p90 are rock-stable. The occasional millisecond p99/p99.9 spike is **host
-scheduler contention**, not the decoder — proven by the fact that the tail tracks
-host load and is absent on idle runs. Everything below targets that tail and the
-real-NIC ingress slice the loopback bench can't see.
+scheduler contention**, not the decoder — the tail tracks host load and is absent
+on idle runs. Everything below targets that tail and the real-NIC ingress slice
+the loopback bench can't see.
 
-Run the bench on the target first to get an un-isolated baseline. On the real
-host, bind the shred port for a true kernel-timestamped (`SO_TIMESTAMPNS`)
-measurement; `--pcap` over loopback is for local dev only:
+Measuring:
 
 ```bash
-solana_slipstream bench --bind 0.0.0.0:20000 --duration 60   # real NIC, accurate
-solana_slipstream bench --pcap /path/shreds.pcap --rate 50000  # loopback (dev)
+# Server, config with batch_size = 1: read latency_p50/p99 on the METRICS line.
+solana_slipstream -c config.toml
+# Kernel-timestamped (SO_TIMESTAMPNS) live bench. It hardcodes batch_size 32, which
+# adds ~100µs at p50 (BENCHMARKS.md#production-hardware): compare runs, not absolutes.
+solana_slipstream bench --bind 0.0.0.0:20000 --duration 60
+# Loopback replay, local dev only (no NIC ingress).
+solana_slipstream bench --pcap /path/shreds.pcap --rate 50000
 ```
-
----
 
 ## Tier 0 — Reboot-free first, and the validator caveat
 
-**This box also runs an `agave-validator` (pid 1541) beside the arb bot.** So
-"core isolation for slipstream" is a *capacity tradeoff* against the validator, not
-free headroom — and runtime cpuset/RT changes on a live validator carry their own
-risk. Most of the scheduler-contention win needs no reboot:
+**If the host also runs a validator**, core isolation for slipstream is a
+*capacity tradeoff* against the validator, not free headroom — and runtime
+cpuset/RT changes on a live validator carry their own risk. Most of the
+scheduler-contention win needs no reboot:
 
-- **`chrt -f 1` (SCHED_FIFO prio 1)** — slipstream preempts normal (`SCHED_OTHER`)
-  tasks so a landed shred is serviced immediately, but yields to the validator's
-  higher-priority RT threads. Safe *only with busy-poll off* (threads block/yield,
-  can't monopolize a core). Measured: p99 238→207µs, p50 85→77µs — modest,
-  reversible. Make permanent via systemd `CPUSchedulingPolicy=fifo`,
-  `CPUSchedulingPriority=1`.
+- **`SLIPSTREAM_RT_PRIORITY=1`** — puts the listener and decoder worker threads on
+  `SCHED_FIFO` at that priority (needs `CAP_SYS_NICE` or `RLIMIT_RTPRIO`; on failure
+  it logs a warning and continues at normal priority). They preempt normal
+  (`SCHED_OTHER`) tasks, so a landed shred is serviced immediately, but yield to a
+  validator's higher-priority RT threads. Safe *only with busy-poll off* (the
+  threads block, so they can't monopolize a core). Prefer it to `chrt -f 1` or
+  systemd's `CPUSchedulingPolicy=`, which make every thread of the process
+  real-time, async runtime threads included. Measured
+  with `chrt -f 1`: p99 238→207µs, p50 85→77µs. With pinned exclusive cores,
+  `SLIPSTREAM_RT_PRIORITY=1` cut p99 304→235µs (BENCHMARKS.md).
 - **cgroup `cpuset`** — confine other tasks to a core subset, reserve the rest for
   slipstream. Captures most of the p99 win, runtime + reversible, but squeezes the
   validator — measure its effect before keeping it.
 
 Only `nohz_full`/`isolcpus`/`rcu_nocbs` (Tier 1) need a reboot; they add the
-last-mile timer-tick jitter on top of what `chrt`/`cpuset` already remove.
+last-mile timer-tick jitter on top of what RT priority and `cpuset` already remove.
 
 ## Tier 1 — Core isolation (tail/backlog tool)
 
-Use this only for p99/backlog control. Matched live A/B did not show a reliable
-median win because the median is gated by FEC-set byte arrival, not worker CPU.
+Mainly a p99/backlog lever: the median is gated by FEC-set byte arrival, not
+worker CPU (see the measurements above for when pinning did move it).
 
 ### Kernel command line
 
 Reserve cores for the receiver + decoder workers so the scheduler never preempts
-them. For an 8-core box reserving cores 2–5:
+them. For an 8-core host reserving cores 2–5:
 
 ```
 isolcpus=2-5 nohz_full=2-5 rcu_nocbs=2-5 irqaffinity=0-1
@@ -106,34 +118,42 @@ cat /sys/devices/system/cpu/isolated      # → 2-5
 cat /proc/cmdline
 ```
 
-### Pin the decoder workers
+### Pin the decoder workers and listeners
 
-The code already pins workers (`pin_worker_to_core`, `decoder/src/parallel.rs`),
-but by default to cores `0..num_workers`. Point those at the isolated set. Two
-options:
+Decoder workers are pinned by default: worker `i` → core `i`. Point them at the
+isolated set:
 
-- Launch under `taskset`/`cset` so the whole process only sees isolated cores, or
-- Change `pin_worker_to_core(worker_id)` to map `worker_id → isolated_core[worker_id]`
-  (e.g. `2 + worker_id`).
+```bash
+SLIPSTREAM_WORKER_CORES=2,3,4,5    # worker i → the i-th listed core, round-robin past the end
+```
 
-Pin the **listener** receiver threads to the isolated set too, via
-`SLIPSTREAM_LISTENER_CORES=6,7` (thread `i` → the `i`-th listed core,
-round-robin past the end). Pair each listener core with the core(s) of the
-workers it feeds so recv and decode share a hot core. Unset ⇒ unpinned, the
+Do not rely on `taskset`/`cset` alone: each worker re-pins itself at startup, which
+overrides a `taskset` mask and fails under a cpuset that excludes core `i` (the
+worker then logs a warning and runs unpinned).
+
+`SLIPSTREAM_WORKER_SPIN_US=50` makes a worker poll its queue that long before parking. A parked
+worker costs about 1 µs to wake (1.1 µs against 0.15 µs measured on Zen 5). Use it only when the
+worker cores are reserved: the core stays busy between packets, which also slows whatever runs on
+its SMT sibling.
+
+Pin the **listener** receiver threads to the isolated set too, e.g.
+`SLIPSTREAM_LISTENER_CORES=6,7`. Threads are dealt across the list round-robin in
+spawn order, process-wide: every source's threads share one counter, so cores
+fill evenly however many threads each source has. Pair each listener core with the cores of
+the workers it feeds so recv and decode share a hot core. Unset ⇒ unpinned, the
 default — leave it unset off the isolated-core path.
 
 ### Verify isolation worked
 
 ```bash
 # Per-core scheduling latency under load — isolated cores should be flat.
-taskset -c 2 solana_slipstream bench --bind 0.0.0.0:20000 --duration 60
+SLIPSTREAM_WORKER_CORES=2,3,4,5 SLIPSTREAM_LISTENER_CORES=2,3 \
+  solana_slipstream bench --bind 0.0.0.0:20000 --duration 60
 ```
 
-Expectation: p99/p99.9 collapse toward p50 (~70µs) once the scheduler stops
-preempting. If they don't, isolation isn't taking effect — recheck `/proc/cmdline`
-and that nothing else (cron, kworker) is scheduled on 2–5 (`ps -eLo psr,comm | sort`).
-
----
+Expectation: p99/p99.9 collapse toward p50 once the scheduler stops preempting.
+If they don't, isolation isn't taking effect — recheck `/proc/cmdline` and that
+nothing else (cron, kworker) is scheduled on 2–5 (`ps -eLo psr,comm | sort`).
 
 ## Tier 2 — NIC + IRQ alignment
 
@@ -171,76 +191,57 @@ With Tier 1 + 2, the standard `recvmmsg` path should give you a clean real-NIC
 tail number. **Measure here before reaching for AF_XDP** — it removes socket-stack
 wait, not the FEC-set byte-arrival wait that dominates median latency.
 
----
-
 ## Tier 3 — AF_XDP ingest (removes kernel-stack jitter)
 
-AF_XDP delivers frames to userspace with near-zero copy, bypassing the kernel UDP
-stack (softirq → socket buffer → `recvmmsg` copy). Treat it as a p99/backlog lever:
-it can remove kernel socket wait, but it cannot deliver a tx before the required
-shred bytes arrive.
+AF_XDP delivers frames to userspace without the kernel UDP stack (softirq →
+socket buffer → `recvmmsg` copy). Treat it as a p99/backlog lever: it can remove
+kernel socket wait, but it cannot deliver a tx before the required shred bytes
+arrive.
 
-The socket binds with `XDP_BIND_NEED_WAKEUP`, and the idle path blocks in
-`poll()` on the XSK fd (10ms cap) instead of spin-sleeping — the driver wakes a
-blocked `poll()` as soon as a frame lands, so idling costs no added latency.
-
-> **⚠️ RUNTIME UNVERIFIED.** `ingest/src/afxdp.rs` is compile- and clippy-clean on
-> Linux under `--features afxdp` (verified on real Linux; a Codex review also
-> fixed a drop-order use-after-free and a partial-start thread leak). It has **not
-> been run against a real XDP-capable NIC** — no such hardware exists in CI or a
-> container, so the live RX path, including the NEED_WAKEUP + `poll()` wakeup
-> path, is unexercised. Validate it on the target before relying on it.
+Build the server with `--features afxdp` (Linux only) and pass `--afxdp-iface`, or
+embed `AfXdpReceiver` + `AfXdpConfig` from the `solana-slipstream-ingest` crate, documented in
+[ingest/README.md](../ingest/README.md#af_xdp). CI builds the feature but cannot run
+it; the code comments in `ingest/src/afxdp.rs` record its runs on mlx5 NICs.
 
 ### Prerequisites
 
-- Kernel ≥ 5.4 (5.11+ recommended), `CONFIG_XDP_SOCKETS=y`.
-- XDP-capable NIC + driver with zero-copy support (ice, i40e, mlx5, …); falls
-  back to SKB/copy mode otherwise (still faster than the UDP stack).
-- `CAP_NET_RAW` + `CAP_BPF` (or root). Out-of-band XDP program attach:
-  `ip link set dev <iface> xdp obj <prog>.o` — `xdpilone` deliberately stays
-  libbpf-free and does not own program loading.
+- Kernel ≥ 5.4 (`XDP_BIND_NEED_WAKEUP`), `CONFIG_XDP_SOCKETS=y`.
+- A NIC driver with native XDP and AF_XDP zero-copy (the attach error suggests
+  mlx5, ice, i40e, bnxt_en, ena). There is no fallback: the program attaches in
+  driver mode only, and the sockets refuse copy mode unless
+  `SLIPSTREAM_AFXDP_ALLOW_COPY` is set.
+- Root: the receiver loads and attaches a BPF program and opens AF_XDP sockets.
+- RSS steering of the shred port onto the bound queues (`ethtool -N`). On a bond,
+  run one receiver per member device.
 
-### Build and run
+### How it works
 
-The `afxdp` feature is off by default (keeps the default build XDP-free):
+- `AfXdpReceiver::new` attaches the XDP program embedded in the crate
+  (`bpf/prebuilt/xdp_shred_redirect`) in-process with `aya`. `ip`/`bpftool` cannot
+  load it: libbpf 1.0+ rejects the legacy `maps` section that `aya-ebpf` emits.
+  Dropping the receiver detaches it; if that fails, the log names the manual
+  command, `ip link set dev <iface> xdp off`.
+- It binds one XSK socket per queue in `AfXdpConfig::queues`, each read by a
+  thread pinned to the core with the queue's number, and diverts the UDP ports in
+  `divert_ports` only after every queue is bound. Until a port is set the program
+  passes every frame.
+- Each reader drains its RX ring, stamps a wall-clock `arrival_ns` once per drained
+  batch, copies each frame out of the UMEM into `Bytes` (so the frame returns to
+  the fill ring at once), and routes to the decoder workers by slot, like the UDP
+  listener. The UDP path stamps in the kernel (`SO_TIMESTAMPNS`), so the two
+  paths' recv→emit numbers are not directly comparable.
+- When the RX ring is empty the reader spins for `SLIPSTREAM_AFXDP_SPIN_US`
+  (default 50µs, matching `net.core.busy_read=50`), then blocks in `poll()` on the
+  XSK fd (10ms cap); the socket is bound with `XDP_BIND_NEED_WAKEUP`, so the
+  driver wakes it when a frame lands. Without the spin, AF_XDP lost 2 of 3 rounds
+  against busy-polled UDP sockets. `SLIPSTREAM_AFXDP_SPIN_US=0` blocks at once.
+- `AfXdpReceiver::stats()` reports per queue `redirected` (the program's counter),
+  `drained` and `unparseable`. `redirected` climbing while `drained` does not is a
+  stalled UMEM; `unparseable` equal to `drained` means the program and the reader
+  disagree about which frames are ours.
 
-```bash
-cargo build --release --features afxdp
-sudo ./target/release/solana_slipstream \
-    --afxdp-iface <iface> --afxdp-queues 4 ...
-```
-
-### Implementation
-
-The receiver lives in **`ingest/src/afxdp.rs`** (Linux + `afxdp` feature,
-~390 lines). It uses [`xdpilone`](https://crates.io/crates/xdpilone) 1.3.0 — a
-pure-Rust XSK binding (libc + spin only, no libbpf/libxdp). One XSK socket per
-RX queue, each on a core-pinned thread; each drains its RX ring, stamps a wall-
-clock `arrival_ns`, and routes straight to decoder workers via
-`route_to_workers`. Slot partitioning holds because RSS steers a slot's packets
-to a single queue.
-
-Read the source for the real API usage — it is the reference, not a paraphrase
-of it. The module is defined in the ingest crate (gated
-`#[cfg(all(target_os = "linux", feature = "afxdp"))]` in `ingest/src/lib.rs`);
-`server/src/main.rs` re-exports it for the binary.
-
-### Notes on the AF_XDP path
-
-- **Run-to-completion option.** The shipped path keeps the worker-channel routing
-  for symmetry with the existing path. For the absolute lowest latency, replace
-  `route_to_workers` with an inline `ShredDecoder` + `CallbackEmitter` owned by
-  the RX thread (one decoder per queue) — recv→decode→emit on one core, no
-  handoff. Our A/B showed the handoff isn't the bottleneck *on loopback*, but on
-  a real NIC with isolated cores the inline path also removes the channel entirely.
-- **Eliminate the copy.** The current path copies each frame out of the UMEM so
-  the frame can return to the fill ring immediately. Wrapping the UMEM frame in a
-  ref-counted `Bytes` (returning it to the fill ring on drop) removes the copy —
-  do this only after the basic path works.
-- **Measure with the same harness.** `bench --bind` percentile reporting works
-  identically over AF_XDP; read `recv→emit`.
-
----
+The XSK binding is [`xdpilone`](https://crates.io/crates/xdpilone) 1.3.0 and the
+loader is `aya` — both pure Rust, no libbpf/libxdp.
 
 ## Order of operations
 
@@ -249,7 +250,7 @@ of it. The module is defined in the ingest crate (gated
    completion-only baseline if you suspect a feed-specific regression.
 1. Add/race faster shred sources if byte-arrival wait still dominates.
 2. Tier 0/Tier 1/Tier 2 for p99/backlog cleanup, measured on real NIC via `recvmmsg`.
-3. Only if tail/backlog still needs lower: Tier 3 (AF_XDP), measured against the same bench.
+3. Only if tail/backlog still needs lower: Tier 3 (AF_XDP).
 
-Do **not** expect AF_XDP or core isolation to beat the median FEC-set completion
-wait. For median delivery, emit before completion or receive the missing bytes earlier.
+Do **not** expect AF_XDP to beat the median FEC-set completion wait. For median
+delivery, emit before completion or receive the missing bytes earlier.

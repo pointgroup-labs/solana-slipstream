@@ -1,7 +1,10 @@
 [package]
 name = "solana-slipstream-ingest"
 version = "0.3.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Reusable Solana shred ingest listeners for slipstream decoder workers"
 
 [lib]

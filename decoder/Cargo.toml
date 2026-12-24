@@ -1,7 +1,10 @@
 [package]
 name = "solana-slipstream-decoder"
 version = "0.3.1"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Solana shred decoder, FEC reconstruction, and parallel decoding pipeline"
 
 [lib]
@@ -28,8 +31,8 @@ tokio = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }
 
-# Pcap is dev-only — the differential test (tests/wire_compat.rs) reads
-# tmp/shreds*.pcap to validate that swapping Reed-Solomon backends doesn't
-# silently corrupt recovered shreds. Production never reads pcap files.
+# Pcap is dev-only — the differential test (tests/wire_compat.rs) also reads
+# optional local captures (tmp/shreds*.pcap) to check Reed-Solomon parity on
+# more than the committed fixtures. Production never reads pcap files.
 [dev-dependencies]
 pcap = { workspace = true }
