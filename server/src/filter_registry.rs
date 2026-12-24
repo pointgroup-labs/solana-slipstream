@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use ahash::AHashSet;
 use arc_swap::ArcSwap;
 
 #[derive(Debug)]
@@ -25,14 +26,14 @@ pub enum UnionFilter {
     All,
     /// Every subscriber has an explicit account filter; union of the sets.
     /// An empty `Set` (no subscribers) drops every tx.
-    Set(HashSet<[u8; 32]>),
+    Set(AHashSet<[u8; 32]>),
 }
 
 impl Default for UnionFilter {
     /// Empty registry → no subscribers → drop everything. Building protos
     /// for txs no one reads is wasted N atomic refcount ops.
     fn default() -> Self {
-        UnionFilter::Set(HashSet::new())
+        UnionFilter::Set(AHashSet::new())
     }
 }
 
@@ -68,14 +69,14 @@ pub enum RaceScope {
     /// Only transactions touching one of these keys. An **empty** set admits
     /// nothing — with no configured accounts there is nothing both arms were
     /// offered, so nothing is raced.
-    Set(HashSet<[u8; 32]>),
+    Set(AHashSet<[u8; 32]>),
 }
 
 impl Default for RaceScope {
     /// No scope installed yet ⇒ race nothing. Matches the pre-feature behaviour
     /// for any consumer that never calls a `set_race_scope*`.
     fn default() -> Self {
-        RaceScope::Set(HashSet::new())
+        RaceScope::Set(AHashSet::new())
     }
 }
 
@@ -135,14 +136,15 @@ impl FilterRegistry {
         // Empty registry collapses to `Set(empty)` — drops everything. That's
         // the right behaviour: with no subscribers, broadcast is wasted work.
         if st.subs.is_empty() {
-            self.union.store(Arc::new(UnionFilter::Set(HashSet::new())));
+            self.union
+                .store(Arc::new(UnionFilter::Set(AHashSet::new())));
             return;
         }
         if st.subs.values().any(|v| v.is_none()) {
             self.union.store(Arc::new(UnionFilter::All));
             return;
         }
-        let mut union: HashSet<[u8; 32]> = HashSet::new();
+        let mut union = AHashSet::new();
         for entry in st.subs.values().flatten() {
             for key in entry.iter() {
                 union.insert(*key);
@@ -162,7 +164,8 @@ impl FilterRegistry {
     ///
     /// [`ResolvedAccounts::race_scope`]: crate::config::ResolvedAccounts::race_scope
     pub fn set_race_scope(&self, accounts: HashSet<[u8; 32]>) {
-        self.race_scope.store(Arc::new(RaceScope::Set(accounts)));
+        self.race_scope
+            .store(Arc::new(RaceScope::Set(accounts.into_iter().collect())));
     }
 
     /// Widen the race scope to every transaction. Called from `main` when the

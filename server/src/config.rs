@@ -208,6 +208,15 @@ impl Config {
 
     pub fn validate(&self) -> anyhow::Result<()> {
         self.decoder.validate()?;
+        anyhow::ensure!(
+            self.server.broadcast_buffer_size > 0,
+            "server.broadcast_buffer_size must be > 0"
+        );
+        anyhow::ensure!(
+            self.server.tls_cert_path.is_some() == self.server.tls_key_path.is_some(),
+            "server.tls_cert_path and server.tls_key_path must be set together: with only one the \
+             server would run in plaintext"
+        );
         // Validated here so a malformed account key or `[[tx_ready_sources]]`
         // entry fails startup instead of being dropped or surfacing on first
         // connect.
@@ -1244,5 +1253,21 @@ mod tests {
         }
         c.decoder.slot_lookback = 1;
         assert_eq!(c.race_slot_retention(), 64, "and never below the floor");
+    }
+
+    #[test]
+    fn half_a_tls_identity_is_refused_instead_of_serving_plaintext() {
+        let mut config = Config::default();
+        config.server.tls_cert_path = Some("cert.pem".to_string());
+        assert!(config.validate().is_err());
+        config.server.tls_key_path = Some("key.pem".to_string());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn a_zero_broadcast_buffer_is_refused() {
+        let mut config = Config::default();
+        config.server.broadcast_buffer_size = 0;
+        assert!(config.validate().is_err());
     }
 }

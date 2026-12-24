@@ -25,8 +25,9 @@
 //! out of its way:
 //!
 //! - The receive path only does a `Bytes` refcount bump and a non-blocking
-//!   `try_send`. It never syscalls, never allocates, and never blocks — a full
-//!   queue drops and is counted.
+//!   `try_send`, after its packets are with the decoders. It never allocates and
+//!   never blocks — a full queue drops and is counted — but waking an idle
+//!   sender thread costs it one futex syscall.
 //! - Sending happens on one dedicated thread, batched through `sendmmsg`, so
 //!   ~4k packets/s cost ~130 syscalls/s per destination rather than 4k. Extra
 //!   destinations cost the sender thread only; the receive path is unchanged
@@ -56,6 +57,7 @@ use std::{
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use log::{info, warn};
+use solana_slipstream_decoder::affinity;
 
 /// Datagrams larger than this are not shreds — a gateway batch packet runs
 /// 20-60KB — and a validator's TVU would only discard them.
@@ -218,9 +220,8 @@ impl ShredRetransmitter {
         Ok(this)
     }
 
-    /// Offer one already-deduplicated datagram. Never blocks and never
-    /// syscalls: the caller is a receive thread whose latency is the point of
-    /// this crate.
+    /// Offer one already-deduplicated datagram. Never blocks, but may wake the
+    /// sender thread, so call it once the packet is on its way to a decoder.
     #[inline]
     pub fn offer(&self, packet: &Bytes) {
         if packet.len() > MAX_SHRED_DATAGRAM {
@@ -255,37 +256,12 @@ impl ShredRetransmitter {
 ///
 /// Priority is intentionally left alone. The listeners and decode workers may be
 /// SCHED_FIFO; a mirror that could preempt them would defeat its own purpose.
-#[cfg(target_os = "linux")]
 fn pin_retransmit_thread() {
-    let Ok(spec) = std::env::var("SLIPSTREAM_RETRANSMIT_CORES") else {
-        return;
-    };
-    let cores: Vec<usize> = spec
-        .split(',')
-        .filter_map(|t| t.trim().parse().ok())
-        .collect();
-    if cores.is_empty() {
-        return;
-    }
-    let mut cpuset: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::CPU_ZERO(&mut cpuset);
-        for c in &cores {
-            libc::CPU_SET(*c, &mut cpuset);
-        }
-    }
-    // pid 0 = calling thread on Linux.
-    let rc = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &cpuset) };
-    if rc != 0 {
-        warn!(
-            "retransmit: sched_setaffinity({cores:?}) failed ({}), running unpinned",
-            io::Error::last_os_error()
-        );
-    }
+    affinity::pin_current_thread(
+        "retransmit",
+        &affinity::cores_from_env("SLIPSTREAM_RETRANSMIT_CORES"),
+    );
 }
-
-#[cfg(not(target_os = "linux"))]
-fn pin_retransmit_thread() {}
 
 fn sender_loop(
     sockets: Vec<UdpSocket>,

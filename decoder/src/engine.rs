@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ahash::{AHashMap, AHashSet};
 use bytes::{Bytes, BytesMut};
-use log::{debug, info, trace};
+use log::{debug, info, trace, warn};
 use solana_sdk::clock::Slot;
 
 use super::types::{DecodePath, DecodeResult, DecodedTransaction, RawDecodeResult, ShredPos};
@@ -96,10 +96,18 @@ const FEC_SETS_PER_SLOT: usize = 80;
 /// inner shred map so it doesn't rehash as shreds accumulate.
 const SHREDS_PER_SLOT: usize = 128;
 
-// Solana produces ~2.5 slots/sec, so 1000 slots ≈ 400s of gap. Prevents a single
-// malicious packet from disabling the decoder by setting highest_slot_seen to
-// a wildly high value.
+/// Two FEC sets: what one filled hole usually releases.
+const MAX_PREPARED_SHREDS: usize = 64;
+
+/// A slot further than this from `highest_slot_seen` is refused, so one bogus packet cannot move
+/// the retention window off the live chain.
 const MAX_SLOT_JUMP: Slot = 1000;
+
+/// Consecutive refused shreds, agreeing with each other to within `MAX_SLOT_JUMP`, that move the
+/// window to where they are. Without it a feed gap longer than `MAX_SLOT_JUMP` (~200 s at 200 ms
+/// slots) refuses every later data shred and evicts nothing for the life of the process. Any
+/// shred inside the window restarts the count, so stray packets cannot add up beside a live feed.
+const REANCHOR_SHREDS: u32 = 32;
 
 // Real Solana slots carry at most ~32K data shreds (MAX_DATA_SHREDS_PER_SLOT =
 // 2^15) plus coding; 100_000 is a ~3x-margin ceiling. A larger `index` is
@@ -376,6 +384,7 @@ impl PrefixParser {
             let chunk: Bytes = self.buffer.split_to(consumed).freeze();
             let (mut run, mut first) = (0, 0);
             let positions = track_starts && self.exact;
+            out.reserve_exact(self.pending.len());
             for (tx_start, tx_end, spans) in self.pending.drain(..) {
                 out.push(DecodedTransaction {
                     data: chunk.slice(tx_start..tx_end),
@@ -660,6 +669,9 @@ impl Default for SlotData {
 pub struct ShredDecoder {
     slots: AHashMap<Slot, SlotData>,
     highest_slot_seen: Slot,
+    /// Latest refused far slot and the length of its run — see [`REANCHOR_SHREDS`].
+    far_slot: Slot,
+    far_run: u32,
     /// Lowest slot currently tracked — used to skip cleanup when unnecessary.
     min_slot_tracked: Slot,
     decoded_slots: AHashSet<Slot>,
@@ -728,6 +740,9 @@ pub struct ShredDecoder {
     /// cross-FEC join, full-slot) skips these, so a speculatively-emitted tx is never
     /// re-emitted no matter which path later decodes the set. Evicted with the slot.
     emitted_sigs: AHashMap<Slot, AHashSet<Bytes>>,
+    /// What the slot walk found, awaiting its place in `emitted_sigs`: hashing it in there first
+    /// would hold those very transactions back. `settle_walked` runs before anything can ask.
+    walked_sigs: Vec<(Slot, Vec<Bytes>)>,
     /// Signatures hole resync delivered, per slot (`drain_resync`). Kept apart from
     /// `emitted_sigs` on purpose: the ordered paths must still deliver these.
     resync_emitted: AHashMap<Slot, AHashSet<Bytes>>,
@@ -782,6 +797,8 @@ impl ShredDecoder {
         Self {
             slots: AHashMap::with_capacity(slot_capacity),
             highest_slot_seen: 0,
+            far_slot: 0,
+            far_run: 0,
             min_slot_tracked: Slot::MAX,
             decoded_slots: AHashSet::with_capacity(slot_capacity),
             walked_whole: AHashSet::with_capacity(slot_capacity),
@@ -807,6 +824,7 @@ impl ShredDecoder {
             slot_prefix_emitted: AHashMap::with_capacity(slot_capacity),
             prefix_retry_slots: AHashSet::with_capacity(slot_capacity),
             emitted_sigs: AHashMap::with_capacity(slot_capacity),
+            walked_sigs: Vec::new(),
             resync_emitted: AHashMap::new(),
             slot_decode_stats: AHashMap::with_capacity(slot_capacity),
             slot_fec_sets_seen: AHashMap::with_capacity(slot_capacity),
@@ -1137,43 +1155,7 @@ impl ShredDecoder {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        let arrivals = vec![arrival_ns; packets.len()];
-        self.process_packets_inner(packets, &arrivals, true, ShredStorage::DefensiveCopy, true);
-
-        // batch_results are already fully decoded by process_packets_inner.
-        let mut results = std::mem::take(&mut self.batch_results);
-
-        // Swap out, iterate, swap back — `mem::take` alone would replace the
-        // field with a zero-capacity default and force a reallocation every batch.
-        let mut completed_fec = std::mem::take(&mut self.completed_fec_sets);
-        if !self.disable_fec_set_path {
-            for fec_id in &completed_fec {
-                self.try_decode_fec_set(*fec_id, &mut results, arrival_ns);
-            }
-        }
-        completed_fec.clear();
-        self.completed_fec_sets = completed_fec;
-
-        let mut updated = std::mem::take(&mut self.updated_slots);
-        for slot in &updated {
-            // Skip full-slot decode if FEC-set-level already emitted for this slot.
-            if self.fec_decoded_slots.contains(slot) {
-                continue;
-            }
-            if let Some(result) = self.try_decode_slot(*slot, arrival_ns) {
-                results.push(result);
-            }
-        }
-        updated.clear();
-        self.updated_slots = updated;
-
-        // Throttle cleanup — only run every N batches.
-        self.batch_count += 1;
-        if self.batch_count.is_multiple_of(self.cleanup_batch_interval) {
-            self.cleanup_old_slots();
-        }
-
-        results
+        self.process_packets_arrival(packets, arrival_ns)
     }
 
     /// Like [`process_packets`](Self::process_packets) but with a caller-supplied
@@ -1262,41 +1244,83 @@ impl ShredDecoder {
         storage: ShredStorage,
         detect_batches: bool,
     ) -> Vec<DecodeResult> {
-        self.process_packets_inner(packets, arrivals, true, storage, detect_batches);
+        let mut results = Vec::new();
+        self.process_into(packets, arrivals, storage, detect_batches, &mut |result| {
+            results.push(result);
+        });
+        results
+    }
 
-        // Recovery-/slot-completed sets decode after the packet loop; stamp them
-        // with the latest arrival in this batch (≈ when the set became decodable).
+    /// The `process_*_arrival_multi` family for a caller that can act on each result as it is
+    /// decoded. Returning them together holds the first packet's transactions behind the rest of
+    /// the batch, every Reed-Solomon recovery it triggers (tens of µs each) and slot cleanup.
+    ///
+    /// `compact`: ingest already copied each packet into a right-sized `Bytes`. `shred_only`: the
+    /// source never sends gateway batches.
+    pub(crate) fn process_streaming(
+        &mut self,
+        packets: &[Bytes],
+        arrivals: &[u64],
+        compact: bool,
+        shred_only: bool,
+        emit: &mut dyn FnMut(DecodeResult),
+    ) {
+        let storage = if compact {
+            ShredStorage::AlreadyCompact
+        } else {
+            ShredStorage::DefensiveCopy
+        };
+        self.process_into(packets, arrivals, storage, !shred_only, emit);
+    }
+
+    fn process_into(
+        &mut self,
+        packets: &[Bytes],
+        arrivals: &[u64],
+        storage: ShredStorage,
+        detect_batches: bool,
+        emit: &mut dyn FnMut(DecodeResult),
+    ) {
+        self.process_packets_inner(packets, arrivals, true, storage, detect_batches, emit);
+
         let batch_arrival = arrivals.iter().copied().max().unwrap_or(0);
-
-        let mut results = std::mem::take(&mut self.batch_results);
-
-        let mut completed_fec = std::mem::take(&mut self.completed_fec_sets);
-        if !self.disable_fec_set_path {
-            for fec_id in &completed_fec {
-                self.try_decode_fec_set(*fec_id, &mut results, batch_arrival);
-            }
-        }
-        completed_fec.clear();
-        self.completed_fec_sets = completed_fec;
-
         let mut updated = std::mem::take(&mut self.updated_slots);
-        for slot in &updated {
-            if self.fec_decoded_slots.contains(slot) {
+        for slot in updated.drain() {
+            // Skip full-slot decode if FEC-set-level already emitted for this slot.
+            if self.fec_decoded_slots.contains(&slot) {
                 continue;
             }
-            if let Some(result) = self.try_decode_slot(*slot, batch_arrival) {
-                results.push(result);
+            if let Some(result) = self.try_decode_slot(slot, batch_arrival) {
+                emit(result);
             }
         }
-        updated.clear();
         self.updated_slots = updated;
+        self.cleanup_on_interval();
+    }
 
+    fn cleanup_on_interval(&mut self) {
         self.batch_count += 1;
         if self.batch_count.is_multiple_of(self.cleanup_batch_interval) {
             self.cleanup_old_slots();
         }
+    }
 
-        results
+    /// Decode every set in `completed_fec_sets` and hand all pending results to `emit`.
+    fn flush_completed(&mut self, arrival_ns: u64, emit: &mut dyn FnMut(DecodeResult)) {
+        let mut results = std::mem::take(&mut self.batch_results);
+        // Before the sets decode: a set not ending on a chunk boundary is re-parsed whole (p90
+        // 4 µs), which what the prefix walk already found need not wait for.
+        results.drain(..).for_each(&mut *emit);
+        self.settle_walked();
+        let mut completed = std::mem::take(&mut self.completed_fec_sets);
+        for fec_id in completed.drain(..) {
+            if !self.disable_fec_set_path {
+                self.try_decode_fec_set(fec_id, &mut results, arrival_ns);
+            }
+        }
+        self.completed_fec_sets = completed;
+        results.drain(..).for_each(emit);
+        self.batch_results = results;
     }
 
     /// Process a batch of raw shred packets, returning raw entry bytes.
@@ -1314,7 +1338,16 @@ impl ShredDecoder {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         let arrivals = vec![arrival_ns; packets.len()];
-        self.process_packets_inner(packets, &arrivals, false, ShredStorage::DefensiveCopy, true);
+        self.process_packets_inner(
+            packets,
+            &arrivals,
+            false,
+            ShredStorage::DefensiveCopy,
+            true,
+            &mut |_| {},
+        );
+        // A gateway batch has no raw-entry form; left here it would pile up unread.
+        self.batch_results.clear();
 
         let mut updated = std::mem::take(&mut self.updated_slots);
         let mut results = Vec::new();
@@ -1326,11 +1359,7 @@ impl ShredDecoder {
         updated.clear();
         self.updated_slots = updated;
 
-        self.batch_count += 1;
-        if self.batch_count.is_multiple_of(self.cleanup_batch_interval) {
-            self.cleanup_old_slots();
-        }
-
+        self.cleanup_on_interval();
         results
     }
 
@@ -1344,6 +1373,7 @@ impl ShredDecoder {
         decode_inline: bool,
         storage: ShredStorage,
         detect_batches: bool,
+        emit: &mut dyn FnMut(DecodeResult),
     ) {
         // arrivals[i] pairs with packets[i]; a short arrivals slice would silently
         // truncate the zip below and drop the tail packets.
@@ -1354,7 +1384,7 @@ impl ShredDecoder {
         self.updated_fec_sets.clear();
         self.completed_fec_sets.clear();
 
-        let mut inline_results = Vec::new();
+        let speculate = decode_inline && !self.disable_fec_set_path && !self.disable_speculative;
 
         for (packet_data, &arrival) in packets.iter().zip(arrivals) {
             self.metrics.packets_received += 1;
@@ -1364,8 +1394,10 @@ impl ShredDecoder {
                 if let Some(result) =
                     batch::parse_batch(packet_data, &mut self.batch_metrics, arrival)
                 {
-                    self.record_decode_result(result.slot, result.transactions.len());
-                    self.batch_results.push(result);
+                    self.push_gateway_batch(result);
+                }
+                if decode_inline {
+                    self.flush_completed(arrival, emit);
                 }
                 continue;
             }
@@ -1374,37 +1406,32 @@ impl ShredDecoder {
                 ParseResult::Data(shred_info) => {
                     let slot = shred_info.slot;
                     let index = shred_info.index;
-                    let spec_fec =
-                        if decode_inline && !self.disable_fec_set_path && !self.disable_speculative
-                        {
-                            Some(FecSetId {
-                                slot,
-                                fec_set_index: shred_info.fec_set_index,
-                            })
-                        } else {
-                            None
-                        };
+                    let fec_id = FecSetId {
+                        slot,
+                        fec_set_index: shred_info.fec_set_index,
+                    };
                     // A refcount, not a copy; taken before the store moves the shred.
                     let resync_shred = match &self.resync {
-                        Some(shadow) if spec_fec.is_some() && shadow.live() => {
+                        Some(shadow) if speculate && shadow.live() => {
                             Some((shred_info.payload.clone(), shred_info.batch_end))
                         }
                         _ => None,
                     };
                     let stored = self.process_data_shred_inner(shred_info, arrival);
-                    if let Some(fec_id) = spec_fec {
-                        inline_results.clear();
+                    // Only a newly stored shred can extend a prefix here; what recovery stores is
+                    // walked through `prefix_retry_slots`.
+                    if stored && speculate {
+                        let mut results = std::mem::take(&mut self.batch_results);
                         let prev_slot_prefix_len = self
                             .slot_prefix_emitted
                             .get(&slot)
-                            .map(|progress| progress.shreds)
-                            .unwrap_or(0);
+                            .map_or(0, |progress| progress.shreds);
                         let slot_prefix_len = if index == prev_slot_prefix_len {
                             self.try_slot_prefix_emit(
                                 slot,
                                 prev_slot_prefix_len,
                                 arrival,
-                                &mut inline_results,
+                                &mut results,
                             )
                         } else {
                             prev_slot_prefix_len
@@ -1413,24 +1440,23 @@ impl ShredDecoder {
                             let prev_fec_prefix_len = self
                                 .speculative_emitted
                                 .get(&fec_id)
-                                .map(|progress| progress.shreds)
-                                .unwrap_or(0);
+                                .map_or(0, |progress| progress.shreds);
                             if fec_id
                                 .fec_set_index
                                 .checked_add(prev_fec_prefix_len)
                                 .is_some_and(|next_index| index == next_index)
                             {
+                                self.settle_walked();
                                 self.try_speculative_emit(
                                     fec_id,
                                     prev_fec_prefix_len,
                                     arrival,
-                                    &mut inline_results,
+                                    &mut results,
                                 );
                             }
                         }
-                        self.batch_results.append(&mut inline_results);
-                        if stored
-                            && let Some((payload, batch_end)) = resync_shred
+                        self.batch_results = results;
+                        if let Some((payload, batch_end)) = resync_shred
                             && self.resync_index_fits(index)
                         {
                             self.offer_resync(Event::Shred {
@@ -1460,17 +1486,12 @@ impl ShredDecoder {
                 }
             };
 
-            // Emit FEC sets this packet completed before the rest of the batch
-            // parses. Only directly-complete sets (all data shreds present) reach
-            // `completed_fec_sets` mid-loop — recovery runs at batch-end — so
-            // assembly succeeds and decode call-order (cross-FEC joins) is unchanged.
-            if decode_inline && !self.disable_fec_set_path && !self.completed_fec_sets.is_empty() {
-                let completed = std::mem::take(&mut self.completed_fec_sets);
-                inline_results.clear();
-                for fec_id in completed {
-                    self.try_decode_fec_set(fec_id, &mut inline_results, arrival);
-                }
-                self.batch_results.append(&mut inline_results);
+            // Decode and emit what this packet completed before the rest of the batch parses.
+            // Only directly-complete sets (all data shreds present) reach `completed_fec_sets`
+            // mid-loop, so assembly succeeds; recovery runs once the batch is in, because a later
+            // packet of it may complete the set without Reed-Solomon.
+            if decode_inline {
+                self.flush_completed(arrival, emit);
             }
         }
 
@@ -1479,55 +1500,134 @@ impl ShredDecoder {
             // gets: the batch that made it decodable, not the slot head.
             let batch_arrival = arrivals.iter().copied().max().unwrap_or(0);
             let mut fec_set_ids = std::mem::take(&mut self.updated_fec_sets);
-            for fec_set_id in &fec_set_ids {
-                self.try_fec_recovery(*fec_set_id, batch_arrival);
-            }
-            fec_set_ids.clear();
-            self.updated_fec_sets = fec_set_ids;
-
-            // Reed-Solomon just synthesized data shreds. Re-drive the slot-wide
-            // prefix walk for those slots — it is the only parser continuous
-            // across FEC-set boundaries, so it is the one a filled hole can
-            // unstick, and the per-set parser cannot substitute for it (a set
-            // that does not begin on a chunk boundary fails at byte 0 and stays
-            // failed).
-            //
-            // Deliberately BEFORE the caller's `try_decode_fec_set` sweep: what
-            // the walk delivers early is then filtered out of the completion
-            // path by `emitted_sigs`/`skip_speculative` rather than emitted a
-            // second time, and the set still books its own success.
-            //
-            // Drained unconditionally — `try_fec_recovery` fills it whether or
-            // not speculation is on, and an ungated path would grow it forever.
-            if !self.prefix_retry_slots.is_empty() {
-                let mut retry = std::mem::take(&mut self.prefix_retry_slots);
-                if decode_inline && !self.disable_fec_set_path && !self.disable_speculative {
-                    // Same stamp as the shreds recovery just rebuilt, so a tx
-                    // straddling the filled hole reads `own_wait_ns` == 0.
-                    let arrival = batch_arrival;
-                    inline_results.clear();
-                    for slot in retry.iter().copied() {
-                        let prev = self
-                            .slot_prefix_emitted
-                            .get(&slot)
-                            .map(|progress| progress.shreds)
-                            .unwrap_or(0);
-                        let frontier =
-                            self.try_slot_prefix_emit(slot, prev, arrival, &mut inline_results);
-                        if frontier > prev && self.resync.as_ref().is_some_and(|r| r.live()) {
-                            self.offer_resync(Event::Frontier { slot, frontier });
-                        }
+            for &fec_set_id in &fec_set_ids {
+                self.try_fec_recovery(fec_set_id, batch_arrival);
+                // Per set, so one recovery's transactions never wait on the next one's.
+                if decode_inline {
+                    if speculate {
+                        self.rewalk_recovered_slots(batch_arrival);
                     }
-                    self.batch_results.append(&mut inline_results);
+                    self.flush_completed(batch_arrival, emit);
                 }
-                retry.clear();
-                self.prefix_retry_slots = retry;
+            }
+            // Only once everything is emitted: this work serves a later packet.
+            for fec_set_id in fec_set_ids.drain() {
+                if let Some(fec_set) = self.fec_sets.get_mut(&fec_set_id)
+                    && fec_set.can_prepare()
+                {
+                    fec_set.prepare_recovery(&mut self.rs_cache, &mut self.fec_metrics);
+                    if speculate {
+                        self.prepare_walk(fec_set_id.slot);
+                    }
+                }
+            }
+            self.updated_fec_sets = fec_set_ids;
+            // `try_fec_recovery` fills it whether or not speculation is on, and an ungated path
+            // would grow it forever.
+            self.prefix_retry_slots.clear();
+        }
+    }
+
+    /// Grows the slot parser's buffer for the walk a coming recovery unblocks. The pages are
+    /// touched here because faulting them in costs that walk more than copying the shreds does.
+    fn prepare_walk(&mut self, slot: Slot) {
+        let (Some(slot_data), Some(progress)) = (
+            self.slots.get(&slot),
+            self.slot_prefix_emitted.get_mut(&slot),
+        ) else {
+            return;
+        };
+        let held = (slot_data.max_index + 1).saturating_sub(progress.shreds) as usize;
+        let buffer = &mut progress.parser.buffer;
+        buffer.reserve(held.min(MAX_PREPARED_SHREDS) * AVG_PAYLOAD_SIZE);
+        for page in buffer.spare_capacity_mut().iter_mut().step_by(4096) {
+            page.write(0);
+        }
+    }
+
+    /// Reed-Solomon just synthesized data shreds. Re-drive the slot-wide prefix walk for those
+    /// slots: it is the only parser continuous across FEC-set boundaries, so it is the one a
+    /// filled hole can unstick, and the per-set parser cannot substitute for it (a set that does
+    /// not begin on a chunk boundary fails at byte 0 and stays failed).
+    ///
+    /// Runs BEFORE the recovered set itself decodes: what the walk delivers is then filtered out
+    /// of the completion path by `emitted_sigs` rather than emitted twice, and the set still books
+    /// its own success. `arrival_ns` is the stamp of the shreds recovery rebuilt, so a tx
+    /// straddling the filled hole reads `own_wait_ns` == 0.
+    fn rewalk_recovered_slots(&mut self, arrival_ns: u64) {
+        if self.prefix_retry_slots.is_empty() {
+            return;
+        }
+        let mut retry = std::mem::take(&mut self.prefix_retry_slots);
+        let mut results = std::mem::take(&mut self.batch_results);
+        for slot in retry.drain() {
+            let prev = self
+                .slot_prefix_emitted
+                .get(&slot)
+                .map_or(0, |progress| progress.shreds);
+            let frontier = self.try_slot_prefix_emit(slot, prev, arrival_ns, &mut results);
+            if frontier > prev && self.resync.as_ref().is_some_and(|r| r.live()) {
+                self.offer_resync(Event::Frontier { slot, frontier });
             }
         }
+        self.batch_results = results;
+        self.prefix_retry_slots = retry;
+    }
+
+    /// Gateway transactions share `emitted_sigs` with the shred paths, so a transaction offered by
+    /// both feeds, or by two gateways, is delivered once.
+    fn push_gateway_batch(&mut self, mut result: DecodeResult) {
+        let slot = result.slot;
+        // A far slot is delivered without dedup rather than lost: recording it would open state
+        // the retention window may never reach to evict.
+        if self.slot_in_reach(slot) {
+            self.highest_slot_seen = self.highest_slot_seen.max(slot);
+            self.min_slot_tracked = self.min_slot_tracked.min(slot);
+            result.transactions = self.skip_speculative(slot, result.transactions);
+            if result.transactions.is_empty() {
+                return;
+            }
+            self.record_emitted(slot, &result.transactions, result.first_seen_ns);
+            self.record_decode_result(slot, result.transactions.len());
+        }
+        self.batch_results.push(result);
+    }
+
+    /// Whether `slot` lies within `MAX_SLOT_JUMP` of the window, moving the window there when
+    /// [`REANCHOR_SHREDS`] in a row say it should be.
+    fn slot_in_reach(&mut self, slot: Slot) -> bool {
+        if self.highest_slot_seen == 0 || slot.abs_diff(self.highest_slot_seen) <= MAX_SLOT_JUMP {
+            self.far_run = 0;
+            return true;
+        }
+        if self.far_run > 0 && slot.abs_diff(self.far_slot) > MAX_SLOT_JUMP {
+            self.far_run = 0;
+        }
+        self.far_run += 1;
+        self.far_slot = slot;
+        if self.far_run < REANCHOR_SHREDS {
+            return false;
+        }
+        warn!(
+            "Slot window moved {} -> {} after {} consecutive shreds there",
+            self.highest_slot_seen, slot, REANCHOR_SHREDS
+        );
+        self.highest_slot_seen = slot;
+        self.far_run = 0;
+        true
     }
 
     /// `true` when the shred was stored, i.e. not old, decoded, duplicate or a slot jump.
     fn process_data_shred_inner(&mut self, mut shred_info: ShredInfo, now_ns: u64) -> bool {
+        if !self.slot_in_reach(shred_info.slot) {
+            if shred_info.slot < self.highest_slot_seen {
+                self.metrics.old_slots_skipped += 1;
+            } else {
+                self.metrics.parse_errors += 1;
+            }
+            return false;
+        }
+
         if self.highest_slot_seen.saturating_sub(self.slot_lookback) > shred_info.slot {
             self.metrics.old_slots_skipped += 1;
             return false;
@@ -1547,21 +1647,7 @@ impl ShredDecoder {
         let fec_set_index = shred_info.fec_set_index;
         let payload_size = shred_info.payload.len();
 
-        // Jump-protection: a single packet with a wildly high slot number (e.g. 9.9B)
-        // would otherwise set highest_slot_seen so high that all real shreds get
-        // filtered by slot_lookback.
-        if slot > self.highest_slot_seen {
-            if self.highest_slot_seen == 0 || slot <= self.highest_slot_seen + MAX_SLOT_JUMP {
-                self.highest_slot_seen = slot;
-            } else {
-                debug!(
-                    "Slot jump too large: {} -> {} (max_jump={}), ignoring",
-                    self.highest_slot_seen, slot, MAX_SLOT_JUMP
-                );
-                self.metrics.parse_errors += 1;
-                return false;
-            }
-        }
+        self.highest_slot_seen = self.highest_slot_seen.max(slot);
 
         // A block component starts its own FEC set, so only a set's first shred can open a footer.
         let footer_producer_ns = (index == fec_set_index)
@@ -1680,7 +1766,9 @@ impl ShredDecoder {
             return;
         }
 
-        if self.highest_slot_seen.saturating_sub(self.slot_lookback) > coding_info.slot {
+        if !self.slot_in_reach(coding_info.slot)
+            || self.highest_slot_seen.saturating_sub(self.slot_lookback) > coding_info.slot
+        {
             return;
         }
 
@@ -1700,6 +1788,7 @@ impl ShredDecoder {
             std::collections::hash_map::Entry::Occupied(entry) => (entry.into_mut(), false),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 self.fec_metrics.fec_sets_created += 1;
+                self.min_slot_tracked = self.min_slot_tracked.min(coding_info.slot);
                 (
                     entry.insert(FecSet::new(
                         fec_id,
@@ -1712,6 +1801,11 @@ impl ShredDecoder {
                 )
             }
         };
+
+        // Nothing left to recover: storing more parity would only pin its packet for the lookback.
+        if fec_set.is_complete() {
+            return;
+        }
 
         if fec_set.add_coding_shred(&coding_info) {
             self.metrics.short_shreds_padded += 1;
@@ -1751,29 +1845,17 @@ impl ShredDecoder {
 
     /// `now_ns` stamps every shred this rebuilds — see `ShredInfo::arrival_ns`.
     fn try_fec_recovery(&mut self, fec_id: FecSetId, now_ns: u64) {
-        let (can_recover, is_complete) = {
-            let Some(fec_set) = self.fec_sets.get(&fec_id) else {
-                return;
-            };
-            (fec_set.can_recover(), fec_set.is_complete())
+        let Some(fec_set) = self.fec_sets.get_mut(&fec_id) else {
+            return;
         };
-
-        if !can_recover || is_complete {
+        if !fec_set.can_recover() || fec_set.is_complete() {
             return;
         }
 
         self.fec_metrics.recovery_attempts += 1;
-
-        // Take temporarily so the recovery call can borrow `self.rs_cache` mutably.
-        let mut fec_set = match self.fec_sets.remove(&fec_id) {
-            Some(set) => set,
-            None => return,
-        };
-
+        let erasure_offset = fec_set.data_shred_erasure_offset;
         let recovered_result =
             fec_set.try_recover_with_cache(&mut self.rs_cache, &mut self.fec_metrics);
-
-        self.fec_sets.insert(fec_id, fec_set);
 
         match recovered_result {
             Some(recovered_shreds) => {
@@ -1786,9 +1868,6 @@ impl ShredDecoder {
 
                 self.completed_fec_sets.push(fec_id);
 
-                // Need to read these before the mutable borrow of slots below.
-                let fec_set = self.fec_sets.get(&fec_id).unwrap();
-                let erasure_offset = fec_set.data_shred_erasure_offset;
                 let is_merkle = erasure_offset > 0;
 
                 debug!(
@@ -2215,7 +2294,7 @@ impl ShredDecoder {
         // loop is defensive hardening, not a fix for an observed loss.)
         while pos < buf.len() {
             let num_entries = match read_u64_le(buf, &mut pos) {
-                Ok(n) if n <= 1024 => n,
+                Some(n) if n <= 1024 => n,
                 _ => return (transactions, tx_ends, true),
             };
             if num_entries == 0 {
@@ -2234,14 +2313,9 @@ impl ShredDecoder {
 
             for _ in 0..num_entries {
                 // Entry: { num_hashes: u64, hash: [u8;32], transactions: Vec<Tx> }
-                if read_u64_le(buf, &mut pos).is_err() {
-                    return (transactions, tx_ends, true);
-                }
-                if skip_bytes(buf, &mut pos, 32).is_err() {
-                    return (transactions, tx_ends, true);
-                }
+                pos += 8 + 32;
                 let num_txs = match read_u64_le(buf, &mut pos) {
-                    Ok(n) if n <= 4096 => n,
+                    Some(n) if n <= 4096 => n,
                     _ => return (transactions, tx_ends, true),
                 };
 
@@ -2285,6 +2359,19 @@ impl ShredDecoder {
         for tx in txs {
             seen.insert(tx.signature.clone());
         }
+        self.offer_emitted(slot, txs, emit_ns);
+    }
+
+    fn settle_walked(&mut self) {
+        for (slot, signatures) in self.walked_sigs.drain(..) {
+            self.emitted_sigs
+                .entry(slot)
+                .or_default()
+                .extend(signatures);
+        }
+    }
+
+    fn offer_emitted(&mut self, slot: Slot, txs: &[DecodedTransaction], emit_ns: u64) {
         if self.resync.as_ref().is_some_and(|r| r.live()) {
             let txs = txs
                 .iter()
@@ -2310,6 +2397,7 @@ impl ShredDecoder {
         slot: Slot,
         mut txs: Vec<DecodedTransaction>,
     ) -> Vec<DecodedTransaction> {
+        debug_assert!(self.walked_sigs.iter().all(|&(walked, _)| walked != slot));
         // `retain` in place: the overwhelmingly common outcome is that nothing is
         // filtered, and collecting into a fresh Vec would allocate and move every
         // survivor for that no-op.
@@ -2435,6 +2523,13 @@ impl ShredDecoder {
         let complete_index = slot_data.complete_index;
 
         let progress = slot_prefix_emitted.entry(slot).or_default();
+        // One growth for the run: a filled hole appends tens of shreds, and doubling the buffer
+        // on the way copies them again.
+        let run = (prev_len..)
+            .map_while(|index| slot_data.shreds.get(&index))
+            .map(|shred| shred.payload.len())
+            .sum();
+        progress.parser.buffer.reserve(run);
         let mut prefix_len = prev_len;
         while let Some(shred) = slot_data.shreds.get(&prefix_len) {
             progress.parser.append_at(
@@ -2461,7 +2556,9 @@ impl ShredDecoder {
         if new_txs.is_empty() {
             return prefix_len;
         }
-        self.record_emitted(slot, &new_txs, arrival_ns);
+        let signatures = new_txs.iter().map(|tx| tx.signature.clone()).collect();
+        self.walked_sigs.push((slot, signatures));
+        self.offer_emitted(slot, &new_txs, arrival_ns);
         self.slot_stats_mut(slot).slot_prefix_results += 1;
         self.metrics.txs_delivered_speculative += new_txs.len() as u64;
         self.record_decode_result(slot, new_txs.len());
@@ -3085,7 +3182,16 @@ impl ShredDecoder {
 
         self.slot_fec_sets_seen.retain(|slot, _| *slot >= threshold);
 
-        self.min_slot_tracked = self.slots.keys().copied().min().unwrap_or(Slot::MAX);
+        // Not `slots` alone: a gateway batch or a lone coding shred leaves state for a slot that
+        // never stores a data shred.
+        self.min_slot_tracked = self
+            .slots
+            .keys()
+            .chain(self.emitted_sigs.keys())
+            .chain(self.slot_decode_stats.keys())
+            .copied()
+            .min()
+            .unwrap_or(Slot::MAX);
 
         let removed = before_len - self.slots.len();
         if removed > 0 {
@@ -3255,46 +3361,35 @@ impl ShredDecoder {
     }
 }
 
-/// Bincode fixint encoding: 8-byte little-endian u64.
+/// Bincode fixint encoding: 8-byte little-endian u64. `None` past the end of `data`.
 #[inline(always)]
-fn read_u64_le(data: &[u8], pos: &mut usize) -> Result<u64, String> {
-    if *pos + 8 > data.len() {
-        return Err(format!("truncated u64 at offset {}", *pos));
-    }
-    let val = u64::from_le_bytes(data[*pos..*pos + 8].try_into().unwrap());
+fn read_u64_le(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let bytes = data.get(*pos..*pos + 8)?;
     *pos += 8;
-    Ok(val)
+    Some(u64::from_le_bytes(bytes.try_into().ok()?))
 }
 
-/// Solana short_vec / compact-u16: 1-3 bytes, little-endian, 7 bits per byte
-/// with continuation bit.
-#[inline(always)]
-fn read_short_vec_len(data: &[u8], pos: &mut usize) -> Result<usize, String> {
-    let mut len: usize = 0;
-    let mut shift: u32 = 0;
-    for _ in 0..3 {
-        if *pos >= data.len() {
-            return Err("truncated short_vec length".to_string());
-        }
-        let byte = data[*pos] as usize;
-        *pos += 1;
-        len |= (byte & 0x7F) << shift;
-        if byte & 0x80 == 0 {
-            return Ok(len);
-        }
-        shift += 7;
-    }
-    Err("short_vec length overflow".to_string())
-}
-
-enum PartialParse<T> {
+pub(crate) enum PartialParse<T> {
     Complete(T),
     Incomplete,
     Invalid,
 }
 
+/// `?` for [`PartialParse`].
+macro_rules! complete {
+    ($parse:expr) => {
+        match $parse {
+            PartialParse::Complete(value) => value,
+            PartialParse::Incomplete => return PartialParse::Incomplete,
+            PartialParse::Invalid => return PartialParse::Invalid,
+        }
+    };
+}
+
+/// Solana short_vec / compact-u16: 1-3 bytes, little-endian, 7 bits per byte
+/// with continuation bit.
 #[inline(always)]
-fn read_short_vec_len_partial(data: &[u8], pos: &mut usize) -> PartialParse<usize> {
+fn read_short_vec_len(data: &[u8], pos: &mut usize) -> PartialParse<usize> {
     let mut len: usize = 0;
     let mut shift: u32 = 0;
     for _ in 0..3 {
@@ -3366,8 +3461,17 @@ fn block_footer_producer_ns(payload: &[u8]) -> Option<u64> {
         .then(|| u64::from_le_bytes(head[PRODUCER_TIME..].try_into().unwrap()))
 }
 
+/// [`read_short_vec_len`], refusing a count over `max`.
 #[inline(always)]
-fn skip_bytes_partial(data: &[u8], pos: &mut usize, count: usize) -> PartialParse<()> {
+fn read_count(data: &[u8], pos: &mut usize, max: usize) -> PartialParse<usize> {
+    match read_short_vec_len(data, pos) {
+        PartialParse::Complete(n) if n > max => PartialParse::Invalid,
+        parsed => parsed,
+    }
+}
+
+#[inline(always)]
+fn skip_bytes(data: &[u8], pos: &mut usize, count: usize) -> PartialParse<()> {
     if *pos + count > data.len() {
         return PartialParse::Incomplete;
     }
@@ -3376,21 +3480,21 @@ fn skip_bytes_partial(data: &[u8], pos: &mut usize, count: usize) -> PartialPars
 }
 
 #[derive(Debug)]
-struct TxSpans {
+pub(crate) struct TxSpans {
     /// Offset of the 64-byte signature within the parse buffer.
-    sig_start: usize,
+    pub sig_start: usize,
     /// (start, count) of the contiguous 32-byte account-key array.
-    keys_start: usize,
-    num_keys: usize,
+    pub keys_start: usize,
+    pub num_keys: usize,
 }
 
-fn parse_transaction_spans(data: &[u8], pos: &mut usize) -> PartialParse<TxSpans> {
+/// The crate's one transaction walker: spans the transaction at `*pos` and advances `pos` past
+/// it. `pos` moves only on `Complete`.
+pub(crate) fn parse_transaction_spans(data: &[u8], pos: &mut usize) -> PartialParse<TxSpans> {
     let mut p = *pos;
 
-    // Transaction v1 (SIMD-0385) — see `crate::txv1`. The tri-state walk maps
-    // straight onto `PartialParse`, and keeping `Incomplete` distinct from
-    // `Invalid` is what lets the speculative path wait for more shreds rather
-    // than write the slot off.
+    // Transaction v1 (SIMD-0385) — see `crate::txv1`. Branch before the signature-count read,
+    // which would otherwise consume the discriminator.
     if data.get(p) == Some(&crate::txv1::V1_PREFIX) {
         return match crate::txv1::walk(data, p) {
             crate::txv1::V1Walk::Complete(s) => {
@@ -3406,119 +3510,42 @@ fn parse_transaction_spans(data: &[u8], pos: &mut usize) -> PartialParse<TxSpans
         };
     }
 
-    let num_sigs = match read_short_vec_len_partial(data, &mut p) {
-        PartialParse::Complete(n) if n > 0 && n <= 256 => n,
-        PartialParse::Complete(_) | PartialParse::Invalid => return PartialParse::Invalid,
-        PartialParse::Incomplete => return PartialParse::Incomplete,
-    };
-
-    if p + 64 > data.len() {
-        return PartialParse::Incomplete;
+    let num_sigs = complete!(read_count(data, &mut p, 256));
+    if num_sigs == 0 {
+        return PartialParse::Invalid;
     }
     let sig_start = p;
-    match skip_bytes_partial(data, &mut p, num_sigs * 64) {
-        PartialParse::Complete(()) => {}
-        PartialParse::Incomplete => return PartialParse::Incomplete,
-        PartialParse::Invalid => return PartialParse::Invalid,
-    }
+    complete!(skip_bytes(data, &mut p, num_sigs * 64));
 
-    if p >= data.len() {
+    let Some(&version) = data.get(p) else {
         return PartialParse::Incomplete;
-    }
-    let is_v0 = data[p] & 0x80 != 0;
-    if is_v0 {
-        p += 1;
-    }
-
-    match skip_bytes_partial(data, &mut p, 3) {
-        PartialParse::Complete(()) => {}
-        PartialParse::Incomplete => return PartialParse::Incomplete,
-        PartialParse::Invalid => return PartialParse::Invalid,
-    }
-
-    let num_keys = match read_short_vec_len_partial(data, &mut p) {
-        PartialParse::Complete(n) if n <= 256 => n,
-        PartialParse::Complete(_) | PartialParse::Invalid => return PartialParse::Invalid,
-        PartialParse::Incomplete => return PartialParse::Incomplete,
     };
+    // Legacy has no version byte: this is the first of its three header bytes.
+    let is_v0 = version & 0x80 != 0;
+    complete!(skip_bytes(data, &mut p, usize::from(is_v0) + 3));
+
+    let num_keys = complete!(read_count(data, &mut p, 256));
     let keys_start = p;
-    let keys_size = num_keys * 32;
-    if p + keys_size > data.len() {
-        return PartialParse::Incomplete;
-    }
-    p += keys_size;
+    // The keys, then the recent blockhash.
+    complete!(skip_bytes(data, &mut p, num_keys * 32 + 32));
 
-    match skip_bytes_partial(data, &mut p, 32) {
-        PartialParse::Complete(()) => {}
-        PartialParse::Incomplete => return PartialParse::Incomplete,
-        PartialParse::Invalid => return PartialParse::Invalid,
-    }
-
-    let num_instructions = match read_short_vec_len_partial(data, &mut p) {
-        PartialParse::Complete(n) if n <= 1024 => n,
-        PartialParse::Complete(_) | PartialParse::Invalid => return PartialParse::Invalid,
-        PartialParse::Incomplete => return PartialParse::Incomplete,
-    };
+    let num_instructions = complete!(read_count(data, &mut p, 1024));
     for _ in 0..num_instructions {
-        match skip_bytes_partial(data, &mut p, 1) {
-            PartialParse::Complete(()) => {}
-            PartialParse::Incomplete => return PartialParse::Incomplete,
-            PartialParse::Invalid => return PartialParse::Invalid,
-        }
-        let num_accounts = match read_short_vec_len_partial(data, &mut p) {
-            PartialParse::Complete(n) => n,
-            PartialParse::Invalid => return PartialParse::Invalid,
-            PartialParse::Incomplete => return PartialParse::Incomplete,
-        };
-        match skip_bytes_partial(data, &mut p, num_accounts) {
-            PartialParse::Complete(()) => {}
-            PartialParse::Incomplete => return PartialParse::Incomplete,
-            PartialParse::Invalid => return PartialParse::Invalid,
-        }
-        let ix_data_len = match read_short_vec_len_partial(data, &mut p) {
-            PartialParse::Complete(n) => n,
-            PartialParse::Invalid => return PartialParse::Invalid,
-            PartialParse::Incomplete => return PartialParse::Incomplete,
-        };
-        match skip_bytes_partial(data, &mut p, ix_data_len) {
-            PartialParse::Complete(()) => {}
-            PartialParse::Incomplete => return PartialParse::Incomplete,
-            PartialParse::Invalid => return PartialParse::Invalid,
-        }
+        complete!(skip_bytes(data, &mut p, 1)); // program_id_index
+        let num_accounts = complete!(read_short_vec_len(data, &mut p));
+        complete!(skip_bytes(data, &mut p, num_accounts));
+        let data_len = complete!(read_short_vec_len(data, &mut p));
+        complete!(skip_bytes(data, &mut p, data_len));
     }
 
     if is_v0 {
-        let num_lookups = match read_short_vec_len_partial(data, &mut p) {
-            PartialParse::Complete(n) if n <= 256 => n,
-            PartialParse::Complete(_) | PartialParse::Invalid => return PartialParse::Invalid,
-            PartialParse::Incomplete => return PartialParse::Incomplete,
-        };
+        let num_lookups = complete!(read_count(data, &mut p, 256));
         for _ in 0..num_lookups {
-            match skip_bytes_partial(data, &mut p, 32) {
-                PartialParse::Complete(()) => {}
-                PartialParse::Incomplete => return PartialParse::Incomplete,
-                PartialParse::Invalid => return PartialParse::Invalid,
-            }
-            let num_writable = match read_short_vec_len_partial(data, &mut p) {
-                PartialParse::Complete(n) => n,
-                PartialParse::Invalid => return PartialParse::Invalid,
-                PartialParse::Incomplete => return PartialParse::Incomplete,
-            };
-            match skip_bytes_partial(data, &mut p, num_writable) {
-                PartialParse::Complete(()) => {}
-                PartialParse::Incomplete => return PartialParse::Incomplete,
-                PartialParse::Invalid => return PartialParse::Invalid,
-            }
-            let num_readonly = match read_short_vec_len_partial(data, &mut p) {
-                PartialParse::Complete(n) => n,
-                PartialParse::Invalid => return PartialParse::Invalid,
-                PartialParse::Incomplete => return PartialParse::Incomplete,
-            };
-            match skip_bytes_partial(data, &mut p, num_readonly) {
-                PartialParse::Complete(()) => {}
-                PartialParse::Incomplete => return PartialParse::Incomplete,
-                PartialParse::Invalid => return PartialParse::Invalid,
-            }
+            complete!(skip_bytes(data, &mut p, 32)); // table address
+            let num_writable = complete!(read_short_vec_len(data, &mut p));
+            complete!(skip_bytes(data, &mut p, num_writable));
+            let num_readonly = complete!(read_short_vec_len(data, &mut p));
+            complete!(skip_bytes(data, &mut p, num_readonly));
         }
     }
 
@@ -3530,29 +3557,9 @@ fn parse_transaction_spans(data: &[u8], pos: &mut usize) -> PartialParse<TxSpans
     })
 }
 
-#[inline(always)]
-fn skip_bytes(data: &[u8], pos: &mut usize, count: usize) -> Result<(), String> {
-    if *pos + count > data.len() {
-        return Err(format!(
-            "truncated: need {} bytes at offset {}, have {}",
-            count,
-            *pos,
-            data.len()
-        ));
-    }
-    *pos += count;
-    Ok(())
-}
-
-/// Extracts only what we need from a VersionedTransaction:
-/// - First signature as zero-copy Bytes slice
-/// - Absolute offset and count of the static account-key array
-/// - Advances `pos` to the end of the transaction
-///
-/// Avoids constructing any Solana SDK types (no `Vec<Signature>`, no `Pubkey`
-/// allocs, no `CompiledInstruction` parsing into owned types). The signature is
-/// an O(1) sub-slice; the keys are returned as a span so the caller decides
-/// whether they ever need to exist as separate objects.
+/// Spans the transaction at `*pos` without building any Solana SDK type: the first signature as a
+/// zero-copy slice, then the absolute offset and count of the static account-key array. `pos`
+/// moves only on success.
 #[doc(hidden)]
 pub fn parse_transaction_fast(
     data: &Bytes,
@@ -3563,114 +3570,17 @@ pub fn parse_transaction_fast(
         /* keys_offset */ usize,
         /* num_keys */ usize,
     ),
-    String,
+    &'static str,
 > {
-    let buf: &[u8] = data;
-
-    // Transaction v1 (SIMD-0385) carries its discriminator at offset 0 and its
-    // signatures in the tail — see `crate::txv1`. Branch before the
-    // signature-count read, which would otherwise consume the discriminator.
-    if buf.get(*pos) == Some(&crate::txv1::V1_PREFIX) {
-        let start = *pos;
-        return match crate::txv1::walk(buf, start) {
-            crate::txv1::V1Walk::Complete(s) => {
-                *pos = s.end;
-                Ok((
-                    data.slice(s.sig_start..s.sig_start + 64),
-                    s.keys_start,
-                    s.num_keys,
-                ))
-            }
-            crate::txv1::V1Walk::Incomplete => Err("v1 transaction truncated".to_string()),
-            crate::txv1::V1Walk::Invalid => Err("malformed v1 transaction".to_string()),
-        };
+    match parse_transaction_spans(data, pos) {
+        PartialParse::Complete(s) => Ok((
+            data.slice(s.sig_start..s.sig_start + 64),
+            s.keys_start,
+            s.num_keys,
+        )),
+        PartialParse::Incomplete => Err("transaction truncated"),
+        PartialParse::Invalid => Err("malformed transaction"),
     }
-
-    // Signatures: short_vec of [u8; 64]
-    let num_sigs = read_short_vec_len(buf, pos)?;
-    if num_sigs == 0 || num_sigs > 256 {
-        return Err(format!("invalid signature count: {}", num_sigs));
-    }
-
-    if *pos + 64 > buf.len() {
-        return Err("signature truncated".to_string());
-    }
-    let signature = data.slice(*pos..*pos + 64);
-
-    skip_bytes(buf, pos, num_sigs * 64)?;
-
-    // VersionedMessage
-    if *pos >= buf.len() {
-        return Err("truncated message".to_string());
-    }
-
-    let prefix_byte = buf[*pos];
-    let is_v0 = prefix_byte & 0x80 != 0;
-
-    if is_v0 {
-        // V0: skip the version prefix byte (0x80).
-        *pos += 1;
-    }
-    // Legacy: first byte is num_required_signatures (part of the 3-byte header).
-
-    // Message header: 3 bytes
-    if *pos + 3 > buf.len() {
-        return Err("truncated message header".to_string());
-    }
-    *pos += 3;
-
-    // Account keys: short_vec of [u8; 32]
-    let num_keys = read_short_vec_len(buf, pos)?;
-    if num_keys > 256 {
-        return Err(format!("too many account keys: {}", num_keys));
-    }
-
-    let keys_size = num_keys * 32;
-    if *pos + keys_size > buf.len() {
-        return Err("truncated account keys".to_string());
-    }
-
-    let keys_offset = *pos;
-    *pos += keys_size;
-
-    // Recent blockhash: 32 bytes
-    skip_bytes(buf, pos, 32)?;
-
-    // Instructions: short_vec of CompiledInstruction
-    let num_instructions = read_short_vec_len(buf, pos)?;
-    if num_instructions > 1024 {
-        return Err(format!("too many instructions: {}", num_instructions));
-    }
-    for _ in 0..num_instructions {
-        // program_id_index: u8
-        skip_bytes(buf, pos, 1)?;
-        // accounts: short_vec of u8
-        let num_accounts = read_short_vec_len(buf, pos)?;
-        skip_bytes(buf, pos, num_accounts)?;
-        // instruction data: short_vec of u8
-        let ix_data_len = read_short_vec_len(buf, pos)?;
-        skip_bytes(buf, pos, ix_data_len)?;
-    }
-
-    // V0 only: address_table_lookups (short_vec of MessageAddressTableLookup)
-    if is_v0 {
-        let num_lookups = read_short_vec_len(buf, pos)?;
-        if num_lookups > 256 {
-            return Err(format!("too many address table lookups: {}", num_lookups));
-        }
-        for _ in 0..num_lookups {
-            // account_key: [u8; 32]
-            skip_bytes(buf, pos, 32)?;
-            // writable_indexes: short_vec of u8
-            let num_writable = read_short_vec_len(buf, pos)?;
-            skip_bytes(buf, pos, num_writable)?;
-            // readonly_indexes: short_vec of u8
-            let num_readonly = read_short_vec_len(buf, pos)?;
-            skip_bytes(buf, pos, num_readonly)?;
-        }
-    }
-
-    Ok((signature, keys_offset, num_keys))
 }
 
 impl Default for ShredDecoder {
@@ -6828,5 +6738,161 @@ mod tests {
         assert_eq!(decoder.metrics().fec_index_refused, 0);
         assert!(decoder.fec_metrics().recovery_successes >= 1);
         assert!(decoder.slots[&995].shreds.contains_key(&40_000));
+    }
+
+    const LIVE_SLOT: Slot = 412_000_000;
+
+    fn one_shred_tx(slot: Slot, signature_byte: u8) -> Bytes {
+        let payload = one_tx_entry_payload(&minimal_legacy_tx(signature_byte));
+        legacy_data_shred(slot, 0, true, &payload)
+    }
+
+    fn gateway_batch(slot: Slot, signature_byte: u8) -> Bytes {
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&slot.to_le_bytes());
+        packet.extend_from_slice(&1u64.to_le_bytes()); // one entry
+        packet.extend_from_slice(&0u64.to_le_bytes());
+        packet.extend_from_slice(&[0u8; 32]); // tx hash
+        packet.extend_from_slice(&1u64.to_le_bytes()); // carries a tx
+        packet.extend_from_slice(&minimal_legacy_tx(signature_byte));
+        Bytes::from(packet)
+    }
+
+    fn feed(decoder: &mut ShredDecoder, packet: Bytes) -> usize {
+        decoder
+            .process_packets(&[packet])
+            .iter()
+            .map(|result| result.transactions.len())
+            .sum()
+    }
+
+    #[test]
+    fn a_feed_gap_past_the_slot_jump_limit_moves_the_window() {
+        let mut decoder = ShredDecoder::with_retention(20, 1);
+        for slot in LIVE_SLOT..LIVE_SLOT + 5 {
+            assert_eq!(feed(&mut decoder, one_shred_tx(slot, 1)), 1);
+        }
+
+        let resumed = LIVE_SLOT + 10 * MAX_SLOT_JUMP;
+        let delivered: usize = (0..200)
+            .map(|i| feed(&mut decoder, one_shred_tx(resumed + i, 1)))
+            .sum();
+
+        assert_eq!(delivered, 200 - (REANCHOR_SHREDS as usize - 1));
+        assert_eq!(decoder.highest_slot(), resumed + 199);
+        assert!(decoder.tracked_slots() <= 21, "nothing was evicted");
+    }
+
+    #[test]
+    fn stray_far_shreds_beside_a_live_feed_do_not_move_the_window() {
+        let mut decoder = ShredDecoder::with_retention(20, 1);
+        let far = LIVE_SLOT + 10 * MAX_SLOT_JUMP;
+        for i in 0..4 * u64::from(REANCHOR_SHREDS) {
+            assert_eq!(feed(&mut decoder, one_shred_tx(LIVE_SLOT + i, 1)), 1);
+            assert_eq!(feed(&mut decoder, one_shred_tx(far + i, 1)), 0);
+        }
+        // Far, but nowhere near each other.
+        for i in 0..4 * u64::from(REANCHOR_SHREDS) {
+            let scattered = far + i * 2 * MAX_SLOT_JUMP;
+            assert_eq!(feed(&mut decoder, one_shred_tx(scattered, 1)), 0);
+        }
+        assert_eq!(
+            decoder.highest_slot(),
+            LIVE_SLOT + 4 * u64::from(REANCHOR_SHREDS) - 1
+        );
+    }
+
+    #[test]
+    fn a_corrupt_first_slot_does_not_blind_the_decoder() {
+        let mut decoder = ShredDecoder::with_retention(20, 1);
+        feed(&mut decoder, one_shred_tx(LIVE_SLOT * 4, 1));
+        let delivered: usize = (0..100)
+            .map(|i| feed(&mut decoder, one_shred_tx(LIVE_SLOT + i, 1)))
+            .sum();
+        assert_eq!(delivered, 100 - (REANCHOR_SHREDS as usize - 1));
+    }
+
+    #[test]
+    fn coding_shreds_far_from_the_window_open_no_state() {
+        let mut decoder = ShredDecoder::with_retention(20, 1);
+        feed(&mut decoder, one_shred_tx(LIVE_SLOT, 1));
+        let before = decoder.tracked_fec_sets();
+        for i in 0..500 {
+            let far = LIVE_SLOT + (i + 1) * 3 * MAX_SLOT_JUMP;
+            feed(&mut decoder, legacy_coding_shred(far, 0, 0, 32, 32, 0));
+        }
+        assert_eq!(decoder.tracked_fec_sets(), before);
+    }
+
+    #[test]
+    fn a_tx_from_a_gateway_and_the_shreds_is_delivered_once() {
+        let (batch, shred) = (gateway_batch(LIVE_SLOT, 7), one_shred_tx(LIVE_SLOT, 7));
+        for order in [
+            [batch.clone(), shred.clone()],
+            [shred, batch.clone()],
+            [batch.clone(), batch],
+        ] {
+            let mut together = ShredDecoder::new();
+            let results = together.process_packets(&order);
+            assert_eq!(
+                results.iter().map(|r| r.transactions.len()).sum::<usize>(),
+                1
+            );
+
+            let mut apart = ShredDecoder::new();
+            let delivered: usize = order.into_iter().map(|p| feed(&mut apart, p)).sum();
+            assert_eq!(delivered, 1);
+        }
+    }
+
+    #[test]
+    fn a_gateway_only_feed_keeps_bounded_state() {
+        let mut decoder = ShredDecoder::with_retention(20, 1);
+        for i in 0..500 {
+            assert_eq!(feed(&mut decoder, gateway_batch(LIVE_SLOT + i, 7)), 1);
+        }
+        assert!(decoder.emitted_sigs.len() <= 21);
+        assert!(decoder.slot_decode_stats.len() <= 21);
+    }
+
+    #[test]
+    fn a_transaction_is_spanned_only_once_every_byte_is_there() {
+        for tx in [minimal_legacy_tx(5), synth_versioned_tx(5, 100, 3)] {
+            for cut in 0..tx.len() {
+                let mut pos = 0;
+                assert!(
+                    matches!(
+                        parse_transaction_spans(&tx[..cut], &mut pos),
+                        PartialParse::Incomplete
+                    ),
+                    "{cut} of {} bytes",
+                    tx.len()
+                );
+                assert_eq!(pos, 0);
+            }
+            let mut pos = 0;
+            let bytes = Bytes::from(tx);
+            let (signature, keys_offset, num_keys) =
+                parse_transaction_fast(&bytes, &mut pos).unwrap();
+            assert_eq!(pos, bytes.len());
+            assert_eq!(&signature[..], &[5u8; 64]);
+            assert!(keys_offset + num_keys * 32 <= bytes.len());
+        }
+    }
+
+    #[test]
+    fn short_vec_lengths_span_one_to_three_bytes() {
+        for (bytes, value) in [
+            (&[42u8][..], 42),
+            (&[0x80, 0x01], 128),
+            (&[0xff, 0xff, 0x03], 65_535),
+        ] {
+            let mut pos = 0;
+            assert!(matches!(
+                read_short_vec_len(bytes, &mut pos),
+                PartialParse::Complete(v) if v == value
+            ));
+            assert_eq!(pos, bytes.len());
+        }
     }
 }

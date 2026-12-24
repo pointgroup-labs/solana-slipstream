@@ -99,18 +99,36 @@ mod simd {
     }
 
     /// Calls `one(p_in, p_out)` per VEC-byte chunk, unrolled UNROLL times,
-    /// then once for any remaining whole VEC, then hands the byte tail to
-    /// `tail`. `#[inline(always)]` so the closure inherits the caller's
-    /// target_feature context.
+    /// then once for any remaining whole VEC. A remainder is covered by one
+    /// vector overlapping the last whole chunk; `short` runs only when the
+    /// slice is shorter than a vector. `#[inline(always)]` so the closure
+    /// inherits the caller's target_feature context.
+    ///
+    /// Merkle shards are 987 bytes, 27 past a 32-byte boundary: a byte-wise
+    /// remainder was modelled at ~45 % of each GFNI multiply.
     #[inline(always)]
     pub(super) fn slice_loop<const VEC: usize, const UNROLL: usize>(
         input: &[u8],
         out: &mut [u8],
         mut one: impl FnMut(*const u8, *mut u8),
-        tail: impl FnOnce(&[u8], &mut [u8]),
+        short: impl FnOnce(&[u8], &mut [u8]),
     ) {
         debug_assert_eq!(input.len(), out.len());
         let stride = VEC * UNROLL;
+        if input.len() < VEC {
+            return short(input, out);
+        }
+
+        // Computed before the loop touches `out`, stored after it: the bytes it
+        // shares with the last whole chunk come out the same either way, so an
+        // accumulating `one` never applies twice.
+        let last_at = input.len() - VEC;
+        let last = (!input.len().is_multiple_of(VEC)).then(|| {
+            let mut last = [0u8; VEC];
+            last.copy_from_slice(&out[last_at..]);
+            one(input[last_at..].as_ptr(), last.as_mut_ptr());
+            last
+        });
 
         let mut in_u = input.chunks_exact(stride);
         let mut out_u = out.chunks_exact_mut(stride);
@@ -124,13 +142,40 @@ mod simd {
             }
         }
 
-        let mut in_s = in_u.remainder().chunks_exact(VEC);
-        let mut out_s = out_u.into_remainder().chunks_exact_mut(VEC);
-        for (in_block, out_block) in (&mut in_s).zip(&mut out_s) {
+        let in_s = in_u.remainder().chunks_exact(VEC);
+        let out_s = out_u.into_remainder().chunks_exact_mut(VEC);
+        for (in_block, out_block) in in_s.zip(out_s) {
             one(in_block.as_ptr(), out_block.as_mut_ptr());
         }
 
-        tail(in_s.remainder(), out_s.into_remainder());
+        if let Some(last) = last {
+            out[last_at..].copy_from_slice(&last);
+        }
+    }
+
+    /// Covers `0..len` with `wide(at)` windows of VEC*UNROLL bytes, then `one(at)` windows of VEC.
+    /// The last one overlaps its neighbour instead of falling back to bytes, so a window must
+    /// overwrite its output, never accumulate into it. Needs `len >= VEC`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(super) fn windows<const VEC: usize, const UNROLL: usize>(
+        len: usize,
+        mut wide: impl FnMut(usize),
+        mut one: impl FnMut(usize),
+    ) {
+        debug_assert!(len >= VEC);
+        let mut at = 0;
+        while at + VEC * UNROLL <= len {
+            wide(at);
+            at += VEC * UNROLL;
+        }
+        while at + VEC <= len {
+            one(at);
+            at += VEC;
+        }
+        if at < len {
+            one(len - VEC);
+        }
     }
 
     #[cfg(test)]
@@ -220,6 +265,26 @@ cfg_if::cfg_if! {
             }
             scalar::mul_slice_xor(coeff, input, out)
         }
+
+        pub(crate) fn dot_slices(coeffs: &[u8], inputs: &[&[u8]], out: &mut [u8]) {
+            check_dot(coeffs, inputs, out);
+            // SAFETY: CPUID-checked per arm; `check_dot` pins the lengths the kernels index by.
+            unsafe {
+                if is_x86_feature_detected!("gfni")
+                    && is_x86_feature_detected!("avx512f")
+                    && out.len() >= gfni::DOT_MIN_512
+                {
+                    return gfni::dot_slices_512(coeffs, inputs, out);
+                }
+                if is_x86_feature_detected!("avx2") && out.len() >= avx2::DOT_MIN {
+                    if is_x86_feature_detected!("gfni") {
+                        return gfni::dot_slices(coeffs, inputs, out);
+                    }
+                    return avx2::dot_slices(coeffs, inputs, out);
+                }
+            }
+            dot_by_slice(coeffs, inputs, out)
+        }
     } else if #[cfg(all(
         any(target_arch = "aarch64", target_arch = "arm64ec"),
         target_feature = "neon",
@@ -235,6 +300,11 @@ cfg_if::cfg_if! {
         pub(crate) fn mul_slice_xor(coeff: u8, input: &[u8], out: &mut [u8]) {
             debug_assert_eq!(input.len(), out.len());
             neon::mul_slice_xor(coeff, input, out)
+        }
+
+        pub(crate) fn dot_slices(coeffs: &[u8], inputs: &[&[u8]], out: &mut [u8]) {
+            check_dot(coeffs, inputs, out);
+            dot_by_slice(coeffs, inputs, out)
         }
     } else if #[cfg(all(
         target_arch = "wasm32",
@@ -252,6 +322,11 @@ cfg_if::cfg_if! {
             debug_assert_eq!(input.len(), out.len());
             wasm::mul_slice_xor(coeff, input, out)
         }
+
+        pub(crate) fn dot_slices(coeffs: &[u8], inputs: &[&[u8]], out: &mut [u8]) {
+            check_dot(coeffs, inputs, out);
+            dot_by_slice(coeffs, inputs, out)
+        }
     } else {
         pub(crate) fn mul_slice(coeff: u8, input: &[u8], out: &mut [u8]) {
             debug_assert_eq!(input.len(), out.len());
@@ -262,6 +337,29 @@ cfg_if::cfg_if! {
             debug_assert_eq!(input.len(), out.len());
             scalar::mul_slice_xor(coeff, input, out)
         }
+
+        pub(crate) fn dot_slices(coeffs: &[u8], inputs: &[&[u8]], out: &mut [u8]) {
+            check_dot(coeffs, inputs, out);
+            dot_by_slice(coeffs, inputs, out)
+        }
+    }
+}
+
+// A real assert: the SIMD kernels read every input through raw pointers at `out`'s length.
+#[inline]
+fn check_dot(coeffs: &[u8], inputs: &[&[u8]], out: &[u8]) {
+    assert_eq!(coeffs.len(), inputs.len());
+    assert!(inputs.iter().all(|input| input.len() == out.len()));
+}
+
+fn dot_by_slice(coeffs: &[u8], inputs: &[&[u8]], out: &mut [u8]) {
+    let mut terms = coeffs.iter().zip(inputs).filter(|&(&coeff, _)| coeff != 0);
+    match terms.next() {
+        Some((&coeff, input)) => mul_slice(coeff, input, out),
+        None => out.fill(0),
+    }
+    for (&coeff, input) in terms {
+        mul_slice_xor(coeff, input, out);
     }
 }
 
@@ -313,7 +411,9 @@ mod tests {
 
     #[test]
     fn dispatch_matches_scalar_all_coeffs() {
-        let lengths = [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 100, 257, 1024];
+        let lengths = [
+            0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 100, 257, 923, 987, 1024,
+        ];
         let input: Vec<u8> = (0..1024u32).map(|x| (x ^ (x >> 3)) as u8).collect();
         for &n in &lengths {
             for coeff in [0u8, 1, 2, 3, 5, 7, 13, 17, 31, 100, 128, 200, 254, 255] {
@@ -333,5 +433,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Shared with the x86 kernels: on any one host the dispatcher reaches only the widest of them.
+    pub(super) fn assert_dot_matches_scalar(
+        min_len: usize,
+        dot: impl Fn(&[u8], &[&[u8]], &mut [u8]),
+    ) {
+        let shards: Vec<Vec<u8>> = (0..33u32)
+            .map(|i| {
+                (0..1300u32)
+                    .map(|x| (x.wrapping_mul(31) ^ (x >> 4) ^ i.wrapping_mul(97)) as u8)
+                    .collect()
+            })
+            .collect();
+        for terms in [0usize, 1, 2, 31, 32, 33] {
+            let coeffs: Vec<u8> = (0..terms).map(|i| (i * 53) as u8).collect();
+            for n in (min_len..=600).chain([923, 987, 1139, 1300]) {
+                let inputs: Vec<&[u8]> = shards[..terms].iter().map(|s| &s[..n]).collect();
+                let mut expected = vec![0u8; n];
+                for (&coeff, input) in coeffs.iter().zip(&inputs) {
+                    scalar::mul_slice_xor(coeff, input, &mut expected);
+                }
+                let mut out = vec![0xEEu8; n];
+                dot(&coeffs, &inputs, &mut out);
+                assert_eq!(out, expected, "terms={terms} n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn dot_slices_matches_scalar_at_every_length() {
+        assert_dot_matches_scalar(0, dot_slices);
     }
 }

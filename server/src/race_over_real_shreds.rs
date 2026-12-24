@@ -38,7 +38,6 @@ use solana_slipstream_ingest::TxRaceTracker;
 
 use crate::filter_registry::{FilterRegistry, RegistrationGuard};
 use crate::proto::Transaction;
-use crate::server_metrics::ServerMetrics;
 use crate::tx_delivery::{AccountKeys, DecodedKeys, DeliveryCtx, ServerSink};
 use crate::tx_source::SRC_SLIPSTREAM;
 use crate::tx_source::shreder::parse_body;
@@ -52,7 +51,7 @@ struct RealTx {
     ///
     /// **Not the capture slot, deliberately.** The three fixtures are unrelated
     /// captures 26 M and 75 M slots apart (323 084 750 / 349 167 225 /
-    /// 424 148 572). `FirstArrivalRace::sanitize_slot` correctly treats a jump
+    /// 424 148 572). `FirstArrivalRace::advance_window` correctly treats a jump
     /// that large as garbage, so a corpus stitched from all three arrives with
     /// 262 rejected slots — an artifact of how the fixtures were collected,
     /// nothing to do with the race. The race keys on the *signature*; the slot
@@ -161,7 +160,6 @@ fn harness(
             sink: Arc::new(ServerSink {
                 filter_registry: registry,
                 tx_sender,
-                server_metrics: Arc::new(ServerMetrics::new()),
             }),
             tx_race: Some(Arc::clone(&race)),
         },
@@ -544,7 +542,7 @@ fn both_sources_win_some_contests_and_lose_others() {
 /// presentation after the first capture is therefore pinned to the current
 /// highest and counted as a rejected slot.
 ///
-/// That is the stress case `sanitize_slot`'s comment promises to survive: the
+/// That is the stress case `advance_window`'s comment promises to survive: the
 /// race key is the signature, which a wrong slot does not touch, so dedup must
 /// still be exact. Bypassing the race on a bad slot instead would let both arms
 /// deliver the same transaction — the one thing the type exists to prevent.

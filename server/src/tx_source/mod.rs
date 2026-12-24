@@ -267,7 +267,6 @@ mod tests {
     use tokio::sync::broadcast;
 
     use crate::filter_registry::FilterRegistry;
-    use crate::server_metrics::ServerMetrics;
     use crate::tx_delivery::ServerSink;
     use crate::tx_source::shreder::ShrederConfig;
 
@@ -300,7 +299,6 @@ mod tests {
                 sink: Arc::new(ServerSink {
                     filter_registry: FilterRegistry::new(),
                     tx_sender,
-                    server_metrics: Arc::new(ServerMetrics::new()),
                 }),
                 tx_race: None,
             },

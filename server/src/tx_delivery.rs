@@ -28,7 +28,6 @@ use solana_slipstream_ingest::{TxRaceTracker, TxRaceVerdict};
 
 use crate::filter_registry::FilterRegistry;
 use crate::proto::Transaction;
-use crate::server_metrics::ServerMetrics;
 
 /// A transaction's static account keys, gated before they are materialized.
 ///
@@ -217,7 +216,6 @@ impl<S: TxSink> TxDelivery<S> {
 pub(crate) struct ServerSink {
     pub(crate) filter_registry: Arc<FilterRegistry>,
     pub(crate) tx_sender: broadcast::Sender<Arc<Transaction>>,
-    pub(crate) server_metrics: Arc<ServerMetrics>,
 }
 
 impl TxSink for ServerSink {
@@ -253,12 +251,7 @@ impl TxSink for ServerSink {
         // broadcast::send returns Err only when there are zero receivers, which
         // the caller reads as "this win reached nobody" and answers by releasing
         // the race claim.
-        if self.tx_sender.send(Arc::new(proto_tx)).is_ok() {
-            self.server_metrics.tx_sent();
-            true
-        } else {
-            false
-        }
+        self.tx_sender.send(Arc::new(proto_tx)).is_ok()
     }
 }
 
@@ -306,7 +299,6 @@ mod tests {
                 sink: Arc::new(ServerSink {
                     filter_registry: registry,
                     tx_sender,
-                    server_metrics: Arc::new(ServerMetrics::new()),
                 }),
                 tx_race: race,
             },

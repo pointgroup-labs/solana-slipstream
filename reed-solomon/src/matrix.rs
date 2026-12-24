@@ -1,11 +1,15 @@
 //! Row-major matrix over GF(2^8). Ports `newMatrix`, `identityMatrix`,
-//! `vandermonde`, `buildMatrix`, `buildMatrixCauchy`, `Multiply`, `Augment`,
-//! `SubMatrix`, `SwapRows`, `Invert`, and `gaussianElimination` from
-//! klauspost/reedsolomon's
+//! `vandermonde`, `buildMatrix`, `buildMatrixCauchy`, `Multiply`, `SubMatrix`,
+//! and `Invert` from klauspost/reedsolomon's
 //! [`matrix.go`](https://github.com/klauspost/reedsolomon/blob/master/matrix.go).
+//! Elimination differs: it runs on whole rows through the SIMD slice kernels.
 
 use crate::error::{Error, Result};
-use crate::galois::{INV_TABLE, MUL_TABLE, exp, mul};
+use crate::galois::{INV_TABLE, MUL_TABLE, exp, mul_slice, mul_slice_xor};
+
+/// Rows handed to [`Matrix::reduce`] are zero-padded to a multiple of this, so
+/// the slice kernels never fall back to their sub-vector path.
+const ROW_ALIGN: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Matrix {
@@ -24,6 +28,7 @@ impl Matrix {
         }
     }
 
+    #[cfg(test)]
     pub fn identity(n: usize) -> Self {
         let mut m = Self::zero(n, n);
         for i in 0..n {
@@ -106,22 +111,6 @@ impl Matrix {
         Ok(result)
     }
 
-    /// Horizontal concatenation: returns `[self | right]`.
-    pub fn augment(&self, right: &Matrix) -> Matrix {
-        assert_eq!(self.rows, right.rows, "augment row count mismatch");
-        let new_cols = self.cols + right.cols;
-        let mut out = Matrix::zero(self.rows, new_cols);
-        for r in 0..self.rows {
-            for c in 0..self.cols {
-                out.set(r, c, self.get(r, c));
-            }
-            for c in 0..right.cols {
-                out.set(r, self.cols + c, right.get(r, c));
-            }
-        }
-        out
-    }
-
     pub fn sub_matrix(&self, rmin: usize, cmin: usize, rmax: usize, cmax: usize) -> Matrix {
         let mut out = Matrix::zero(rmax - rmin, cmax - cmin);
         for r in rmin..rmax {
@@ -132,86 +121,47 @@ impl Matrix {
         out
     }
 
-    fn swap_rows(&mut self, r1: usize, r2: usize) {
-        if r1 == r2 {
-            return;
-        }
-        for c in 0..self.cols {
-            let a = self.get(r1, c);
-            let b = self.get(r2, c);
-            self.set(r1, c, b);
-            self.set(r2, c, a);
-        }
+    /// A zeroed matrix whose rows hold `cols` entries plus [`ROW_ALIGN`] padding.
+    pub fn zero_padded(rows: usize, cols: usize) -> Self {
+        Self::zero(rows, cols.next_multiple_of(ROW_ALIGN))
     }
 
-    fn is_square(&self) -> bool {
-        self.rows == self.cols
-    }
-
-    /// klauspost's [`Matrix.Invert`]: Gauss-Jordan after augmenting with I.
-    ///
-    /// [`Matrix.Invert`]: https://github.com/klauspost/reedsolomon/blob/master/matrix.go
     pub fn invert(&self) -> Result<Matrix> {
-        if !self.is_square() {
+        if self.rows != self.cols {
             return Err(Error::SingularMatrix);
         }
         let n = self.rows;
-        let mut work = self.augment(&Matrix::identity(n));
-        work.gaussian_elimination()?;
+        let mut work = Self::zero_padded(n, 2 * n);
+        for r in 0..n {
+            let start = r * work.cols;
+            work.data[start..start + n].copy_from_slice(self.row(r));
+            work.set(r, n + r, 1);
+        }
+        work.reduce()?;
         Ok(work.sub_matrix(0, n, n, 2 * n))
     }
 
-    /// klauspost's [`gaussianElimination`]. XOR is subtraction in char 2.
-    ///
-    /// [`gaussianElimination`]: https://github.com/klauspost/reedsolomon/blob/master/matrix.go
-    fn gaussian_elimination(&mut self) -> Result<()> {
-        let rows = self.rows;
+    /// Gauss-Jordan on the leading `rows`-by-`rows` block `B`: turns `[B | X]`
+    /// into `[I | B⁻¹·X]`. XOR is subtraction in char 2.
+    pub fn reduce(&mut self) -> Result<()> {
+        debug_assert!(self.cols >= self.rows);
         let cols = self.cols;
-
-        // Forward: clear below the diagonal, scale the diagonal to 1.
-        for r in 0..rows {
-            if self.get(r, r) == 0 {
-                for rb in (r + 1)..rows {
-                    if self.get(rb, r) != 0 {
-                        self.swap_rows(r, rb);
-                        break;
-                    }
-                }
+        let mut pivot = vec![0u8; cols];
+        for p in 0..self.rows {
+            let found = (p..self.rows)
+                .find(|&r| self.get(r, p) != 0)
+                .ok_or(Error::SingularMatrix)?;
+            if found != p {
+                let (head, tail) = self.data.split_at_mut(found * cols);
+                head[p * cols..(p + 1) * cols].swap_with_slice(&mut tail[..cols]);
             }
-            if self.get(r, r) == 0 {
-                return Err(Error::SingularMatrix);
-            }
-            if self.get(r, r) != 1 {
-                let scale = INV_TABLE[self.get(r, r) as usize];
-                for c in 0..cols {
-                    let v = self.get(r, c);
-                    self.set(r, c, mul(v, scale));
-                }
-            }
-            for rb in (r + 1)..rows {
-                if self.get(rb, r) != 0 {
-                    let scale = self.get(rb, r);
-                    let pivot_row_start = r * cols;
-                    for c in 0..cols {
-                        let pv = self.data[pivot_row_start + c];
-                        let v = self.get(rb, c) ^ MUL_TABLE[scale as usize][pv as usize];
-                        self.set(rb, c, v);
-                    }
-                }
-            }
-        }
-
-        // Backward: clear above the diagonal.
-        for d in 0..rows {
-            for ra in 0..d {
-                if self.get(ra, d) != 0 {
-                    let scale = self.get(ra, d);
-                    let pivot_row_start = d * cols;
-                    for c in 0..cols {
-                        let pv = self.data[pivot_row_start + c];
-                        let v = self.get(ra, c) ^ MUL_TABLE[scale as usize][pv as usize];
-                        self.set(ra, c, v);
-                    }
+            let scale = INV_TABLE[self.get(p, p) as usize];
+            mul_slice(scale, self.row(p), &mut pivot);
+            for (r, row) in self.data.chunks_exact_mut(cols).enumerate() {
+                if r == p {
+                    row.copy_from_slice(&pivot);
+                } else if row[p] != 0 {
+                    mul_slice_xor(row[p], &pivot, row);
                 }
             }
         }
@@ -237,6 +187,14 @@ mod tests {
         let inv = parity.invert().unwrap();
         let product = parity.multiply(&inv).unwrap();
         assert_eq!(product, Matrix::identity(4));
+    }
+
+    #[test]
+    fn invert_swaps_in_a_pivot_from_a_later_row() {
+        let m = from_rows(&[&[0, 0, 5], &[0, 7, 1], &[3, 2, 9]]);
+        let inv = m.invert().unwrap();
+        assert_eq!(m.multiply(&inv).unwrap(), Matrix::identity(3));
+        assert_eq!(inv.multiply(&m).unwrap(), Matrix::identity(3));
     }
 
     #[test]

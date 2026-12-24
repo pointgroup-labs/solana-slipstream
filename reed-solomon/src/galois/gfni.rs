@@ -6,7 +6,7 @@
 use core::arch::x86_64::*;
 
 use super::MUL_TABLE;
-use super::simd::slice_loop;
+use super::simd::{slice_loop, windows};
 
 /// Per-coefficient 8x8 GF(2) matrix packed into one u64 in the layout
 /// `vgf2p8affineqb` expects. See [Intel intrinsics guide].
@@ -96,9 +96,80 @@ pub(super) fn mul_slice_xor(coeff: u8, input: &[u8], out: &mut [u8]) {
     );
 }
 
+/// `out = sum(coeffs[i] * inputs[i])`, the sum held in registers so `out` is written once instead
+/// of loaded and stored per input.
+///
+/// # Safety
+/// `out` holds at least `VEC_BYTES` bytes and every input is as long as `out`.
+#[target_feature(enable = "gfni,avx,avx2")]
+pub(super) unsafe fn dot_slices(coeffs: &[u8], inputs: &[&[u8]], out: &mut [u8]) {
+    let p_out = out.as_mut_ptr();
+    // SAFETY: `windows` stays inside `out.len()`, which every input matches.
+    windows::<32, 4>(
+        out.len(),
+        |at| unsafe { window::<4>(coeffs, inputs, p_out, at) },
+        |at| unsafe { window::<1>(coeffs, inputs, p_out, at) },
+    );
+}
+
+#[target_feature(enable = "gfni,avx,avx2")]
+#[inline]
+unsafe fn window<const N: usize>(coeffs: &[u8], inputs: &[&[u8]], p_out: *mut u8, at: usize) {
+    let mut sums = [_mm256_setzero_si256(); N];
+    for (&coeff, input) in coeffs.iter().zip(inputs) {
+        let m = _mm256_set1_epi64x(GFNI_MATRICES[coeff as usize] as i64);
+        for (k, sum) in sums.iter_mut().enumerate() {
+            // SAFETY: the caller keeps `at + N * 32` within every input.
+            let v = unsafe { _mm256_loadu_si256(input.as_ptr().add(at + k * 32).cast()) };
+            *sum = _mm256_xor_si256(*sum, _mm256_gf2p8affine_epi64_epi8::<0>(v, m));
+        }
+    }
+    for (k, &sum) in sums.iter().enumerate() {
+        // SAFETY: the caller keeps `at + N * 32` within the output.
+        unsafe { _mm256_storeu_si256(p_out.add(at + k * 32).cast(), sum) };
+    }
+}
+
+/// Shortest output [`dot_slices_512`] accepts.
+pub(super) const DOT_MIN_512: usize = 64;
+
+/// [`dot_slices`] on 512-bit vectors.
+///
+/// # Safety
+/// `out` holds at least [`DOT_MIN_512`] bytes and every input is as long as `out`.
+#[target_feature(enable = "gfni,avx512f")]
+pub(super) unsafe fn dot_slices_512(coeffs: &[u8], inputs: &[&[u8]], out: &mut [u8]) {
+    let p_out = out.as_mut_ptr();
+    // SAFETY: `windows` stays inside `out.len()`, which every input matches.
+    windows::<64, 4>(
+        out.len(),
+        |at| unsafe { window_512::<4>(coeffs, inputs, p_out, at) },
+        |at| unsafe { window_512::<1>(coeffs, inputs, p_out, at) },
+    );
+}
+
+#[target_feature(enable = "gfni,avx512f")]
+#[inline]
+unsafe fn window_512<const N: usize>(coeffs: &[u8], inputs: &[&[u8]], p_out: *mut u8, at: usize) {
+    let mut sums = [_mm512_setzero_si512(); N];
+    for (&coeff, input) in coeffs.iter().zip(inputs) {
+        let m = _mm512_set1_epi64(GFNI_MATRICES[coeff as usize] as i64);
+        for (k, sum) in sums.iter_mut().enumerate() {
+            // SAFETY: the caller keeps `at + N * 64` within every input.
+            let v = unsafe { _mm512_loadu_si512(input.as_ptr().add(at + k * 64).cast()) };
+            *sum = _mm512_xor_si512(*sum, _mm512_gf2p8affine_epi64_epi8::<0>(v, m));
+        }
+    }
+    for (k, &sum) in sums.iter().enumerate() {
+        // SAFETY: the caller keeps `at + N * 64` within the output.
+        unsafe { _mm512_storeu_si512(p_out.add(at + k * 64).cast(), sum) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::scalar;
+    use super::super::tests::assert_dot_matches_scalar;
     use super::*;
 
     #[test]
@@ -110,7 +181,7 @@ mod tests {
             return;
         }
         let lengths = [
-            0usize, 1, 15, 31, 32, 33, 63, 64, 65, 95, 96, 127, 128, 129, 255, 256, 1024,
+            0usize, 1, 15, 31, 32, 33, 63, 64, 65, 95, 96, 127, 128, 129, 255, 256, 923, 987, 1024,
         ];
         let input: Vec<u8> = (0..1024).map(|i| (i & 0xFF) as u8).collect();
 
@@ -132,5 +203,23 @@ mod tests {
                 assert_eq!(xor_simd, xor_scalar, "mul_slice_xor c={c} n={n}");
             }
         }
+    }
+
+    #[test]
+    fn dot_slices_matches_scalar() {
+        if !is_x86_feature_detected!("gfni") || !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        // SAFETY: CPUID-checked above; the helper passes equal lengths from the minimum up.
+        assert_dot_matches_scalar(VEC_BYTES, |c, i, o| unsafe { dot_slices(c, i, o) });
+    }
+
+    #[test]
+    fn dot_slices_512_matches_scalar() {
+        if !is_x86_feature_detected!("gfni") || !is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        // SAFETY: CPUID-checked above; the helper passes equal lengths from the minimum up.
+        assert_dot_matches_scalar(DOT_MIN_512, |c, i, o| unsafe { dot_slices_512(c, i, o) });
     }
 }
