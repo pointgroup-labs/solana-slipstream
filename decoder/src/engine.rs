@@ -641,6 +641,11 @@ fn parse_shred(data: Bytes, storage: ShredStorage) -> ParseResult {
     })
 }
 
+/// Every parser slices exactly 64 bytes out of the buffer it walked.
+fn signature_bytes(tx: &DecodedTransaction) -> [u8; 64] {
+    tx.signature[..].try_into().unwrap()
+}
+
 /// Slot data being collected.
 struct SlotData {
     shreds: AHashMap<u32, ShredInfo>,
@@ -676,7 +681,7 @@ pub struct ShredDecoder {
     min_slot_tracked: Slot,
     decoded_slots: AHashSet<Slot>,
     /// Slots the slot-prefix walk parsed in order and cleanly through their LAST_IN_SLOT shred,
-    /// so every FEC set they saw was delivered. Read once, at the stats drain.
+    /// so every FEC set they saw was delivered.
     walked_whole: AHashSet<Slot>,
     metrics: ShredMetrics,
     fec_metrics: FecMetrics,
@@ -739,10 +744,13 @@ pub struct ShredDecoder {
     /// Signatures emitted speculatively, per slot. Every other decode path (FEC-set,
     /// cross-FEC join, full-slot) skips these, so a speculatively-emitted tx is never
     /// re-emitted no matter which path later decodes the set. Evicted with the slot.
-    emitted_sigs: AHashMap<Slot, AHashSet<Bytes>>,
+    ///
+    /// Copied, not shared: a `Bytes` would pin the parse buffer it points into for the whole
+    /// lookback, and cost an atomic increment and decrement per transaction.
+    emitted_sigs: AHashMap<Slot, AHashSet<[u8; 64]>>,
     /// What the slot walk found, awaiting its place in `emitted_sigs`: hashing it in there first
     /// would hold those very transactions back. `settle_walked` runs before anything can ask.
-    walked_sigs: Vec<(Slot, Vec<Bytes>)>,
+    walked_sigs: Vec<(Slot, Vec<[u8; 64]>)>,
     /// Signatures hole resync delivered, per slot (`drain_resync`). Kept apart from
     /// `emitted_sigs` on purpose: the ordered paths must still deliver these.
     resync_emitted: AHashMap<Slot, AHashSet<Bytes>>,
@@ -928,7 +936,7 @@ impl ShredDecoder {
             if slot < evicted_below
                 || emitted_sigs
                     .get(&slot)
-                    .is_some_and(|seen| seen.contains(&tx.signature))
+                    .is_some_and(|seen| seen.contains(&tx.signature[..]))
             {
                 metrics.resync_ready_late += 1;
                 continue;
@@ -2104,6 +2112,27 @@ impl ShredDecoder {
 
     /// Try to decode a slot if we have all contiguous shreds.
     fn try_decode_slot(&mut self, slot: Slot, arrival_ns: u64) -> Option<DecodeResult> {
+        // The slot walk already delivered all of it, so assembling and parsing the slot again could
+        // only find transactions to drop: a third of decode time on a feed without coding shreds.
+        // A slot without any still goes the long way, which reports it as an empty result.
+        if self.walked_whole.contains(&slot)
+            && let delivered = self.slot_stats_mut(slot).decoded_txs
+            && delivered > 0
+        {
+            self.decoded_slots.insert(slot);
+            self.slot_stats_mut(slot).full_slot_results += 1;
+            self.metrics.slot_decode_attempts += 1;
+            self.metrics.entries_produced += 1;
+            self.metrics.transactions_extracted += delivered;
+            self.metrics.legacy_full_slot_decodes += 1;
+            // Every path refuses a decoded slot before it reads this. Reusing the memory keeps
+            // later packets off cold pages.
+            if let Some(slot_data) = self.slots.get_mut(&slot) {
+                slot_data.shreds = AHashMap::new();
+            }
+            return None;
+        }
+
         let combined = self.try_assemble_slot_data(slot)?;
         // Stamp from the batch that completed the slot, not the slot head: the
         // slot-head stamp reports accumulation time, not delivery latency, and
@@ -2357,7 +2386,7 @@ impl ShredDecoder {
     fn record_emitted(&mut self, slot: Slot, txs: &[DecodedTransaction], emit_ns: u64) {
         let seen = self.emitted_sigs.entry(slot).or_default();
         for tx in txs {
-            seen.insert(tx.signature.clone());
+            seen.insert(signature_bytes(tx));
         }
         self.offer_emitted(slot, txs, emit_ns);
     }
@@ -2404,7 +2433,7 @@ impl ShredDecoder {
         if let Some(seen) = self.emitted_sigs.get(&slot)
             && !seen.is_empty()
         {
-            txs.retain(|tx| !seen.contains(&tx.signature));
+            txs.retain(|tx| !seen.contains(&tx.signature[..]));
         }
         txs
     }
@@ -2556,7 +2585,7 @@ impl ShredDecoder {
         if new_txs.is_empty() {
             return prefix_len;
         }
-        let signatures = new_txs.iter().map(|tx| tx.signature.clone()).collect();
+        let signatures = new_txs.iter().map(signature_bytes).collect();
         self.walked_sigs.push((slot, signatures));
         self.offer_emitted(slot, &new_txs, arrival_ns);
         self.slot_stats_mut(slot).slot_prefix_results += 1;
@@ -2837,7 +2866,7 @@ impl ShredDecoder {
             .zip(recovery_dependent)
             .zip(&tx_ends)
         {
-            if seen.is_some_and(|s| s.contains(&tx.signature)) {
+            if seen.is_some_and(|s| s.contains(&tx.signature[..])) {
                 continue;
             }
             let tx_start = end - tx.data.len();
@@ -3318,7 +3347,10 @@ impl ShredDecoder {
             //   - tail_present := some data shred has is_last_in_slot == true
             // A "100% decodable" census combined with a TAIL-missing capture means
             // the slot has on-chain transactions our pcap simply does not contain.
-            let edge_label = if let Some(slot_data) = self.slots.get(slot) {
+            let edge_label = if self.walked_whole.contains(slot) {
+                // Its shreds may be released already — see `try_decode_slot`.
+                " [capture: FULL]".to_string()
+            } else if let Some(slot_data) = self.slots.get(slot) {
                 let mut min_idx = u32::MAX;
                 let mut max_idx = 0u32;
                 let mut tail_present = false;
@@ -5650,6 +5682,40 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_walked_whole_is_not_parsed_again_and_releases_its_shreds() {
+        let slot = 981;
+        let payload = entries_payload(&[minimal_legacy_tx(61), minimal_legacy_tx(62)]);
+        let (head, tail) = payload.split_at(payload.len() / 2);
+        let first = legacy_data_shred_fec(slot, 0, 0, 0, head);
+        let last = legacy_data_shred_fec(slot, 1, 0, LAST_IN_SLOT_FLAG, tail);
+
+        let run = |speculative: bool| {
+            let mut decoder = ShredDecoder::new();
+            decoder.set_speculative(speculative);
+            let mut signatures = Vec::new();
+            for shred in [&first, &last, &last] {
+                for result in decoder.process_packets_arrival(std::slice::from_ref(shred), 1_000) {
+                    signatures.extend(result.transactions.iter().map(|tx| tx.signature[0]));
+                }
+            }
+            (decoder, signatures)
+        };
+        let (walked, walked_signatures) = run(true);
+        let (assembled, assembled_signatures) = run(false);
+
+        assert_eq!(walked_signatures, [61, 62]);
+        assert_eq!(assembled_signatures, walked_signatures);
+        assert!(walked.slots[&slot].shreds.is_empty());
+        assert!(!assembled.slots[&slot].shreds.is_empty());
+        for decoder in [&walked, &assembled] {
+            let m = decoder.metrics();
+            assert_eq!(m.transactions_extracted, 2);
+            assert_eq!(m.legacy_full_slot_decodes, 1);
+            assert_eq!(m.already_recovered_skipped, 1, "the repeated shred");
+        }
+    }
+
+    #[test]
     fn slot_prefix_early_out_skips_set0_completion_reparse() {
         // fec_set_index=0 keeps this set on the slot-wide prefix walk instead of
         // the per-set `speculative_emitted` parser the per-set early-out inspects — the
@@ -6223,7 +6289,7 @@ mod tests {
         );
         assert_eq!(m.txs_delivered_speculative, 0);
         assert!(
-            !decoder.emitted_sigs[&990].contains(&tx(2, 20).signature),
+            !decoder.emitted_sigs[&990].contains(&tx(2, 20).signature[..]),
             "a resync delivery leaves the ordered paths free to deliver it"
         );
     }
