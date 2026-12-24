@@ -1,0 +1,18 @@
+[package]
+name = "compare-slipstream"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+bytes = "1"
+solana-sha256-hasher = { version = "3.1", features = ["sha2"] }
+solana-signature = { version = "3.4", features = ["verify"] }
+solana-slipstream-decoder = { path = "../../../decoder" }
+tikv-jemallocator = "0.6"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
