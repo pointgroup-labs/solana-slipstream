@@ -46,7 +46,7 @@ toml = "1.1"
 tonic = { version = "0.14", default-features = false, features = ["codegen", "server", "channel"] }
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
-wincode = "0.5"
+wincode = "0.6"
 
 [profile.release]
 opt-level = 3
